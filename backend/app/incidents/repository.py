@@ -21,6 +21,11 @@ from backend.app.incidents.models import (
     Resolution,
     Ticket,
 )
+from backend.app.incidents.persistence import (
+    ensure_tenant_schema_ready,
+    require_tenant_id,
+    write_transaction,
+)
 
 
 def _now() -> str:
@@ -66,6 +71,17 @@ def _json_loads(value: Any) -> Any:
         return value
 
 
+def _has_tenant_column(conn: sqlite3.Connection, table: str) -> bool:
+    """Whether ``table`` has the tenant ownership column.
+
+    A database that predates the tenant migration cannot contain tenant-owned
+    rows. Tenant-scoped reads therefore fail closed (no rows) instead of
+    raising a raw SQL error or falling back to an unscoped query.
+    """
+    rows = conn.execute(f"PRAGMA table_info({table})").fetchall()
+    return any(str(row[1]) == "tenant_id" for row in rows)
+
+
 def _new_id() -> str:
     return str(uuid.uuid4())
 
@@ -85,7 +101,16 @@ class IncidentRepository:
 
     # Incidents
 
-    def create_incident(self, data: dict[str, Any]) -> Incident:
+    def create_incident(self, data: dict[str, Any], *, tenant_id: str) -> Incident:
+        """Insert an incident owned by the explicitly supplied tenant.
+
+        ``tenant_id`` is mandatory and keyword-only: it can never be derived
+        from the payload, a model field or model state. Validation and the
+        read-only v1 readiness probe both run before any transaction or SQL.
+        """
+        tenant_id = require_tenant_id(tenant_id)
+        ensure_tenant_schema_ready(self.db)
+
         incident_id = _new_id()
         now = _now()
 
@@ -112,52 +137,66 @@ class IncidentRepository:
             "created_at": now,
             "updated_at": now,
             "resolved_at": None,
+            "tenant_id": tenant_id,
         }
-        try:
-            with self.db.transaction() as conn:
-                conn.execute(
-                    """
-                    INSERT INTO incidents (
-                        id, incident_number, title, description, severity, priority,
-                        status, source, environment, service_name, created_at,
-                        updated_at, resolved_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        record["id"],
-                        record["incident_number"],
-                        record["title"],
-                        record["description"],
-                        record["severity"],
-                        record["priority"],
-                        record["status"],
-                        record["source"],
-                        record["environment"],
-                        record["service_name"],
-                        record["created_at"],
-                        record["updated_at"],
-                        record["resolved_at"],
-                    ),
-                )
-        except sqlite3.IntegrityError as exc:  # pragma: no cover - race guard
-            raise DuplicateRecordError(str(exc)) from exc
+        with write_transaction(self.db, operation="create_incident") as conn:
+            conn.execute(
+                """
+                INSERT INTO incidents (
+                    id, incident_number, title, description, severity, priority,
+                    status, source, environment, service_name, created_at,
+                    updated_at, resolved_at, tenant_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    record["id"],
+                    record["incident_number"],
+                    record["title"],
+                    record["description"],
+                    record["severity"],
+                    record["priority"],
+                    record["status"],
+                    record["source"],
+                    record["environment"],
+                    record["service_name"],
+                    record["created_at"],
+                    record["updated_at"],
+                    record["resolved_at"],
+                    record["tenant_id"],
+                ),
+            )
         return self._incident_from_row(record)
 
-    def get_incident(self, incident_id: str) -> Incident | None:
+    def get_incident(self, incident_id: str, *, tenant_id: str) -> Incident | None:
+        """Return an incident owned by ``tenant_id``, or ``None``.
+
+        ``tenant_id`` is mandatory and keyword-only. A record owned by another
+        tenant is indistinguishable from a nonexistent record: both return
+        ``None``.
+        """
+        tenant_id = require_tenant_id(tenant_id)
         with self.db.transaction() as conn:
+            if not _has_tenant_column(conn, "incidents"):
+                return None
             row = conn.execute(
-                "SELECT * FROM incidents WHERE id = ?",
-                (incident_id,),
+                "SELECT * FROM incidents WHERE id = ? AND tenant_id = ?",
+                (incident_id, tenant_id),
             ).fetchone()
             if row is None:
                 return None
             return self._incident_from_row(row)
 
-    def get_incident_by_number(self, incident_number: str) -> Incident | None:
+    def get_incident_by_number(
+        self, incident_number: str, *, tenant_id: str
+    ) -> Incident | None:
+        """Return a tenant-owned incident by its globally unique number."""
+        tenant_id = require_tenant_id(tenant_id)
         with self.db.transaction() as conn:
+            if not _has_tenant_column(conn, "incidents"):
+                return None
             row = conn.execute(
-                "SELECT * FROM incidents WHERE incident_number = ?",
-                (incident_number,),
+                "SELECT * FROM incidents WHERE incident_number = ? AND tenant_id = ?",
+                (incident_number, tenant_id),
             ).fetchone()
             if row is None:
                 return None
@@ -166,13 +205,15 @@ class IncidentRepository:
     def list_incidents(
         self,
         *,
+        tenant_id: str,
         limit: int = 50,
         offset: int = 0,
         status: str | None = None,
         severity: str | None = None,
     ) -> list[Incident]:
-        query = "SELECT * FROM incidents WHERE 1=1"
-        params: list[Any] = []
+        tenant_id = require_tenant_id(tenant_id)
+        query = "SELECT * FROM incidents WHERE tenant_id = ?"
+        params: list[Any] = [tenant_id]
         if status is not None:
             query += " AND status = ?"
             params.append(status)
@@ -182,12 +223,17 @@ class IncidentRepository:
         query += " ORDER BY created_at DESC LIMIT ? OFFSET ?"
         params.extend([limit, offset])
         with self.db.transaction() as conn:
+            if not _has_tenant_column(conn, "incidents"):
+                return []
             rows = conn.execute(query, params).fetchall()
             return [self._incident_from_row(row) for row in rows]
 
-    def count_incidents(self, *, status: str | None = None, severity: str | None = None) -> int:
-        query = "SELECT COUNT(*) AS c FROM incidents WHERE 1=1"
-        params: list[Any] = []
+    def count_incidents(
+        self, *, tenant_id: str, status: str | None = None, severity: str | None = None
+    ) -> int:
+        tenant_id = require_tenant_id(tenant_id)
+        query = "SELECT COUNT(*) AS c FROM incidents WHERE tenant_id = ?"
+        params: list[Any] = [tenant_id]
         if status is not None:
             query += " AND status = ?"
             params.append(status)
@@ -195,12 +241,17 @@ class IncidentRepository:
             query += " AND severity = ?"
             params.append(severity)
         with self.db.transaction() as conn:
+            if not _has_tenant_column(conn, "incidents"):
+                return 0
             row = conn.execute(query, params).fetchone()
             return int(row["c"])
 
-    def update_incident(self, incident_id: str, changes: dict[str, Any]) -> Incident | None:
-        if not changes:
-            return self.get_incident(incident_id)
+    def update_incident(
+        self, incident_id: str, changes: dict[str, Any], *, tenant_id: str
+    ) -> Incident | None:
+        """Update an incident owned by ``tenant_id`` (keyword-only, mandatory)."""
+        tenant_id = require_tenant_id(tenant_id)
+        ensure_tenant_schema_ready(self.db)
         allowed = {
             "title",
             "description",
@@ -214,27 +265,46 @@ class IncidentRepository:
         }
         fields = {k: v for k, v in changes.items() if k in allowed}
         if not fields:
-            return self.get_incident(incident_id)
+            with self.db.transaction() as conn:
+                row = conn.execute(
+                    "SELECT * FROM incidents WHERE id = ? AND tenant_id = ?",
+                    (incident_id, tenant_id),
+                ).fetchone()
+                return self._incident_from_row(row) if row is not None else None
         fields["updated_at"] = _now()
         assignments = ", ".join(f"{key} = ?" for key in fields)
-        params = list(fields.values()) + [incident_id]
+        params = list(fields.values()) + [incident_id, tenant_id]
         with self.db.transaction() as conn:
             cur = conn.execute(
-                f"UPDATE incidents SET {assignments} WHERE id = ?",
+                f"UPDATE incidents SET {assignments} WHERE id = ? AND tenant_id = ?",
                 params,
             )
             if cur.rowcount == 0:
                 return None
-        return self.get_incident(incident_id)
+        return self.get_incident(incident_id, tenant_id=tenant_id)
 
-    def delete_incident(self, incident_id: str) -> bool:
-        with self.db.transaction() as conn:
-            cur = conn.execute("DELETE FROM incidents WHERE id = ?", (incident_id,))
+    def delete_incident(self, incident_id: str, *, tenant_id: str) -> bool:
+        """Delete an incident owned by ``tenant_id``.
+
+        The tenant predicate makes a foreign record indistinguishable from a
+        missing one: both return ``False`` and delete nothing.
+        """
+        tenant_id = require_tenant_id(tenant_id)
+        with write_transaction(self.db, operation="delete_incident") as conn:
+            cur = conn.execute(
+                "DELETE FROM incidents WHERE id = ? AND tenant_id = ?",
+                (incident_id, tenant_id),
+            )
             return cur.rowcount > 0
 
     # Tickets
 
-    def create_ticket(self, data: dict[str, Any]) -> Ticket:
+    def create_ticket(
+        self, data: dict[str, Any], *, tenant_id: str
+    ) -> Ticket:
+        tenant_id = require_tenant_id(tenant_id)
+        ensure_tenant_schema_ready(self.db)
+
         ticket_id = _new_id()
 
         def exists(number: str) -> bool:
@@ -259,59 +329,70 @@ class IncidentRepository:
             "created_at": now,
             "updated_at": now,
             "closed_at": None,
+            "tenant_id": tenant_id,
         }
-        try:
-            with self.db.transaction() as conn:
-                conn.execute(
-                    """
-                    INSERT INTO tickets (
-                        id, ticket_number, incident_id, title, description, priority,
-                        status, assignee, created_at, updated_at, closed_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        record["id"],
-                        record["ticket_number"],
-                        record["incident_id"],
-                        record["title"],
-                        record["description"],
-                        record["priority"],
-                        record["status"],
-                        record["assignee"],
-                        record["created_at"],
-                        record["updated_at"],
-                        record["closed_at"],
-                    ),
-                )
-        except sqlite3.IntegrityError as exc:
-            raise DuplicateRecordError(str(exc)) from exc
+        with write_transaction(self.db, operation="create_ticket") as conn:
+            conn.execute(
+                """
+                INSERT INTO tickets (
+                    id, ticket_number, incident_id, title, description, priority,
+                    status, assignee, created_at, updated_at, closed_at, tenant_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    record["id"],
+                    record["ticket_number"],
+                    record["incident_id"],
+                    record["title"],
+                    record["description"],
+                    record["priority"],
+                    record["status"],
+                    record["assignee"],
+                    record["created_at"],
+                    record["updated_at"],
+                    record["closed_at"],
+                    record["tenant_id"],
+                ),
+            )
         return self._ticket_from_row(record)
 
-    def get_ticket(self, ticket_id: str) -> Ticket | None:
+    def get_ticket(self, ticket_id: str, *, tenant_id: str) -> Ticket | None:
+        tenant_id = require_tenant_id(tenant_id)
         with self.db.transaction() as conn:
-            row = conn.execute("SELECT * FROM tickets WHERE id = ?", (ticket_id,)).fetchone()
+            if not _has_tenant_column(conn, "tickets"):
+                return None
+            row = conn.execute(
+                "SELECT * FROM tickets WHERE id = ? AND tenant_id = ?",
+                (ticket_id, tenant_id),
+            ).fetchone()
             if row is None:
                 return None
             return self._ticket_from_row(row)
 
-    def list_tickets(self, incident_id: str) -> list[Ticket]:
+    def list_tickets(self, incident_id: str, *, tenant_id: str) -> list[Ticket]:
+        tenant_id = require_tenant_id(tenant_id)
         with self.db.transaction() as conn:
+            if not _has_tenant_column(conn, "tickets"):
+                return []
             rows = conn.execute(
-                "SELECT * FROM tickets WHERE incident_id = ? ORDER BY created_at DESC",
-                (incident_id,),
+                "SELECT * FROM tickets WHERE incident_id = ? AND tenant_id = ? "
+                "ORDER BY created_at DESC",
+                (incident_id, tenant_id),
             ).fetchall()
             return [self._ticket_from_row(row) for row in rows]
 
     def list_all_tickets(
         self,
         *,
+        tenant_id: str,
         limit: int = 50,
         offset: int = 0,
         status: str | None = None,
         priority: str | None = None,
     ) -> list[Ticket]:
-        query = "SELECT * FROM tickets WHERE 1=1"
-        params: list[Any] = []
+        tenant_id = require_tenant_id(tenant_id)
+        query = "SELECT * FROM tickets WHERE tenant_id = ?"
+        params: list[Any] = [tenant_id]
         if status is not None:
             query += " AND status = ?"
             params.append(status)
@@ -321,12 +402,17 @@ class IncidentRepository:
         query += " ORDER BY created_at DESC LIMIT ? OFFSET ?"
         params.extend([limit, offset])
         with self.db.transaction() as conn:
+            if not _has_tenant_column(conn, "tickets"):
+                return []
             rows = conn.execute(query, params).fetchall()
             return [self._ticket_from_row(row) for row in rows]
 
-    def count_tickets(self, *, status: str | None = None, priority: str | None = None) -> int:
-        query = "SELECT COUNT(*) AS c FROM tickets WHERE 1=1"
-        params: list[Any] = []
+    def count_tickets(
+        self, *, tenant_id: str, status: str | None = None, priority: str | None = None
+    ) -> int:
+        tenant_id = require_tenant_id(tenant_id)
+        query = "SELECT COUNT(*) AS c FROM tickets WHERE tenant_id = ?"
+        params: list[Any] = [tenant_id]
         if status is not None:
             query += " AND status = ?"
             params.append(status)
@@ -334,31 +420,42 @@ class IncidentRepository:
             query += " AND priority = ?"
             params.append(priority)
         with self.db.transaction() as conn:
+            if not _has_tenant_column(conn, "tickets"):
+                return 0
             row = conn.execute(query, params).fetchone()
             return int(row["c"])
 
-    def update_ticket(self, ticket_id: str, changes: dict[str, Any]) -> Ticket | None:
+    def update_ticket(
+        self, ticket_id: str, changes: dict[str, Any], *, tenant_id: str
+    ) -> Ticket | None:
+        """Update a ticket owned by ``tenant_id`` (keyword-only, mandatory)."""
+        tenant_id = require_tenant_id(tenant_id)
         if not changes:
-            return self.get_ticket(ticket_id)
+            return self.get_ticket(ticket_id, tenant_id=tenant_id)
         allowed = {"title", "description", "priority", "status", "assignee", "closed_at"}
         fields = {k: v for k, v in changes.items() if k in allowed}
         if not fields:
-            return self.get_ticket(ticket_id)
+            return self.get_ticket(ticket_id, tenant_id=tenant_id)
         fields["updated_at"] = _now()
         assignments = ", ".join(f"{key} = ?" for key in fields)
-        params = list(fields.values()) + [ticket_id]
+        params = list(fields.values()) + [ticket_id, tenant_id]
         with self.db.transaction() as conn:
             cur = conn.execute(
-                f"UPDATE tickets SET {assignments} WHERE id = ?",
+                f"UPDATE tickets SET {assignments} WHERE id = ? AND tenant_id = ?",
                 params,
             )
             if cur.rowcount == 0:
                 return None
-        return self.get_ticket(ticket_id)
+        return self.get_ticket(ticket_id, tenant_id=tenant_id)
 
     # Investigations
 
-    def create_investigation(self, data: dict[str, Any]) -> Investigation:
+    def create_investigation(
+        self, data: dict[str, Any], *, tenant_id: str
+    ) -> Investigation:
+        tenant_id = require_tenant_id(tenant_id)
+        ensure_tenant_schema_ready(self.db)
+
         investigation_id = _new_id()
 
         def exists(number: str) -> bool:
@@ -389,70 +486,98 @@ class IncidentRepository:
             "completed_at": data.get("completed_at"),
             "created_at": now,
             "updated_at": now,
+            "tenant_id": tenant_id,
         }
-        try:
-            with self.db.transaction() as conn:
-                conn.execute(
-                    """
-                    INSERT INTO investigations (
-                        id, incident_id, investigation_number, status, summary,
-                        suspected_root_cause, report, thread_id, workflow_status,
-                        last_error, planner_used, planner_status, planner_error,
-                        started_at, completed_at, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        record["id"],
-                        record["incident_id"],
-                        record["investigation_number"],
-                        record["status"],
-                        record["summary"],
-                        record["suspected_root_cause"],
-                        None,
-                        record["thread_id"],
-                        record["workflow_status"],
-                        record["last_error"],
-                        _sql_bool(record["planner_used"]),
-                        record["planner_status"],
-                        record["planner_error"],
-                        record["started_at"],
-                        record["completed_at"],
-                        record["created_at"],
-                        record["updated_at"],
-                    ),
-                )
-        except sqlite3.IntegrityError as exc:
-            raise DuplicateRecordError(str(exc)) from exc
+        with write_transaction(self.db, operation="create_investigation") as conn:
+            conn.execute(
+                """
+                INSERT INTO investigations (
+                    id, incident_id, investigation_number, status, summary,
+                    suspected_root_cause, report, thread_id, workflow_status,
+                    last_error, planner_used, planner_status, planner_error,
+                    started_at, completed_at, created_at, updated_at, tenant_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    record["id"],
+                    record["incident_id"],
+                    record["investigation_number"],
+                    record["status"],
+                    record["summary"],
+                    record["suspected_root_cause"],
+                    None,
+                    record["thread_id"],
+                    record["workflow_status"],
+                    record["last_error"],
+                    _sql_bool(record["planner_used"]),
+                    record["planner_status"],
+                    record["planner_error"],
+                    record["started_at"],
+                    record["completed_at"],
+                    record["created_at"],
+                    record["updated_at"],
+                    record["tenant_id"],
+                ),
+            )
         return self._investigation_from_row(record)
 
-    def get_investigation(self, investigation_id: str) -> Investigation | None:
+    def get_investigation(
+        self, investigation_id: str, *, tenant_id: str
+    ) -> Investigation | None:
+        """Return a tenant-owned investigation, or ``None``.
+
+        ``tenant_id`` is mandatory and keyword-only. A foreign record is
+        indistinguishable from a missing one: both return ``None``.
+        """
+        tenant_id = require_tenant_id(tenant_id)
         with self.db.transaction() as conn:
+            if not _has_tenant_column(conn, "investigations"):
+                return None
             row = conn.execute(
-                "SELECT * FROM investigations WHERE id = ?", (investigation_id,)
+                "SELECT * FROM investigations WHERE id = ? AND tenant_id = ?",
+                (investigation_id, tenant_id),
             ).fetchone()
             if row is None:
                 return None
             return self._investigation_from_row(row)
 
-    def list_investigations(self, incident_id: str) -> list[Investigation]:
+    def list_investigations(
+        self, incident_id: str, *, tenant_id: str
+    ) -> list[Investigation]:
+        """List tenant-owned investigations for a tenant-owned incident.
+
+        The join verifies both sides: the parent incident and the investigation
+        must carry the same tenant, so a caller-side parent check is not the
+        only protection.
+        """
+        tenant_id = require_tenant_id(tenant_id)
         with self.db.transaction() as conn:
+            if not _has_tenant_column(conn, "investigations") or not _has_tenant_column(
+                conn, "incidents"
+            ):
+                return []
             rows = conn.execute(
-                "SELECT * FROM investigations WHERE incident_id = ? ORDER BY created_at DESC",
-                (incident_id,),
+                "SELECT v.* FROM investigations v "
+                "JOIN incidents i ON i.id = v.incident_id AND i.tenant_id = v.tenant_id "
+                "WHERE v.incident_id = ? AND v.tenant_id = ? "
+                "ORDER BY v.created_at DESC",
+                (incident_id, tenant_id),
             ).fetchall()
             return [self._investigation_from_row(row) for row in rows]
 
     def list_all_investigations(
         self,
         *,
+        tenant_id: str,
         limit: int = 50,
         offset: int = 0,
         status: str | None = None,
         workflow_status: str | None = None,
         incident_id: str | None = None,
     ) -> list[Investigation]:
-        query = "SELECT * FROM investigations WHERE 1=1"
-        params: list[Any] = []
+        tenant_id = require_tenant_id(tenant_id)
+        query = "SELECT * FROM investigations WHERE tenant_id = ?"
+        params: list[Any] = [tenant_id]
         if status is not None:
             query += " AND status = ?"
             params.append(status)
@@ -465,17 +590,21 @@ class IncidentRepository:
         query += " ORDER BY created_at DESC LIMIT ? OFFSET ?"
         params.extend([limit, offset])
         with self.db.transaction() as conn:
+            if not _has_tenant_column(conn, "investigations"):
+                return []
             rows = conn.execute(query, params).fetchall()
             return [self._investigation_from_row(row) for row in rows]
 
     def count_investigations(
         self,
         *,
+        tenant_id: str,
         status: str | None = None,
         workflow_status: str | None = None,
     ) -> int:
-        query = "SELECT COUNT(*) AS c FROM investigations WHERE 1=1"
-        params: list[Any] = []
+        tenant_id = require_tenant_id(tenant_id)
+        query = "SELECT COUNT(*) AS c FROM investigations WHERE tenant_id = ?"
+        params: list[Any] = [tenant_id]
         if status is not None:
             query += " AND status = ?"
             params.append(status)
@@ -483,36 +612,63 @@ class IncidentRepository:
             query += " AND workflow_status = ?"
             params.append(workflow_status)
         with self.db.transaction() as conn:
+            if not _has_tenant_column(conn, "investigations"):
+                return 0
             row = conn.execute(query, params).fetchone()
             return int(row["c"])
 
-    def group_incidents_by(self, field: str) -> dict[str, int]:
+    def group_incidents_by(self, field: str, *, tenant_id: str) -> dict[str, int]:
+        """Group tenant-owned incidents; the tenant filter precedes GROUP BY.
+
+        ``tenant_id`` is mandatory and keyword-only, and is validated before
+        any SQL runs. ``field`` is checked against an allowlist because it is
+        interpolated into the statement as a column name; a requested grouping
+        field can never reach SQL unchecked.
+        """
+        tenant_id = require_tenant_id(tenant_id)
         allowed = {"severity", "status", "priority", "environment", "service_name"}
         if field not in allowed:
             raise ValueError("unsupported incident grouping field")
         with self.db.transaction() as conn:
+            if not _has_tenant_column(conn, "incidents"):
+                return {}
             rows = conn.execute(
                 f"SELECT COALESCE({field}, 'unspecified') AS name, "
-                f"COUNT(*) AS c FROM incidents GROUP BY {field} ORDER BY c DESC"
+                f"COUNT(*) AS c FROM incidents WHERE tenant_id = ? "
+                f"GROUP BY {field} ORDER BY c DESC",
+                (tenant_id,),
             ).fetchall()
             return {str(row["name"]): int(row["c"]) for row in rows}
 
-    def group_investigations_by(self, field: str) -> dict[str, int]:
+    def group_investigations_by(self, field: str, *, tenant_id: str) -> dict[str, int]:
+        """Group tenant-owned investigations; the tenant filter precedes GROUP BY."""
+        tenant_id = require_tenant_id(tenant_id)
         allowed = {"status", "workflow_status"}
         if field not in allowed:
             raise ValueError("unsupported investigation grouping field")
         with self.db.transaction() as conn:
+            if not _has_tenant_column(conn, "investigations"):
+                return {}
             rows = conn.execute(
                 f"SELECT COALESCE({field}, 'unspecified') AS name, "
-                f"COUNT(*) AS c FROM investigations GROUP BY {field} ORDER BY c DESC"
+                f"COUNT(*) AS c FROM investigations WHERE tenant_id = ? "
+                f"GROUP BY {field} ORDER BY c DESC",
+                (tenant_id,),
             ).fetchall()
             return {str(row["name"]): int(row["c"]) for row in rows}
 
     def update_investigation(
-        self, investigation_id: str, changes: dict[str, Any]
+        self, investigation_id: str, changes: dict[str, Any], *, tenant_id: str
     ) -> Investigation | None:
-        if not changes:
-            return self.get_investigation(investigation_id)
+        """Update an investigation owned by ``tenant_id``.
+
+        ``tenant_id`` is mandatory and keyword-only. It is validated before the
+        transaction and included in the WHERE clause, so an update can never
+        cross a tenant boundary and a foreign record is indistinguishable from
+        a missing one (both return ``None``).
+        """
+        tenant_id = require_tenant_id(tenant_id)
+        ensure_tenant_schema_ready(self.db)
         allowed = {
             "status",
             "summary",
@@ -533,22 +689,32 @@ class IncidentRepository:
         if "report" in fields and fields["report"] is not None:
             fields["report"] = _json_dumps(fields["report"])
         if not fields:
-            return self.get_investigation(investigation_id)
+            with self.db.transaction() as conn:
+                row = conn.execute(
+                    "SELECT * FROM investigations WHERE id = ? AND tenant_id = ?",
+                    (investigation_id, tenant_id),
+                ).fetchone()
+                return self._investigation_from_row(row) if row is not None else None
         fields["updated_at"] = _now()
         assignments = ", ".join(f"{key} = ?" for key in fields)
-        params = list(fields.values()) + [investigation_id]
+        params = list(fields.values()) + [investigation_id, tenant_id]
         with self.db.transaction() as conn:
             cur = conn.execute(
-                f"UPDATE investigations SET {assignments} WHERE id = ?",
+                f"UPDATE investigations SET {assignments} WHERE id = ? AND tenant_id = ?",
                 params,
             )
             if cur.rowcount == 0:
                 return None
-        return self.get_investigation(investigation_id)
+        return self.get_investigation(investigation_id, tenant_id=tenant_id)
 
     # Evidence
 
-    def create_evidence(self, data: dict[str, Any]) -> Evidence:
+    def create_evidence(
+        self, data: dict[str, Any], *, tenant_id: str
+    ) -> Evidence:
+        tenant_id = require_tenant_id(tenant_id)
+        ensure_tenant_schema_ready(self.db)
+
         evidence_id = _new_id()
         now = _now()
         record = {
@@ -559,14 +725,15 @@ class IncidentRepository:
             "content": data.get("content"),
             "metadata": data.get("metadata") or {},
             "created_at": now,
+            "tenant_id": tenant_id,
         }
-        with self.db.transaction() as conn:
+        with write_transaction(self.db, operation="create_evidence") as conn:
             conn.execute(
                 """
                 INSERT INTO evidence (
                     id, investigation_id, evidence_type, source, content, metadata,
-                    created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    created_at, tenant_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     record["id"],
@@ -580,6 +747,7 @@ class IncidentRepository:
                     ),
                     _json_dumps(record["metadata"]),
                     record["created_at"],
+                    record["tenant_id"],
                 ),
             )
         return Evidence(
@@ -592,17 +760,36 @@ class IncidentRepository:
             created_at=record["created_at"],
         )
 
-    def list_evidence(self, investigation_id: str) -> list[Evidence]:
+    def list_evidence(self, investigation_id: str, *, tenant_id: str) -> list[Evidence]:
+        """List evidence for a tenant-owned investigation.
+
+        The join requires the parent investigation to carry the same tenant, so
+        evidence cannot be read through a foreign investigation.
+        """
+        tenant_id = require_tenant_id(tenant_id)
         with self.db.transaction() as conn:
+            if not _has_tenant_column(conn, "evidence") or not _has_tenant_column(
+                conn, "investigations"
+            ):
+                return []
             rows = conn.execute(
-                "SELECT * FROM evidence WHERE investigation_id = ? ORDER BY created_at ASC",
-                (investigation_id,),
+                "SELECT e.* FROM evidence e "
+                "JOIN investigations v ON v.id = e.investigation_id "
+                "AND v.tenant_id = e.tenant_id "
+                "WHERE e.investigation_id = ? AND e.tenant_id = ? "
+                "ORDER BY e.created_at ASC",
+                (investigation_id, tenant_id),
             ).fetchall()
             return [self._evidence_from_row(row) for row in rows]
 
     # Approvals
 
-    def create_approval(self, data: dict[str, Any]) -> Approval:
+    def create_approval(
+        self, data: dict[str, Any], *, tenant_id: str
+    ) -> Approval:
+        tenant_id = require_tenant_id(tenant_id)
+        ensure_tenant_schema_ready(self.db)
+
         approval_id = _new_id()
         now = _now()
         record = {
@@ -616,14 +803,16 @@ class IncidentRepository:
             "decided_by": None,
             "decision_reason": None,
             "created_at": now,
+            "tenant_id": tenant_id,
         }
-        with self.db.transaction() as conn:
+        with write_transaction(self.db, operation="create_approval") as conn:
             conn.execute(
                 """
                 INSERT INTO approvals (
                     id, incident_id, investigation_id, approval_type, status,
-                    requested_at, decided_at, decided_by, decision_reason, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    requested_at, decided_at, decided_by, decision_reason, created_at,
+                    tenant_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     record["id"],
@@ -636,13 +825,21 @@ class IncidentRepository:
                     record["decided_by"],
                     record["decision_reason"],
                     record["created_at"],
+                    record["tenant_id"],
                 ),
             )
         return self._approval_from_row(record)
 
-    def get_approval(self, approval_id: str) -> Approval | None:
+    def get_approval(self, approval_id: str, *, tenant_id: str) -> Approval | None:
+        """Return a tenant-owned approval, or ``None``."""
+        tenant_id = require_tenant_id(tenant_id)
         with self.db.transaction() as conn:
-            row = conn.execute("SELECT * FROM approvals WHERE id = ?", (approval_id,)).fetchone()
+            if not _has_tenant_column(conn, "approvals"):
+                return None
+            row = conn.execute(
+                "SELECT * FROM approvals WHERE id = ? AND tenant_id = ?",
+                (approval_id, tenant_id),
+            ).fetchone()
             if row is None:
                 return None
             return self._approval_from_row(row)
@@ -650,58 +847,104 @@ class IncidentRepository:
     def list_approvals(
         self,
         *,
+        tenant_id: str,
         incident_id: str | None = None,
         investigation_id: str | None = None,
         status: str | None = None,
         limit: int = 1000,
         offset: int = 0,
     ) -> list[Approval]:
-        query = "SELECT * FROM approvals WHERE 1=1"
+        """List tenant-owned approvals with tenant-safe parent checks.
+
+        Every approval is joined to its incident (and, when an investigation
+        filter is supplied, to that investigation) with tenant equality on both
+        sides, so filtering the approvals table alone is never sufficient.
+        """
+        tenant_id = require_tenant_id(tenant_id)
+        query = (
+            "SELECT a.* FROM approvals a "
+            "JOIN incidents i ON i.id = a.incident_id AND i.tenant_id = a.tenant_id"
+        )
         params: list[Any] = []
+        if investigation_id is not None:
+            query += (
+                " JOIN investigations v ON v.id = a.investigation_id "
+                "AND v.tenant_id = a.tenant_id AND v.incident_id = a.incident_id"
+            )
+        query += " WHERE a.tenant_id = ?"
+        params.append(tenant_id)
         if incident_id is not None:
-            query += " AND incident_id = ?"
+            query += " AND a.incident_id = ?"
             params.append(incident_id)
         if investigation_id is not None:
-            query += " AND investigation_id = ?"
+            query += " AND a.investigation_id = ?"
             params.append(investigation_id)
         if status is not None:
-            query += " AND status = ?"
+            query += " AND a.status = ?"
             params.append(status)
-        query += " ORDER BY created_at DESC LIMIT ? OFFSET ?"
+        query += " ORDER BY a.created_at DESC LIMIT ? OFFSET ?"
         params.extend([limit, offset])
         with self.db.transaction() as conn:
+            if not _has_tenant_column(conn, "approvals") or not _has_tenant_column(
+                conn, "incidents"
+            ):
+                return []
             rows = conn.execute(query, params).fetchall()
             return [self._approval_from_row(row) for row in rows]
 
-    def count_approvals(self, *, status: str | None = None) -> int:
-        query = "SELECT COUNT(*) AS c FROM approvals WHERE 1=1"
-        params: list[Any] = []
+    def count_approvals(self, *, tenant_id: str, status: str | None = None) -> int:
+        tenant_id = require_tenant_id(tenant_id)
+        query = (
+            "SELECT COUNT(*) AS c FROM approvals a "
+            "JOIN incidents i ON i.id = a.incident_id AND i.tenant_id = a.tenant_id "
+            "WHERE a.tenant_id = ?"
+        )
+        params: list[Any] = [tenant_id]
         if status is not None:
-            query += " AND status = ?"
+            query += " AND a.status = ?"
             params.append(status)
         with self.db.transaction() as conn:
+            if not _has_tenant_column(conn, "approvals") or not _has_tenant_column(
+                conn, "incidents"
+            ):
+                return 0
             row = conn.execute(query, params).fetchone()
             return int(row["c"])
 
-    def update_approval(self, approval_id: str, changes: dict[str, Any]) -> Approval | None:
+    def update_approval(
+        self, approval_id: str, changes: dict[str, Any], *, tenant_id: str
+    ) -> Approval | None:
+        """Update an approval owned by ``tenant_id`` (keyword-only, mandatory)."""
+        tenant_id = require_tenant_id(tenant_id)
+        ensure_tenant_schema_ready(self.db)
         allowed = {"status", "decided_at", "decided_by", "decision_reason"}
         fields = {k: v for k, v in changes.items() if k in allowed}
         if not fields:
-            return self.get_approval(approval_id)
+            with self.db.transaction() as conn:
+                row = conn.execute(
+                    "SELECT * FROM approvals WHERE id = ? AND tenant_id = ?",
+                    (approval_id, tenant_id),
+                ).fetchone()
+                return self._approval_from_row(row) if row is not None else None
         assignments = ", ".join(f"{key} = ?" for key in fields)
-        params = list(fields.values()) + [approval_id]
+        params = list(fields.values()) + [approval_id, tenant_id]
         with self.db.transaction() as conn:
             cur = conn.execute(
-                f"UPDATE approvals SET {assignments} WHERE id = ?",
+                f"UPDATE approvals SET {assignments} WHERE id = ? AND tenant_id = ?",
                 params,
             )
             if cur.rowcount == 0:
                 return None
-        return self.get_approval(approval_id)
+        return self.get_approval(approval_id, tenant_id=tenant_id)
 
     # Resolutions
 
-    def create_resolution(self, data: dict[str, Any]) -> Resolution:
+    def create_resolution(
+        self, data: dict[str, Any], *, tenant_id: str
+    ) -> Resolution:
+        tenant_id = require_tenant_id(tenant_id)
+        ensure_tenant_schema_ready(self.db)
+
         resolution_id = _new_id()
         now = _now()
         record = {
@@ -713,14 +956,16 @@ class IncidentRepository:
             "resolved_by": data.get("resolved_by"),
             "resolution_status": data.get("resolution_status", "recorded"),
             "created_at": now,
+            "tenant_id": tenant_id,
         }
-        with self.db.transaction() as conn:
+        with write_transaction(self.db, operation="create_resolution") as conn:
             conn.execute(
                 """
                 INSERT INTO resolutions (
                     id, incident_id, investigation_id, resolution_summary,
-                    resolution_details, resolved_by, resolution_status, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    resolution_details, resolved_by, resolution_status, created_at,
+                    tenant_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     record["id"],
@@ -731,15 +976,25 @@ class IncidentRepository:
                     record["resolved_by"],
                     record["resolution_status"],
                     record["created_at"],
+                    record["tenant_id"],
                 ),
             )
         return self._resolution_from_row(record)
 
-    def list_resolutions(self, incident_id: str) -> list[Resolution]:
+    def list_resolutions(self, incident_id: str, *, tenant_id: str) -> list[Resolution]:
+        """List resolutions for a tenant-owned incident (both sides checked)."""
+        tenant_id = require_tenant_id(tenant_id)
         with self.db.transaction() as conn:
+            if not _has_tenant_column(conn, "resolutions") or not _has_tenant_column(
+                conn, "incidents"
+            ):
+                return []
             rows = conn.execute(
-                "SELECT * FROM resolutions WHERE incident_id = ? ORDER BY created_at DESC",
-                (incident_id,),
+                "SELECT r.* FROM resolutions r "
+                "JOIN incidents i ON i.id = r.incident_id AND i.tenant_id = r.tenant_id "
+                "WHERE r.incident_id = ? AND r.tenant_id = ? "
+                "ORDER BY r.created_at DESC",
+                (incident_id, tenant_id),
             ).fetchall()
             return [self._resolution_from_row(row) for row in rows]
 
@@ -750,9 +1005,13 @@ class IncidentRepository:
         *,
         incident_id: str,
         event_type: str,
+        tenant_id: str,
         actor: str | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> IncidentEvent:
+        tenant_id = require_tenant_id(tenant_id)
+        ensure_tenant_schema_ready(self.db)
+
         event_id = _new_id()
         now = _now()
         record = {
@@ -762,13 +1021,15 @@ class IncidentRepository:
             "actor": actor,
             "metadata": metadata or {},
             "created_at": now,
+            "tenant_id": tenant_id,
         }
-        with self.db.transaction() as conn:
+        with write_transaction(self.db, operation="create_incident_event") as conn:
             conn.execute(
                 """
                 INSERT INTO incident_events (
-                    id, incident_id, event_type, actor, metadata, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?)
+                    id, incident_id, event_type, actor, metadata, created_at,
+                    tenant_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     record["id"],
@@ -777,27 +1038,45 @@ class IncidentRepository:
                     record["actor"],
                     _json_dumps(record["metadata"]),
                     record["created_at"],
+                    record["tenant_id"],
                 ),
             )
         return self._incident_event_from_row(record)
 
-    def list_incident_events(self, incident_id: str) -> list[IncidentEvent]:
+    def list_incident_events(
+        self, incident_id: str, *, tenant_id: str
+    ) -> list[IncidentEvent]:
+        """List events for a tenant-owned incident (both sides checked)."""
+        tenant_id = require_tenant_id(tenant_id)
         with self.db.transaction() as conn:
+            if not _has_tenant_column(conn, "incident_events") or not _has_tenant_column(
+                conn, "incidents"
+            ):
+                return []
             rows = conn.execute(
-                "SELECT * FROM incident_events WHERE incident_id = ? ORDER BY created_at ASC",
-                (incident_id,),
+                "SELECT e.* FROM incident_events e "
+                "JOIN incidents i ON i.id = e.incident_id AND i.tenant_id = e.tenant_id "
+                "WHERE e.incident_id = ? AND e.tenant_id = ? "
+                "ORDER BY e.created_at ASC",
+                (incident_id, tenant_id),
             ).fetchall()
             return [self._incident_event_from_row(row) for row in rows]
 
     # Row converters
 
     def _incident_from_row(self, row: Any) -> Incident:
-        data = dict(row) if not isinstance(row, dict) else row
-        return Incident(**data)
+        data = dict(row) if not isinstance(row, dict) else dict(row)
+        tenant_id = data.pop("tenant_id", None)
+        obj = Incident(**data)
+        obj._tenant_id = tenant_id
+        return obj
 
     def _ticket_from_row(self, row: Any) -> Ticket:
-        data = dict(row) if not isinstance(row, dict) else row
-        return Ticket(**data)
+        data = dict(row) if not isinstance(row, dict) else dict(row)
+        tenant_id = data.pop("tenant_id", None)
+        obj = Ticket(**data)
+        obj._tenant_id = tenant_id
+        return obj
 
     def _investigation_from_row(self, row: Any) -> Investigation:
         data = dict(row) if not isinstance(row, dict) else dict(row)
@@ -810,23 +1089,38 @@ class IncidentRepository:
         data.setdefault("planner_error", None)
         if data["planner_used"] is not None:
             data["planner_used"] = bool(data["planner_used"])
-        return Investigation(**data)
+        tenant_id = data.pop("tenant_id", None)
+        obj = Investigation(**data)
+        obj._tenant_id = tenant_id
+        return obj
 
     def _evidence_from_row(self, row: Any) -> Evidence:
-        data = dict(row) if not isinstance(row, dict) else row
+        data = dict(row) if not isinstance(row, dict) else dict(row)
         data["content"] = _json_loads(data.get("content"))
         data["metadata"] = _json_loads(data.get("metadata")) or {}
-        return Evidence(**data)
+        tenant_id = data.pop("tenant_id", None)
+        obj = Evidence(**data)
+        obj._tenant_id = tenant_id
+        return obj
 
     def _approval_from_row(self, row: Any) -> Approval:
-        data = dict(row) if not isinstance(row, dict) else row
-        return Approval(**data)
+        data = dict(row) if not isinstance(row, dict) else dict(row)
+        tenant_id = data.pop("tenant_id", None)
+        obj = Approval(**data)
+        obj._tenant_id = tenant_id
+        return obj
 
     def _resolution_from_row(self, row: Any) -> Resolution:
-        data = dict(row) if not isinstance(row, dict) else row
-        return Resolution(**data)
+        data = dict(row) if not isinstance(row, dict) else dict(row)
+        tenant_id = data.pop("tenant_id", None)
+        obj = Resolution(**data)
+        obj._tenant_id = tenant_id
+        return obj
 
     def _incident_event_from_row(self, row: Any) -> IncidentEvent:
-        data = dict(row) if not isinstance(row, dict) else row
+        data = dict(row) if not isinstance(row, dict) else dict(row)
         data["metadata"] = _json_loads(data.get("metadata")) or {}
-        return IncidentEvent(**data)
+        tenant_id = data.pop("tenant_id", None)
+        obj = IncidentEvent(**data)
+        obj._tenant_id = tenant_id
+        return obj

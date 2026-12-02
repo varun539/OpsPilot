@@ -8,11 +8,10 @@ rules.
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import Any, NoReturn
 
 from mcp.server.mcpserver import MCPServer
 
-from ..incidents import IncidentService
 from ..incidents.exceptions import (
     IncidentError,
     IncidentNotFoundError,
@@ -39,7 +38,7 @@ from ..investigation_tools import (
 from ..investigation_tools import (
     validate_configuration as canonical_validate_configuration,
 )
-from ..retrieval import ALLOWED_FILTER_FIELDS
+from .auth import require_mcp_role, require_mcp_tenant
 from .dependencies import MCPDependencies
 from .exceptions import MCPToolError
 
@@ -71,12 +70,12 @@ def _clamp_int(value: Any, *, minimum: int, maximum: int, name: str) -> int:
 
 def _require_text(value: Any, *, name: str, max_chars: int) -> str:
     if value is None:
-        raise MCPToolError(f"{name} is required")
+        raise MCPToolError("required field is missing")
     text = str(value)
     if not text.strip():
-        raise MCPToolError(f"{name} must not be empty")
+        raise MCPToolError("required field must not be empty")
     if len(text) > max_chars:
-        raise MCPToolError(f"{name} exceeds {max_chars} characters")
+        raise MCPToolError(f"field exceeds {max_chars} characters")
     return text
 
 
@@ -121,63 +120,62 @@ def _resolution_to_dict(resolution: Any) -> dict[str, Any]:
     return dict(resolution)
 
 
-def _search_result_to_dict(result: Any) -> dict[str, Any]:
-    data = {
-        "chunk_id": getattr(result, "chunk_id", None),
-        "parent_chunk_id": getattr(result, "parent_chunk_id", None),
-        "doc_id": getattr(result, "doc_id", None),
-        "title": getattr(result, "title", None),
-        "category": getattr(result, "category", None),
-        "component": getattr(result, "component", None),
-        "severity": getattr(result, "severity", None),
-        "source_path": getattr(result, "source_path", None),
-        "chunk_text": getattr(result, "chunk_text", None),
-        "cosine_distance": getattr(result, "cosine_distance", None),
-        "semantic_similarity": getattr(result, "semantic_similarity", None),
-        "semantic_rank": getattr(result, "semantic_rank", None),
-        "bm25_score": getattr(result, "bm25_score", None),
-        "bm25_rank": getattr(result, "bm25_rank", None),
-        "rrf_score": getattr(result, "rrf_score", None),
-        "reranker_score": getattr(result, "reranker_score", None),
-        "final_rank": getattr(result, "final_rank", None),
-        "tokenizer_name": getattr(result, "tokenizer_name", None),
-        "tokenizer_revision": getattr(result, "tokenizer_revision", None),
-        "token_count": getattr(result, "token_count", None),
-        "source_char_start": getattr(result, "source_char_start", None),
-        "source_char_end": getattr(result, "source_char_end", None),
-        "metadata": getattr(result, "metadata", None),
-    }
-    return data
-
-
 def _diagnostic_to_dict(result: Any) -> dict[str, Any]:
     if hasattr(result, "model_dump"):
         return result.model_dump(mode="json")
     return json.loads(json.dumps(result, default=str))
 
 
-def _handle_incident_error(exc: Exception) -> None:
+def _authorize_diagnostic_tool(deps: MCPDependencies) -> None:
+    """Require a viewer on authenticated transports; allow local STDIO.
+
+    Diagnostics operate only on caller-supplied data and never touch
+    tenant-owned storage, so local process isolation remains the boundary for
+    STDIO while every remote invocation must carry a verified identity.
+    """
+    if deps.requires_authentication:
+        require_mcp_role("viewer")
+
+
+def _serialize_value(value: Any) -> Any:
+    if hasattr(value, "model_dump"):
+        return value.model_dump(mode="json")
+    return value
+
+
+def _history_to_dict(history: dict[str, Any]) -> dict[str, Any]:
+    serialized: dict[str, Any] = {}
+    for key, value in history.items():
+        if isinstance(value, list):
+            serialized[key] = [_serialize_value(item) for item in value]
+        else:
+            serialized[key] = _serialize_value(value)
+    return serialized
+
+
+def _handle_incident_error(exc: Exception) -> NoReturn:
+    # Client-visible messages are fixed strings: an incident exception message is
+    # application-owned today, but MCP responses must never depend on that.
     if isinstance(exc, (IncidentNotFoundError, TicketNotFoundError, InvestigationNotFoundError)):
-        raise MCPToolError(str(exc)) from exc
+        raise MCPToolError("record not found") from exc
     if isinstance(exc, InvalidInputError):
-        raise MCPToolError(f"invalid input: {exc}") from exc
+        raise MCPToolError("invalid input") from exc
     if isinstance(exc, InvalidStateTransitionError):
-        raise MCPToolError(f"invalid state transition: {exc}") from exc
+        raise MCPToolError("invalid state transition") from exc
     if isinstance(exc, IncidentError):
-        raise MCPToolError(f"incident operation failed: {exc}") from exc
+        raise MCPToolError("incident operation failed") from exc
     raise MCPToolError("operation failed") from exc
 
 
 def register_tools(server: MCPServer, deps: MCPDependencies) -> None:
     """Register all controlled MCP tools on ``server``."""
 
-    service: IncidentService = deps.incident_service
-
     @server.tool(
         name="search_knowledge_base",
         description=(
             "Search the OpsPilot technical knowledge base using hybrid retrieval. "
-            "Returns ranked chunks with provenance and metadata. Read-only."
+            "Currently unavailable: global knowledge search stays fail-closed until "
+            "retrieval is tenant-partitioned."
         ),
     )
     def search_knowledge_base(
@@ -185,28 +183,12 @@ def register_tools(server: MCPServer, deps: MCPDependencies) -> None:
         top_k: int = 5,
         filters: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        query_text = _require_text(query, name="query", max_chars=_MAX_QUERY_CHARS)
-        bounded_top_k = _clamp_int(top_k, minimum=1, maximum=_MAX_TOP_K, name="top_k")
-        validated_filters: dict[str, Any] | None = None
-        if filters is not None:
-            if not isinstance(filters, dict):
-                raise MCPToolError("filters must be an object")
-            validated_filters = {}
-            for key, value in filters.items():
-                if key not in ALLOWED_FILTER_FIELDS:
-                    raise MCPToolError(f"unsupported filter field: {key!r}")
-                validated_filters[key] = value
-        try:
-            engine = deps.get_search_engine()
-            results = engine.search(query_text, top_k=bounded_top_k, filters=validated_filters)
-        except Exception as exc:  # pragma: no cover - defensive
-            raise MCPToolError("knowledge base search failed") from exc
-        return {
-            "query": query_text,
-            "top_k": bounded_top_k,
-            "result_count": len(results),
-            "results": [_search_result_to_dict(item) for item in results],
-        }
+        # Phase 26.3.2 Stage 5: remote callers must be authenticated viewers
+        # with a tenant context, but global knowledge search stays fail-closed
+        # until retrieval is tenant-partitioned in Phase 26.4.
+        if deps.requires_authentication:
+            require_mcp_tenant(minimum_role="viewer")
+        raise MCPToolError("knowledge base search unavailable")
 
     @server.tool(
         name="analyze_logs",
@@ -222,6 +204,7 @@ def register_tools(server: MCPServer, deps: MCPDependencies) -> None:
         redact_secrets: bool = True,
         truncate: bool = True,
     ) -> dict[str, Any]:
+        _authorize_diagnostic_tool(deps)
         text = _require_text(log_text, name="log_text", max_chars=_MAX_LOG_CHARS)
         bounded_chars = _clamp_int(
             max_input_chars, minimum=1, maximum=_MAX_LOG_CHARS, name="max_input_chars"
@@ -236,7 +219,7 @@ def register_tools(server: MCPServer, deps: MCPDependencies) -> None:
                 truncate=truncate,
             )
         except Exception as exc:
-            raise MCPToolError(f"log analysis failed: {exc}") from exc
+            raise MCPToolError("log analysis failed") from exc
         return _diagnostic_to_dict(result)
 
     @server.tool(
@@ -250,6 +233,7 @@ def register_tools(server: MCPServer, deps: MCPDependencies) -> None:
         redact_secrets: bool = True,
         truncate: bool = True,
     ) -> dict[str, Any]:
+        _authorize_diagnostic_tool(deps)
         text = _require_text(trace_text, name="trace_text", max_chars=_MAX_TRACE_CHARS)
         bounded_chars = _clamp_int(
             max_input_chars, minimum=1, maximum=_MAX_TRACE_CHARS, name="max_input_chars"
@@ -264,7 +248,7 @@ def register_tools(server: MCPServer, deps: MCPDependencies) -> None:
                 truncate=truncate,
             )
         except Exception as exc:
-            raise MCPToolError(f"stack trace analysis failed: {exc}") from exc
+            raise MCPToolError("stack trace analysis failed") from exc
         return _diagnostic_to_dict(result)
 
     @server.tool(
@@ -277,6 +261,7 @@ def register_tools(server: MCPServer, deps: MCPDependencies) -> None:
         headers: dict[str, Any] | None = None,
         retry_after: Any = None,
     ) -> dict[str, Any]:
+        _authorize_diagnostic_tool(deps)
         try:
             code = int(status_code)
         except (TypeError, ValueError) as exc:
@@ -297,7 +282,7 @@ def register_tools(server: MCPServer, deps: MCPDependencies) -> None:
         try:
             result = canonical_classify_http_error(code, **options)
         except Exception as exc:
-            raise MCPToolError(f"http classification failed: {exc}") from exc
+            raise MCPToolError("http classification failed") from exc
         return _diagnostic_to_dict(result)
 
     @server.tool(
@@ -312,6 +297,7 @@ def register_tools(server: MCPServer, deps: MCPDependencies) -> None:
         environment: str | None = None,
         redact_secrets: bool = True,
     ) -> dict[str, Any]:
+        _authorize_diagnostic_tool(deps)
         if not isinstance(config, dict):
             raise MCPToolError("config must be an object")
         try:
@@ -334,7 +320,7 @@ def register_tools(server: MCPServer, deps: MCPDependencies) -> None:
         try:
             result = canonical_validate_configuration(config, **options)
         except Exception as exc:
-            raise MCPToolError(f"configuration validation failed: {exc}") from exc
+            raise MCPToolError("configuration validation failed") from exc
         return _diagnostic_to_dict(result)
 
     @server.tool(
@@ -347,6 +333,7 @@ def register_tools(server: MCPServer, deps: MCPDependencies) -> None:
         redact_secrets: bool = True,
         truncate: bool = True,
     ) -> dict[str, Any]:
+        _authorize_diagnostic_tool(deps)
         text = _require_text(error_text, name="error_text", max_chars=_MAX_ERROR_CHARS)
         bounded_chars = _clamp_int(
             max_input_chars, minimum=1, maximum=_MAX_ERROR_CHARS, name="max_input_chars"
@@ -359,7 +346,7 @@ def register_tools(server: MCPServer, deps: MCPDependencies) -> None:
                 truncate=truncate,
             )
         except Exception as exc:
-            raise MCPToolError(f"database diagnosis failed: {exc}") from exc
+            raise MCPToolError("database diagnosis failed") from exc
         return _diagnostic_to_dict(result)
 
     @server.tool(
@@ -372,6 +359,7 @@ def register_tools(server: MCPServer, deps: MCPDependencies) -> None:
         time_window_minutes: float = 5.0,
         redact_secrets: bool = True,
     ) -> dict[str, Any]:
+        _authorize_diagnostic_tool(deps)
         if not isinstance(events, list):
             raise MCPToolError("events must be a list")
         try:
@@ -391,7 +379,7 @@ def register_tools(server: MCPServer, deps: MCPDependencies) -> None:
         try:
             result = canonical_correlate_incidents(events, **options)
         except Exception as exc:
-            raise MCPToolError(f"incident correlation failed: {exc}") from exc
+            raise MCPToolError("incident correlation failed") from exc
         return _diagnostic_to_dict(result)
 
     @server.tool(
@@ -407,30 +395,23 @@ def register_tools(server: MCPServer, deps: MCPDependencies) -> None:
         environment: str | None = None,
         service_name: str | None = None,
     ) -> dict[str, Any]:
+        tenant = require_mcp_tenant(minimum_role="operator")
         title_text = _require_text(title, name="title", max_chars=_MAX_TEXT_FIELD_CHARS)
         payload: dict[str, Any] = {
             "title": title_text,
             "severity": severity,
             "priority": priority,
         }
-        if description is not None:
-            payload["description"] = _require_text(
-                description, name="description", max_chars=_MAX_TEXT_FIELD_CHARS
-            )
-        if source is not None:
-            payload["source"] = _require_text(
-                source, name="source", max_chars=_MAX_TEXT_FIELD_CHARS
-            )
-        if environment is not None:
-            payload["environment"] = _require_text(
-                environment, name="environment", max_chars=_MAX_TEXT_FIELD_CHARS
-            )
-        if service_name is not None:
-            payload["service_name"] = _require_text(
-                service_name, name="service_name", max_chars=_MAX_TEXT_FIELD_CHARS
-            )
+        for key, value in (
+            ("description", description),
+            ("source", source),
+            ("environment", environment),
+            ("service_name", service_name),
+        ):
+            if value is not None:
+                payload[key] = _require_text(value, name=key, max_chars=_MAX_TEXT_FIELD_CHARS)
         try:
-            incident = service.create_incident(payload)
+            incident = deps.incident_service.create_incident(payload, tenant=tenant)
         except Exception as exc:
             _handle_incident_error(exc)
         return _incident_to_dict(incident)
@@ -440,14 +421,10 @@ def register_tools(server: MCPServer, deps: MCPDependencies) -> None:
         description="Retrieve an incident by ID or incident number.",
     )
     def get_incident(incident_id: str) -> dict[str, Any]:
+        tenant = require_mcp_tenant(minimum_role="viewer")
         value = _require_id(incident_id, name="incident_id")
         try:
-            incident = service.get_incident(value)
-        except IncidentNotFoundError:
-            try:
-                incident = service.get_incident_by_number(value)
-            except IncidentNotFoundError as exc:
-                raise MCPToolError(str(exc)) from exc
+            incident = deps.incident_service.get_incident(value, tenant=tenant)
         except Exception as exc:
             _handle_incident_error(exc)
         return _incident_to_dict(incident)
@@ -462,19 +439,23 @@ def register_tools(server: MCPServer, deps: MCPDependencies) -> None:
         status: str | None = None,
         severity: str | None = None,
     ) -> dict[str, Any]:
+        tenant = require_mcp_tenant(minimum_role="viewer")
         bounded_limit = _clamp_int(limit, minimum=1, maximum=_MAX_LIMIT, name="limit")
         bounded_offset = _clamp_int(offset, minimum=0, maximum=_MAX_OFFSET, name="offset")
         try:
-            incidents = service.list_incidents(
-                limit=bounded_limit, offset=bounded_offset, status=status, severity=severity
+            incidents = deps.incident_service.list_incidents(
+                tenant=tenant,
+                limit=bounded_limit,
+                offset=bounded_offset,
+                status=status,
+                severity=severity,
             )
         except Exception as exc:
             _handle_incident_error(exc)
         return {
+            "incidents": [_incident_to_dict(item) for item in incidents],
             "limit": bounded_limit,
             "offset": bounded_offset,
-            "count": len(incidents),
-            "incidents": [_incident_to_dict(item) for item in incidents],
         }
 
     @server.tool(
@@ -484,20 +465,13 @@ def register_tools(server: MCPServer, deps: MCPDependencies) -> None:
         ),
     )
     def get_incident_history(incident_id: str) -> dict[str, Any]:
+        tenant = require_mcp_tenant(minimum_role="viewer")
         value = _require_id(incident_id, name="incident_id")
         try:
-            history = service.get_incident_history(value)
+            history = deps.incident_service.get_incident_history(value, tenant=tenant)
         except Exception as exc:
             _handle_incident_error(exc)
-        return {
-            "incident": _incident_to_dict(history["incident"]),
-            "tickets": [_ticket_to_dict(item) for item in history.get("tickets", [])],
-            "investigations": [
-                _investigation_to_dict(item) for item in history.get("investigations", [])
-            ],
-            "approvals": [_approval_to_dict(item) for item in history.get("approvals", [])],
-            "resolutions": [_resolution_to_dict(item) for item in history.get("resolutions", [])],
-        }
+        return _history_to_dict(history)
 
     @server.tool(
         name="create_ticket",
@@ -510,11 +484,10 @@ def register_tools(server: MCPServer, deps: MCPDependencies) -> None:
         priority: str = "medium",
         assignee: str | None = None,
     ) -> dict[str, Any]:
-        incident_value = _require_id(incident_id, name="incident_id")
-        title_text = _require_text(title, name="title", max_chars=_MAX_TEXT_FIELD_CHARS)
+        tenant = require_mcp_tenant(minimum_role="operator")
         payload: dict[str, Any] = {
-            "incident_id": incident_value,
-            "title": title_text,
+            "incident_id": _require_id(incident_id, name="incident_id"),
+            "title": _require_text(title, name="title", max_chars=_MAX_TEXT_FIELD_CHARS),
             "priority": priority,
         }
         if description is not None:
@@ -526,7 +499,7 @@ def register_tools(server: MCPServer, deps: MCPDependencies) -> None:
                 assignee, name="assignee", max_chars=_MAX_TEXT_FIELD_CHARS
             )
         try:
-            ticket = service.create_ticket(payload)
+            ticket = deps.incident_service.create_ticket(payload, tenant=tenant)
         except Exception as exc:
             _handle_incident_error(exc)
         return _ticket_to_dict(ticket)
@@ -536,9 +509,10 @@ def register_tools(server: MCPServer, deps: MCPDependencies) -> None:
         description="Retrieve a ticket by ID.",
     )
     def get_ticket(ticket_id: str) -> dict[str, Any]:
+        tenant = require_mcp_tenant(minimum_role="viewer")
         value = _require_id(ticket_id, name="ticket_id")
         try:
-            ticket = service.get_ticket(value)
+            ticket = deps.incident_service.get_ticket(value, tenant=tenant)
         except Exception as exc:
             _handle_incident_error(exc)
         return _ticket_to_dict(ticket)
@@ -548,14 +522,14 @@ def register_tools(server: MCPServer, deps: MCPDependencies) -> None:
         description="List tickets for an incident.",
     )
     def list_incident_tickets(incident_id: str) -> dict[str, Any]:
+        tenant = require_mcp_tenant(minimum_role="viewer")
         value = _require_id(incident_id, name="incident_id")
         try:
-            tickets = service.list_tickets(value)
+            tickets = deps.incident_service.list_tickets(value, tenant=tenant)
         except Exception as exc:
             _handle_incident_error(exc)
         return {
             "incident_id": value,
-            "count": len(tickets),
             "tickets": [_ticket_to_dict(item) for item in tickets],
         }
 
@@ -564,9 +538,10 @@ def register_tools(server: MCPServer, deps: MCPDependencies) -> None:
         description="Retrieve a persisted investigation by ID.",
     )
     def get_investigation(investigation_id: str) -> dict[str, Any]:
+        tenant = require_mcp_tenant(minimum_role="viewer")
         value = _require_id(investigation_id, name="investigation_id")
         try:
-            investigation = service.get_investigation(value)
+            investigation = deps.incident_service.get_investigation(value, tenant=tenant)
         except Exception as exc:
             _handle_incident_error(exc)
         return _investigation_to_dict(investigation)
@@ -576,15 +551,19 @@ def register_tools(server: MCPServer, deps: MCPDependencies) -> None:
         description="List investigations for an incident.",
     )
     def list_incident_investigations(incident_id: str) -> dict[str, Any]:
+        tenant = require_mcp_tenant(minimum_role="viewer")
         value = _require_id(incident_id, name="incident_id")
         try:
-            investigations = service.list_investigations(value)
+            investigations = deps.incident_service.list_investigations(
+                value, tenant=tenant
+            )
         except Exception as exc:
             _handle_incident_error(exc)
         return {
             "incident_id": value,
-            "count": len(investigations),
-            "investigations": [_investigation_to_dict(item) for item in investigations],
+            "investigations": [
+                _investigation_to_dict(item) for item in investigations
+            ],
         }
 
     @server.tool(
@@ -592,13 +571,13 @@ def register_tools(server: MCPServer, deps: MCPDependencies) -> None:
         description="List evidence records for an investigation.",
     )
     def list_investigation_evidence(investigation_id: str) -> dict[str, Any]:
+        tenant = require_mcp_tenant(minimum_role="viewer")
         value = _require_id(investigation_id, name="investigation_id")
         try:
-            evidence = service.list_evidence(value)
+            evidence = deps.incident_service.list_evidence(value, tenant=tenant)
         except Exception as exc:
             _handle_incident_error(exc)
         return {
             "investigation_id": value,
-            "count": len(evidence),
             "evidence": [_evidence_to_dict(item) for item in evidence],
         }

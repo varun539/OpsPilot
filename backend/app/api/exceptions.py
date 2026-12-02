@@ -10,13 +10,19 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from backend.app.api.middleware import sanitize_request_id
 from backend.app.auth.exceptions import AuthConfigurationError, InvalidTokenError
 from backend.app.incidents.exceptions import (
+    DatabaseWriteError,
     DuplicateRecordError,
+    ImmutableFieldError,
     IncidentError,
     IncidentNotFoundError,
     InvalidInputError,
     InvalidStateTransitionError,
     InvestigationNotFoundError,
+    MissingTenantContextError,
+    TenantBoundaryError,
+    TenantSchemaNotReadyError,
     TicketNotFoundError,
+    UnknownTenantError,
 )
 from backend.app.orchestration.exceptions import (
     AIServiceUnavailableError,
@@ -115,6 +121,41 @@ def register_exception_handlers(app: FastAPI) -> None:
     async def duplicate_handler(request: Request, exc: DuplicateRecordError) -> JSONResponse:
         rid = _request_id(request)
         return _error_response(409, "conflict", "duplicate record", rid)
+
+    @app.exception_handler(UnknownTenantError)
+    async def unknown_tenant_handler(request: Request, exc: UnknownTenantError) -> JSONResponse:
+        rid = _request_id(request)
+        return _error_response(403, "forbidden", "tenant not provisioned", rid)
+
+    @app.exception_handler(TenantBoundaryError)
+    async def tenant_boundary_handler(request: Request, exc: TenantBoundaryError) -> JSONResponse:
+        # A cross-tenant reference is indistinguishable from a missing record.
+        rid = _request_id(request)
+        return _error_response(404, "not_found", "record not found", rid)
+
+    @app.exception_handler(ImmutableFieldError)
+    async def immutable_field_handler(request: Request, exc: ImmutableFieldError) -> JSONResponse:
+        rid = _request_id(request)
+        return _error_response(409, "conflict", "conflict", rid)
+
+    @app.exception_handler(TenantSchemaNotReadyError)
+    async def tenant_schema_not_ready_handler(
+        request: Request, exc: TenantSchemaNotReadyError
+    ) -> JSONResponse:
+        rid = _request_id(request)
+        return _error_response(503, "service_unavailable", "service temporarily unavailable", rid)
+
+    @app.exception_handler(MissingTenantContextError)
+    async def missing_tenant_context_handler(
+        request: Request, exc: MissingTenantContextError
+    ) -> JSONResponse:
+        rid = _request_id(request)
+        return _error_response(500, "internal_error", "internal server error", rid)
+
+    @app.exception_handler(DatabaseWriteError)
+    async def database_write_handler(request: Request, exc: DatabaseWriteError) -> JSONResponse:
+        rid = _request_id(request)
+        return _error_response(500, "internal_error", "internal server error", rid)
 
     @app.exception_handler(IncidentError)
     async def incident_error_handler(request: Request, exc: IncidentError) -> JSONResponse:

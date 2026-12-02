@@ -25,6 +25,7 @@ from .dataset import load_planner
 from .metrics import average
 from .models import CaseResult, PlannerScenario, SuiteResult
 from .retrieval_evaluator import build_retrieval_runtime
+from .tenant import EVALUATION_TENANT
 
 
 class ScriptedPlannerProvider:
@@ -116,6 +117,7 @@ def _run_scenario(scenario: PlannerScenario, runtime: Any) -> CaseResult:
     try:
         state = agent.investigate(
             InvestigationRequest.model_validate(scenario.request.model_dump()),
+            tenant=EVALUATION_TENANT,
             thread_id=f"planner-{scenario.case_id}",
             investigation_id=f"planner-{scenario.case_id}",
         )

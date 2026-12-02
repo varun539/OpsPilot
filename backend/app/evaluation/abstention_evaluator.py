@@ -37,6 +37,7 @@ from typing import Any, Iterable, Sequence
 from .dataset import load_retrieval, load_retrieval_negatives
 from .models import CaseResult, SuiteResult
 from .retrieval_evaluator import DEFAULT_K, build_retrieval_runtime
+from .tenant import EVALUATION_TENANT
 
 # Names used consistently across the suites and the documentation.
 STAGE_CANDIDATE_PRESENCE = "retrieval_candidate_presence"
@@ -141,7 +142,7 @@ def _top_score(result: Any) -> float | None:
 
 
 def _probe(search: Any, query: str, k: int = DEFAULT_K) -> tuple[int, float | None]:
-    results = list(search(query, top_k=k) or [])
+    results = list(search(query, tenant=EVALUATION_TENANT, top_k=k) or [])
     if not results:
         return 0, None
     scores = [score for score in (_top_score(item) for item in results) if score is not None]
@@ -320,15 +321,22 @@ def _empty_corpus_abstains() -> bool:
 
     from .offline import FixtureVectorStore, LexicalEmbeddingModel
 
+    from backend.app.retrieval_scope import synthetic_corpus_gate
+
     store = FixtureVectorStore()
     model = LexicalEmbeddingModel()
-    semantic = SemanticSearchEngine(store, model=model, expected_dimension=384)
-    bm25 = BM25SearchEngine(store)
-    bm25.build_index()
-    hybrid = HybridSearchEngine(semantic_engine=semantic, bm25_engine=bm25)
+    gate = synthetic_corpus_gate()
+    semantic = SemanticSearchEngine(
+        store, model=model, expected_dimension=384, isolation_gate=gate
+    )
+    bm25 = BM25SearchEngine(store, isolation_gate=gate)
+    bm25.build_index(tenant=EVALUATION_TENANT)
+    hybrid = HybridSearchEngine(
+        semantic_engine=semantic, bm25_engine=bm25, isolation_gate=gate
+    )
     probes = ("anything", "database connection pool exhausted", "HTTP 500 error")
     return all(
-        engine.search(text, top_k=3) == []
+        engine.search(text, tenant=EVALUATION_TENANT, top_k=3) == []
         for engine in (semantic, bm25, hybrid)
         for text in probes
     )

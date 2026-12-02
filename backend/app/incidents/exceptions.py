@@ -35,3 +35,31 @@ class InvalidInputError(IncidentError):
 
 class DuplicateRecordError(IncidentError):
     """Raised when a unique constraint is violated."""
+
+
+class MissingTenantContextError(IncidentError):
+    """Raised when a tenant-scoped operation has no verified tenant context.
+
+    Raised *before* any SQL or transaction is started. Messages are fixed and
+    never include the rejected value.
+    """
+
+
+class TenantSchemaNotReadyError(IncidentError):
+    """Raised when the required tenant-ownership migration is not applied."""
+
+
+class TenantBoundaryError(IncidentError):
+    """Raised when a write would cross a tenant ownership boundary."""
+
+
+class UnknownTenantError(IncidentError):
+    """Raised when a write references a tenant absent from the registry."""
+
+
+class ImmutableFieldError(IncidentError):
+    """Raised when a write attempts to change an immutable ownership field."""
+
+
+class DatabaseWriteError(IncidentError):
+    """Raised for database write failures that are not tenant-specific."""

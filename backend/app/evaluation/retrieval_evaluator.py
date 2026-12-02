@@ -15,6 +15,8 @@ from pathlib import Path
 from typing import Any
 
 from backend.app.retrieval import BM25SearchEngine, HybridSearchEngine, SemanticSearchEngine
+from backend.app.retrieval_scope import synthetic_corpus_gate
+from backend.app.tenant_namespace import local_id_of
 from backend.app.vectorstore import ChromaVectorStore
 
 from .dataset import KNOWLEDGE_BASE_DIR, load_retrieval
@@ -28,6 +30,7 @@ from .metrics import (
 )
 from .models import CaseResult, RetrievalDataset, SuiteResult
 from .offline import FixtureVectorStore, LexicalEmbeddingModel, build_offline_runtime
+from .tenant import EVALUATION_TENANT
 
 DEFAULT_K = 5
 
@@ -178,18 +181,24 @@ def _value(result: Any, name: str) -> Any:
 
 
 def _docs(results: list[Any]) -> list[str]:
-    return unique_preserving_order(_value(result, "doc_id") for result in results)
+    # Local mode stores tenant-namespaced IDs; evaluation labels use the local
+    # source IDs, so strip the namespace for every comparison and metric.
+    return unique_preserving_order(
+        local_id_of(str(_value(result, "doc_id") or "")) for result in results
+    )
 
 
 def _chunks(results: list[Any]) -> list[str]:
-    return unique_preserving_order(_value(result, "chunk_id") for result in results)
+    return unique_preserving_order(
+        local_id_of(str(_value(result, "chunk_id") or "")) for result in results
+    )
 
 
 def _chunk_docs(results: list[Any]) -> dict[str, str]:
     mapping: dict[str, str] = {}
     for result in results:
-        chunk_id = str(_value(result, "chunk_id") or "")
-        doc_id = str(_value(result, "doc_id") or "")
+        chunk_id = local_id_of(str(_value(result, "chunk_id") or ""))
+        doc_id = local_id_of(str(_value(result, "doc_id") or ""))
         if chunk_id:
             mapping[chunk_id] = doc_id
     return mapping
@@ -219,6 +228,7 @@ class LocalRetrievalRuntime:
                 revision=MODEL_REVISION,
             )
             index_knowledge_base(
+                tenant_id=EVALUATION_TENANT.tenant_id,
                 directory=KNOWLEDGE_BASE_DIR,
                 store=self.store,
                 model=self.model,
@@ -232,13 +242,17 @@ class LocalRetrievalRuntime:
                 "cache and an indexable knowledge base; no fixture fallback is "
                 f"permitted ({type(exc).__name__})"
             ) from exc
+        gate = synthetic_corpus_gate()
         self.semantic = SemanticSearchEngine(
-            self.store, model=self.model, expected_dimension=EXPECTED_DIMENSION
+            self.store,
+            model=self.model,
+            expected_dimension=EXPECTED_DIMENSION,
+            isolation_gate=gate,
         )
-        self.bm25 = BM25SearchEngine(self.store)
-        self.bm25.build_index()
+        self.bm25 = BM25SearchEngine(self.store, isolation_gate=gate)
+        self.bm25.build_index(tenant=EVALUATION_TENANT)
         self.hybrid = HybridSearchEngine(
-            semantic_engine=self.semantic, bm25_engine=self.bm25
+            semantic_engine=self.semantic, bm25_engine=self.bm25, isolation_gate=gate
         )
         self.mode = "local"
 
@@ -270,7 +284,9 @@ def _run_query(
     abstention_failures: list[str] = []
     integrity_failures: list[str] = []
     try:
-        results = list(search(query.query, top_k=k, filters=filters) or [])
+        results = list(
+            search(query.query, tenant=EVALUATION_TENANT, top_k=k, filters=filters) or []
+        )
     except Exception as exc:
         # An exception makes every downstream measurement meaningless. Record it
         # as an integrity failure rather than a ranking miss so it cannot be
@@ -312,9 +328,10 @@ def _run_query(
     if len(results) > k:
         integrity_failures.append(f"returned {len(results)} results for top_k={k}")
     if filters:
-        expected_doc = str(filters.get("doc_id") or "")
+        expected_doc = local_id_of(str(filters.get("doc_id") or ""))
         if expected_doc and any(
-            str(_value(result, "doc_id") or "") != expected_doc for result in results
+            local_id_of(str(_value(result, "doc_id") or "")) != expected_doc
+            for result in results
         ):
             integrity_failures.append("metadata filter returned a non-matching document")
     provenance_ok = all(
@@ -399,12 +416,17 @@ def _run_query(
 def _empty_collection_ok() -> bool:
     store = FixtureVectorStore()
     model = LexicalEmbeddingModel()
-    semantic = SemanticSearchEngine(store, model=model, expected_dimension=384)
-    bm25 = BM25SearchEngine(store)
-    bm25.build_index()
-    hybrid = HybridSearchEngine(semantic_engine=semantic, bm25_engine=bm25)
+    gate = synthetic_corpus_gate()
+    semantic = SemanticSearchEngine(
+        store, model=model, expected_dimension=384, isolation_gate=gate
+    )
+    bm25 = BM25SearchEngine(store, isolation_gate=gate)
+    bm25.build_index(tenant=EVALUATION_TENANT)
+    hybrid = HybridSearchEngine(
+        semantic_engine=semantic, bm25_engine=bm25, isolation_gate=gate
+    )
     return all(
-        engine.search("empty collection", top_k=3) == []
+        engine.search("empty collection", tenant=EVALUATION_TENANT, top_k=3) == []
         for engine in (semantic, bm25, hybrid)
     )
 

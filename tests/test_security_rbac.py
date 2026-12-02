@@ -11,6 +11,7 @@ from unittest.mock import MagicMock
 
 import anyio
 import pytest
+from conftest import TEST_TENANT_ID, provision_tenant_database
 from fastapi.testclient import TestClient
 from mcp.client._memory import InMemoryTransport
 from mcp.client.session import ClientSession
@@ -81,10 +82,13 @@ class FakeProvider:
 
 def _app(tmp_path, *, dev_auth: bool = True, **kwargs):
     settings = AuthSettings(
-        auth_mode="development", dev_auth_enabled=dev_auth, host="127.0.0.1"
+        auth_mode="development",
+        dev_auth_enabled=dev_auth,
+        host="127.0.0.1",
+        dev_tenant_id=TEST_TENANT_ID,
     )
     return create_app(
-        db_path=str(tmp_path / "app.sqlite"),
+        db_path=str(provision_tenant_database(tmp_path / "app.sqlite")),
         checkpoint_db_path=str(tmp_path / "checkpoints.sqlite"),
         auth_settings=settings,
         llm_provider=FakeProvider(),
@@ -94,7 +98,7 @@ def _app(tmp_path, *, dev_auth: bool = True, **kwargs):
 
 def _as(app, subject: str, role: str) -> None:
     app.dependency_overrides[get_current_principal] = lambda: Principal(
-        subject=subject, roles=[role]
+        subject=subject, roles=[role], tenant_id=TEST_TENANT_ID
     )
 
 
@@ -160,13 +164,15 @@ def test_viewer_is_denied_every_mutating_endpoint(tmp_path) -> None:
                 )
             metrics.rejected()
 
-        # Read access is intentionally available to viewers.
+        # Tenant-scoped read access, including dashboard aggregates, is
+        # available to viewers.
         for path in (
             "/api/v1/incidents",
             f"/api/v1/incidents/{incident['id']}",
             f"/api/v1/investigations/{investigation['investigation_id']}",
-            "/api/v1/dashboard/stats",
             "/api/v1/tickets",
+            "/api/v1/dashboard/stats",
+            "/api/v1/approvals",
         ):
             assert client.get(path).status_code == 200
     metrics.assert_clean()

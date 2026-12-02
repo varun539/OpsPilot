@@ -6,7 +6,13 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, Path, Query
 
-from backend.app.api.dependencies import get_incident_service, require_operator, require_viewer
+from backend.app.api.dependencies import (
+    get_incident_service,
+    require_operator,
+    require_tenant,
+    require_viewer,
+)
+from backend.app.auth.models import TenantContext
 from backend.app.incidents import IncidentService
 from backend.app.incidents.models import Ticket
 from backend.app.incidents.schemas import TicketUpdate
@@ -26,8 +32,15 @@ def list_tickets(
     offset: int = Query(default=0, ge=0),
     service: IncidentService = Depends(get_incident_service),
     principal: Any = Depends(require_viewer),
+    tenant: TenantContext = Depends(require_tenant),
 ) -> list[Ticket]:
-    return service.list_all_tickets(limit=limit, offset=offset, status=status, priority=priority)
+    return service.list_all_tickets(
+        limit=limit,
+        offset=offset,
+        status=status,
+        priority=priority,
+        tenant=tenant,
+    )
 
 
 @router.post(
@@ -39,8 +52,9 @@ def close_ticket(
     ticket_id: str = Path(..., min_length=1),
     service: IncidentService = Depends(get_incident_service),
     principal: Any = Depends(require_operator),
+    tenant: TenantContext = Depends(require_tenant),
 ) -> Ticket:
-    return service.close_ticket(ticket_id)
+    return service.close_ticket(ticket_id, tenant=tenant)
 
 
 @router.get(
@@ -52,8 +66,9 @@ def get_ticket(
     ticket_id: str = Path(..., min_length=1),
     service: IncidentService = Depends(get_incident_service),
     principal: Any = Depends(require_viewer),
+    tenant: TenantContext = Depends(require_tenant),
 ) -> Ticket:
-    return service.get_ticket(ticket_id)
+    return service.get_ticket(ticket_id, tenant=tenant)
 
 
 @router.patch(
@@ -66,5 +81,6 @@ def update_ticket(
     ticket_id: str = Path(..., min_length=1),
     service: IncidentService = Depends(get_incident_service),
     principal: Any = Depends(require_operator),
+    tenant: TenantContext = Depends(require_tenant),
 ) -> Ticket:
-    return service.update_ticket(ticket_id, payload)
+    return service.update_ticket(ticket_id, payload, tenant=tenant)

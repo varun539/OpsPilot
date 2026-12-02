@@ -6,7 +6,12 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, Path
 
-from backend.app.api.dependencies import get_incident_service, require_viewer
+from backend.app.api.dependencies import (
+    get_incident_service,
+    require_tenant,
+    require_viewer,
+)
+from backend.app.auth.models import TenantContext
 from backend.app.incidents import IncidentService
 from backend.app.incidents.models import Evidence, Investigation
 
@@ -22,8 +27,11 @@ def get_investigation(
     investigation_id: str = Path(..., min_length=1),
     service: IncidentService = Depends(get_incident_service),
     principal: Any = Depends(require_viewer),
+    tenant: TenantContext = Depends(require_tenant),
 ) -> Investigation:
-    return service.get_investigation(investigation_id)
+    # Tenant identity comes only from the verified context; the repository
+    # predicate makes a foreign record indistinguishable from a missing one.
+    return service.get_investigation(investigation_id, tenant=tenant)
 
 
 @router.get(
@@ -35,5 +43,6 @@ def get_investigation_evidence(
     investigation_id: str = Path(..., min_length=1),
     service: IncidentService = Depends(get_incident_service),
     principal: Any = Depends(require_viewer),
+    tenant: TenantContext = Depends(require_tenant),
 ) -> list[Evidence]:
-    return service.list_evidence(investigation_id)
+    return service.list_evidence(investigation_id, tenant=tenant)

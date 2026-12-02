@@ -15,6 +15,19 @@ import logging
 from dataclasses import dataclass, field
 from typing import Any
 
+from backend.app.retrieval_scope import (
+    PRODUCTION_ISOLATION_GATE,
+    TENANT_RETRIEVAL_NOT_READY,
+    RetrievalIsolationGate,
+)
+from backend.app.tenant_registry import (
+    TenantReadiness,
+    TenantReadinessGate,
+    TenantRegistry,
+    evaluate_tenant_readiness,
+)
+from backend.app.tenant_retrieval_settings import get_tenant_retrieval_settings_service
+
 from .config import AIRuntimeConfig, AIRuntimeConfigurationError
 
 logger = logging.getLogger(__name__)
@@ -42,6 +55,11 @@ class AIRuntime:
     embedding_revision: str = ""
     provider_model: str = ""
     provider_name: str = ""
+    #: Read-only tenant authority used for lifecycle checks. ``None`` only in
+    #: synthetic/unit assembly; production always supplies a registry.
+    tenant_registry: Any = None
+    isolation_gate: RetrievalIsolationGate = PRODUCTION_ISOLATION_GATE
+    readiness_gate: TenantReadinessGate | None = None
     _owns_store: bool = field(default=False, repr=False)
     _owns_provider: bool = field(default=False, repr=False)
 
@@ -54,6 +72,30 @@ class AIRuntime:
             and self.retrieval_engine is not None
             and self.knowledge_chunks > 0
         )
+
+    def tenant_readiness(self, tenant: Any) -> TenantReadiness:
+        """Return readiness for one tenant, never a global-corpus inference.
+
+        A shared collection that contains documents from other organizations
+        says nothing about this tenant. Readiness requires an active tenant
+        registry entry *and* at least one record owned by that tenant, and it is
+        only ``ready`` while the isolation gate is open. In production the gate
+        remains closed, so the reason is ``tenant_retrieval_not_ready``.
+        """
+        if self.readiness_gate is not None:
+            return self.readiness_gate.readiness(tenant)
+        return evaluate_tenant_readiness(
+            tenant,
+            registry=self.tenant_registry,
+            store=self.store,
+            gate_open=self.isolation_gate.enabled,
+        )
+
+    def tenant_ready(self, tenant: Any) -> bool:
+        """Whether ``tenant`` may retrieve its own knowledge right now."""
+        if self.readiness_gate is not None:
+            return self.readiness_gate.is_open(tenant)
+        return self.tenant_readiness(tenant).ready
 
     def unavailable_message(self) -> str:
         if self.mode != "live":
@@ -86,6 +128,15 @@ class AIRuntime:
             "embedding_revision": self.embedding_revision or None,
             "collection": self.collection_name or None,
             "knowledge_chunks": int(self.knowledge_chunks),
+            # Phase 26.4 Stage 1: stored records have no tenant ownership yet,
+            # so knowledge retrieval is closed for every tenant.
+            "retrieval_isolation": {
+                # Query-time tenant filtering is mandatory in every engine;
+                # the production gate still keeps retrieval unavailable.
+                "tenant_scoped": True,
+                "tenant_gate_open": self.isolation_gate.enabled,
+                "reason": TENANT_RETRIEVAL_NOT_READY,
+            },
             "checks": {
                 "provider": self.provider is not None,
                 "embedding_model": self.embedding_model is not None,
@@ -244,17 +295,41 @@ def assemble_ai_runtime(
     try:
         _validate_collection_dimension(store, EXPECTED_DIMENSION)
 
+        # The tenant authority is read through the application database; it is
+        # never inferred from a token or a request.
+        tenant_registry = TenantRegistry()
+
+        # Per-tenant retrieval settings service.
+        settings_service = get_tenant_retrieval_settings_service()
+
+        # Per-tenant readiness gate combining global kill-switch + tenant lifecycle + indexed records + persistent setting.
+        readiness_gate = TenantReadinessGate(
+            registry=tenant_registry,
+            store=store,
+            settings_service=settings_service,
+            production_gate=PRODUCTION_ISOLATION_GATE,
+        )
+
         semantic_engine = SemanticSearchEngine(
             store=store,
             model=model,
             expected_dimension=EXPECTED_DIMENSION,
             local_files_only=False,
+            isolation_gate=PRODUCTION_ISOLATION_GATE,
+            tenant_registry=tenant_registry,
         )
-        bm25_engine = BM25SearchEngine(store=store)
-        bm25_engine.build_index()
+        bm25_engine = BM25SearchEngine(
+            store=store,
+            isolation_gate=PRODUCTION_ISOLATION_GATE,
+            tenant_registry=tenant_registry,
+        )
+        # The corpus is deliberately not loaded: the lexical index is built
+        # per tenant and lazily, and the gate is closed here regardless.
         retrieval_engine = HybridSearchEngine(
             semantic_engine=semantic_engine,
             bm25_engine=bm25_engine,
+            isolation_gate=PRODUCTION_ISOLATION_GATE,
+            tenant_registry=tenant_registry,
         )
         rag_service = RAGService(retrieval_engine, provider)
         knowledge_chunks = int(store.count())
@@ -323,6 +398,9 @@ def assemble_ai_runtime(
         provider_name=str(
             getattr(provider, "provider_name", type(provider).__name__)
         ),
+        tenant_registry=tenant_registry,
+        isolation_gate=PRODUCTION_ISOLATION_GATE,
+        readiness_gate=readiness_gate,
         _owns_store=owns_store,
         _owns_provider=owns_provider,
     )

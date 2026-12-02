@@ -1,7 +1,9 @@
 import os
 import tempfile
+from pathlib import Path
 
 import pytest
+from conftest import TEST_TENANT_ID, provision_tenant_database
 from fastapi.testclient import TestClient
 
 from backend.app.auth.config import AuthSettings
@@ -15,6 +17,7 @@ def _dev_settings(**overrides) -> AuthSettings:
         "auth_mode": "development",
         "dev_auth_enabled": True,
         "host": "127.0.0.1",
+        "dev_tenant_id": TEST_TENANT_ID,
     }
     values.update(overrides)
     return AuthSettings(**values)
@@ -22,8 +25,10 @@ def _dev_settings(**overrides) -> AuthSettings:
 
 def test_missing_token_returns_401() -> None:
     with tempfile.TemporaryDirectory() as d:
+        db_path = os.path.join(d, "app.sqlite")
+        provision_tenant_database(db_path)
         app = create_app(
-            db_path=os.path.join(d, "app.sqlite"),
+            db_path=db_path,
             auth_settings=AuthSettings(
                 auth_mode="development", dev_auth_enabled=False, host="127.0.0.1"
             ),
@@ -35,10 +40,15 @@ def test_missing_token_returns_401() -> None:
 
 def test_dev_mode_allows_local_access() -> None:
     with tempfile.TemporaryDirectory() as d:
+        db_path = os.path.join(d, "app.sqlite")
+        provision_tenant_database(db_path)
         app = create_app(
-            db_path=os.path.join(d, "app.sqlite"), auth_settings=_dev_settings()
+            db_path=db_path,
+            auth_settings=_dev_settings(dev_tenant_id=TEST_TENANT_ID),
         )
         client = TestClient(app)
+        # Development mode needs an explicit tenant before tenant-scoped reads
+        # are served; without one the data routes fail closed.
         response = client.get("/api/v1/incidents")
         assert response.status_code == 200
 
@@ -46,25 +56,33 @@ def test_dev_mode_allows_local_access() -> None:
 def test_dev_mode_disabled_by_default() -> None:
     with tempfile.TemporaryDirectory() as d:
         settings = AuthSettings(auth_mode="development", host="127.0.0.1")
-        app = create_app(db_path=os.path.join(d, "app.sqlite"), auth_settings=settings)
+        db_path = os.path.join(d, "app.sqlite")
+        provision_tenant_database(db_path)
+        app = create_app(db_path=db_path, auth_settings=settings)
         client = TestClient(app)
         response = client.get("/api/v1/incidents")
         assert response.status_code == 401
 
 
 def test_dev_mode_public_host_raises() -> None:
-    with pytest.raises(RuntimeError):
-        create_app(
-            auth_settings=AuthSettings(
-                auth_mode="development", dev_auth_enabled=True, host="0.0.0.0"
+    with tempfile.TemporaryDirectory() as d:
+        db_path = os.path.join(d, "app.sqlite")
+        provision_tenant_database(db_path)
+        with pytest.raises(RuntimeError):
+            create_app(
+                db_path=db_path,
+                auth_settings=AuthSettings(
+                    auth_mode="development", dev_auth_enabled=True, host="0.0.0.0"
+                ),
             )
-        )
 
 
 def test_production_unconfigured_fails_closed() -> None:
     with tempfile.TemporaryDirectory() as d:
+        db_path = os.path.join(d, "app.sqlite")
+        provision_tenant_database(db_path)
         app = create_app(
-            db_path=os.path.join(d, "app.sqlite"),
+            db_path=db_path,
             auth_settings=AuthSettings(auth_mode="production"),
         )
         with pytest.raises(RuntimeError, match="OPSPILOT_AUTH_ISSUER"):
@@ -74,8 +92,10 @@ def test_production_unconfigured_fails_closed() -> None:
 
 def test_production_rejects_development_auth_bypass() -> None:
     with tempfile.TemporaryDirectory() as d:
+        db_path = os.path.join(d, "app.sqlite")
+        provision_tenant_database(db_path)
         app = create_app(
-            db_path=os.path.join(d, "app.sqlite"),
+            db_path=db_path,
             auth_settings=AuthSettings(
                 auth_mode="production",
                 dev_auth_enabled=True,
@@ -92,8 +112,10 @@ def test_production_rejects_development_auth_bypass() -> None:
 
 def test_production_rejects_non_https_jwks() -> None:
     with tempfile.TemporaryDirectory() as d:
+        db_path = os.path.join(d, "app.sqlite")
+        provision_tenant_database(db_path)
         app = create_app(
-            db_path=os.path.join(d, "app.sqlite"),
+            db_path=db_path,
             auth_settings=AuthSettings(
                 auth_mode="production",
                 issuer="https://issuer.example",
@@ -108,8 +130,10 @@ def test_production_rejects_non_https_jwks() -> None:
 
 def test_invalid_auth_mode_fails_closed() -> None:
     with tempfile.TemporaryDirectory() as d:
+        db_path = os.path.join(d, "app.sqlite")
+        provision_tenant_database(db_path)
         app = create_app(
-            db_path=os.path.join(d, "app.sqlite"),
+            db_path=db_path,
             auth_settings=AuthSettings(auth_mode="staging"),
         )
         with pytest.raises(RuntimeError, match="OPSPILOT_AUTH_MODE"):
@@ -119,13 +143,15 @@ def test_invalid_auth_mode_fails_closed() -> None:
 
 def test_viewer_cannot_create_incident() -> None:
     with tempfile.TemporaryDirectory() as d:
+        db_path = os.path.join(d, "app.sqlite")
+        provision_tenant_database(db_path)
         app = create_app(
-            db_path=os.path.join(d, "app.sqlite"),
+            db_path=db_path,
             checkpoint_db_path=os.path.join(d, "checkpoints.sqlite"),
             auth_settings=_dev_settings(),
         )
         app.dependency_overrides[get_current_principal] = lambda: Principal(
-            subject="viewer", roles=["viewer"]
+            subject="viewer", roles=["viewer"], tenant_id=TEST_TENANT_ID
         )
         with TestClient(app) as client:
             assert client.get("/api/v1/incidents").status_code == 200

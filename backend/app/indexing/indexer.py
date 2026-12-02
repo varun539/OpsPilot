@@ -20,6 +20,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from backend.app.tenant_namespace import require_trusted_tenant_id
+
 logger = logging.getLogger(__name__)
 
 DEFAULT_BATCH_SIZE = 16
@@ -37,9 +39,11 @@ class KnowledgeIndexResult:
     collection_name: str
     dry_run: bool
     directory: str
+    tenant_id: str
 
     def summary(self) -> dict[str, Any]:
         return {
+            "tenant_id": self.tenant_id,
             "documents": self.documents,
             "parent_chunks": self.parent_chunks,
             "token_chunks": self.token_chunks,
@@ -72,6 +76,7 @@ def _load_tokenizer(*, local_files_only: bool) -> Any:
 
 def index_knowledge_base(
     *,
+    tenant_id: str,
     directory: Path | str | None = None,
     store: Any = None,
     model: Any = None,
@@ -82,6 +87,9 @@ def index_knowledge_base(
     """Index every supported document into the persistent collection.
 
     Args:
+        tenant_id: trusted tenant that owns every record written by this run.
+            Mandatory and keyword-only: there is no default, and ownership is
+            never read from frontmatter, metadata, paths or stored records.
         directory: knowledge-base folder; defaults to ``data/knowledge_base``.
         store: existing vector store (tests); a persistent one is created when
             omitted.
@@ -90,9 +98,11 @@ def index_knowledge_base(
         tokenizer: existing fast tokenizer (tests); otherwise the model's
             tokenizer is used so token counts match the encoded vectors.
         dry_run: parse, clean, chunk and token-chunk only; no model download,
-            no embedding and no writes.
+            no embedding and no writes. Tenant ownership is still required so a
+            dry run cannot become an unscoped validation path.
         local_files_only: never download model/tokenizer files.
     """
+    tenant = require_trusted_tenant_id(tenant_id)
     from backend.app.embeddings import (
         EXPECTED_DIMENSION,
         MODEL_ID,
@@ -131,6 +141,7 @@ def index_knowledge_base(
             collection_name=collection_name,
             dry_run=True,
             directory=str(resolved_directory),
+            tenant_id=tenant,
         )
 
     owns_store = store is None
@@ -169,7 +180,7 @@ def index_knowledge_base(
             show_progress_bar=False,
         )
         embedded = encoder.encode(token_chunks)
-        upserted = store.upsert(embedded, token_chunks=token_chunks)
+        upserted = store.upsert(embedded, token_chunks=token_chunks, tenant_id=tenant)
         collection_count = int(store.count())
 
         logger.info(
@@ -188,6 +199,7 @@ def index_knowledge_base(
             collection_name=str(getattr(store, "collection_name", "")),
             dry_run=False,
             directory=str(resolved_directory),
+            tenant_id=tenant,
         )
     finally:
         if owns_store and store is not None:

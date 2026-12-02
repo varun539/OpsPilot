@@ -5,7 +5,7 @@ from __future__ import annotations
 from enum import Enum
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 
 
 class IncidentStatus(str, Enum):
@@ -104,7 +104,17 @@ TICKET_TRANSITIONS: dict[str, set[str]] = {
 }
 
 
-class Incident(BaseModel):
+class _TenantOwnedModel(BaseModel):
+    """Mixin carrying an internal, non-public tenant identifier."""
+
+    _tenant_id: str | None = PrivateAttr(default=None)
+
+    @property
+    def tenant_id(self) -> str | None:
+        return self._tenant_id
+
+
+class Incident(_TenantOwnedModel):
     model_config = ConfigDict(extra="forbid")
 
     id: str
@@ -122,7 +132,7 @@ class Incident(BaseModel):
     resolved_at: str | None = None
 
 
-class Ticket(BaseModel):
+class Ticket(_TenantOwnedModel):
     model_config = ConfigDict(extra="forbid")
 
     id: str
@@ -138,7 +148,7 @@ class Ticket(BaseModel):
     closed_at: str | None = None
 
 
-class Investigation(BaseModel):
+class Investigation(_TenantOwnedModel):
     model_config = ConfigDict(extra="forbid")
 
     id: str
@@ -162,7 +172,7 @@ class Investigation(BaseModel):
     updated_at: str
 
 
-class Evidence(BaseModel):
+class Evidence(_TenantOwnedModel):
     model_config = ConfigDict(extra="forbid")
 
     id: str
@@ -174,7 +184,7 @@ class Evidence(BaseModel):
     created_at: str
 
 
-class Approval(BaseModel):
+class Approval(_TenantOwnedModel):
     model_config = ConfigDict(extra="forbid")
 
     id: str
@@ -189,7 +199,7 @@ class Approval(BaseModel):
     created_at: str
 
 
-class IncidentEvent(BaseModel):
+class IncidentEvent(_TenantOwnedModel):
     model_config = ConfigDict(extra="forbid")
 
     id: str
@@ -200,7 +210,7 @@ class IncidentEvent(BaseModel):
     created_at: str
 
 
-class Resolution(BaseModel):
+class Resolution(_TenantOwnedModel):
     model_config = ConfigDict(extra="forbid")
 
     id: str

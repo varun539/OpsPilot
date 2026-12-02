@@ -24,12 +24,16 @@ import sqlite3
 import tempfile
 import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from unittest import mock
 
 from backend.app.agent.models import InvestigationPlan
+from backend.app.auth.models import TenantContext
 from backend.app.incidents import IncidentService
+from backend.app.incidents.database import ApplicationDatabase
+from backend.app.storage.migrations import run_migration
 from backend.app.llm.base import LLMResult, LLMUsage
 from backend.app.llm.exceptions import (
     LLMRefusalError,
@@ -45,6 +49,7 @@ from backend.app.rag.models import (
     RetrievedEvidence,
 )
 
+from .config import EvaluationSettings, get_evaluation_settings
 from .metrics import average
 from .models import CaseResult, SuiteResult
 from .retrieval_evaluator import build_retrieval_runtime
@@ -338,12 +343,36 @@ SCENARIOS: list[Scenario] = [
 ]
 
 
-def _run_scenario(scenario: Scenario, runtime: Any) -> CaseResult:
+def _provision_evaluation_database(db_path: str, tenant: TenantContext) -> None:
+    """Create the harness-owned migrated database and its tenant row.
+
+    The evaluation tenant is synthetic and only ever exists in this temporary
+    file; no production database and no global tenant default is involved.
+    """
+    ApplicationDatabase(db_path).initialize()
+    run_migration(db_path)
+    connection = sqlite3.connect(db_path)
+    try:
+        connection.execute("PRAGMA foreign_keys = ON")
+        connection.execute(
+            "INSERT INTO tenants (id, status, created_at) VALUES (?, ?, ?)",
+            (tenant.tenant_id, "active", datetime.now(timezone.utc).isoformat()),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def _run_scenario(
+    scenario: Scenario, runtime: Any, settings: EvaluationSettings
+) -> CaseResult:
     started = time.perf_counter()
     failures: list[str] = []
     directory = Path(tempfile.mkdtemp(prefix="opspilot-rel-eval-"))
     app_db = str(directory / "app.sqlite")
     checkpoint_db = str(directory / "checkpoints.sqlite")
+    tenant = settings.tenant_context()
+    _provision_evaluation_database(app_db, tenant)
 
     def build() -> tuple[IncidentService, InvestigationOrchestrationService]:
         service = IncidentService(db_path=app_db)
@@ -367,14 +396,14 @@ def _run_scenario(scenario: Scenario, runtime: Any) -> CaseResult:
                 "backend.app.agent.nodes.execute_tool",
                 side_effect=RuntimeError("diagnostic tool crashed"),
             ):
-                return orchestration.start_investigation(incident.id, payload)
+                return orchestration.start_investigation(incident.id, payload, tenant=tenant)
         if scenario.fault == "persistence":
             with mock.patch.object(
                 IncidentService,
                 "persist_pending_report",
                 side_effect=sqlite3.OperationalError("database or disk is full"),
             ):
-                return orchestration.start_investigation(incident.id, payload)
+                return orchestration.start_investigation(incident.id, payload, tenant=tenant)
         if scenario.fault == "graph":
             # build_tool_inputs runs outside the per-tool try/except, so this
             # escapes the node exactly like an unexpected defect would.
@@ -382,11 +411,11 @@ def _run_scenario(scenario: Scenario, runtime: Any) -> CaseResult:
                 "backend.app.agent.nodes.build_tool_inputs",
                 side_effect=RuntimeError("unexpected graph-node failure"),
             ):
-                return orchestration.start_investigation(incident.id, payload)
-        return orchestration.start_investigation(incident.id, payload)
+                return orchestration.start_investigation(incident.id, payload, tenant=tenant)
+        return orchestration.start_investigation(incident.id, payload, tenant=tenant)
 
     try:
-        incident = service.create_incident(title="reliability benchmark")
+        incident = service.create_incident(title="reliability benchmark", tenant=tenant)
         payload: Any
         if scenario.fault == "input":
             payload = {"question": "Why is the pool exhausted?", "http_status": 999}
@@ -406,7 +435,7 @@ def _run_scenario(scenario: Scenario, runtime: Any) -> CaseResult:
         if scenario.expect_raise is not None:
             if raised != scenario.expect_raise:
                 failures.append(f"raised {raised} != {scenario.expect_raise}")
-            rows = service.list_investigations(incident.id)
+            rows = service.list_investigations(incident.id, tenant=tenant)
             if scenario.fault == "input":
                 if rows:
                     failures.append("malformed input created an investigation record")
@@ -444,14 +473,18 @@ def _run_scenario(scenario: Scenario, runtime: Any) -> CaseResult:
                 duration_ms=(time.perf_counter() - started) * 1000,
             )
 
-        investigation = service.get_investigation(started_response.investigation_id)
+        investigation = service.get_investigation(
+            started_response.investigation_id, tenant=tenant
+        )
         thread_id = investigation.thread_id
         state = dict(
             orchestration.agent.graph.get_state(
                 {"configurable": {"thread_id": thread_id}}
             ).values
         )
-        evidence = service.list_evidence(started_response.investigation_id)
+        evidence = service.list_evidence(
+            started_response.investigation_id, tenant=tenant
+        )
         report = investigation.report or {}
         observed_valid = started_response.report_valid
         paused = started_response.workflow_status == scenario.expect_start_status
@@ -513,15 +546,18 @@ def _run_scenario(scenario: Scenario, runtime: Any) -> CaseResult:
             # invent a resume rather than completing on an empty checkpoint.
             with sqlite3.connect(app_db, timeout=30) as conn:
                 conn.execute(
-                    "UPDATE investigations SET thread_id = NULL WHERE id = ?",
-                    (started_response.investigation_id,),
+                    "UPDATE investigations SET thread_id = NULL "
+                    "WHERE id = ? AND tenant_id = ?",
+                    (started_response.investigation_id, tenant.tenant_id),
                 )
 
         if scenario.restart_before_approval:
             orchestration.close()
             service.database.close()
             service, orchestration = build()
-            investigation = service.get_investigation(started_response.investigation_id)
+            investigation = service.get_investigation(
+                started_response.investigation_id, tenant=tenant
+            )
             if investigation.workflow_status != "awaiting_approval":
                 failures.append("restart did not preserve the awaiting_approval pause")
 
@@ -531,7 +567,7 @@ def _run_scenario(scenario: Scenario, runtime: Any) -> CaseResult:
             if scenario.fault == "checkpoint":
                 try:
                     orchestration.approve_investigation(
-                        started_response.investigation_id, "approved", reason="benchmark"
+                        started_response.investigation_id, "approved", reason="benchmark", tenant=tenant
                     )
                     failures.append("approval succeeded with no checkpoint state")
                 except Exception as exc:  # noqa: BLE001
@@ -540,7 +576,9 @@ def _run_scenario(scenario: Scenario, runtime: Any) -> CaseResult:
                             f"checkpoint failure raised {type(exc).__name__} "
                             "instead of InvestigationResumeError"
                         )
-                investigation = service.get_investigation(started_response.investigation_id)
+                investigation = service.get_investigation(
+                    started_response.investigation_id, tenant=tenant
+                )
                 final_status = investigation.workflow_status
                 if final_status == "completed":
                     failures.append("missing checkpoint state still completed")
@@ -548,17 +586,23 @@ def _run_scenario(scenario: Scenario, runtime: Any) -> CaseResult:
                     failures.append("resume failure did not record last_error")
             else:
                 response = orchestration.approve_investigation(
-                    started_response.investigation_id, "approved", reason="benchmark"
+                    started_response.investigation_id,
+                    "approved",
+                    reason="benchmark",
+                    tenant=tenant,
                 )
                 approval_status = response.approval_status
                 final_status = response.workflow_status
-                investigation = service.get_investigation(started_response.investigation_id)
+                investigation = service.get_investigation(
+                    started_response.investigation_id, tenant=tenant
+                )
                 if scenario.fault == "approval":
                     try:
                         orchestration.approve_investigation(
                             started_response.investigation_id,
                             "approved",
                             reason="duplicate",
+                            tenant=tenant,
                         )
                         failures.append("duplicate approval was accepted")
                     except Exception as exc:  # noqa: BLE001
@@ -567,14 +611,15 @@ def _run_scenario(scenario: Scenario, runtime: Any) -> CaseResult:
                                 f"duplicate approval raised {type(exc).__name__}"
                             )
                     approvals = service.list_approvals(
-                        investigation_id=started_response.investigation_id
+                        investigation_id=started_response.investigation_id,
+                        tenant=tenant,
                     )
                     if len(approvals) != 1:
                         failures.append(
                             f"duplicate approval created {len(approvals)} approval rows"
                         )
                     investigation = service.get_investigation(
-                        started_response.investigation_id
+                        started_response.investigation_id, tenant=tenant
                     )
                     final_status = investigation.workflow_status
 
@@ -653,13 +698,17 @@ def evaluate_reliability(
     scenarios: list[Scenario] | None = None,
     *,
     runtime: Any = None,
+    settings: EvaluationSettings | None = None,
 ) -> SuiteResult:
     started = time.perf_counter()
     scenarios = scenarios or SCENARIOS
+    settings = settings or get_evaluation_settings()
     owns_runtime = runtime is None
     runtime = runtime or build_retrieval_runtime("offline")
     try:
-        results = [_run_scenario(scenario, runtime) for scenario in scenarios]
+        results = [
+            _run_scenario(scenario, runtime, settings) for scenario in scenarios
+        ]
     finally:
         if owns_runtime:
             runtime.close()

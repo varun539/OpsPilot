@@ -5,11 +5,14 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from conftest import provision_tenant_database
 
 from backend.app.indexing import index_knowledge_base
 from backend.app.indexing.__main__ import main as cli_main
 from backend.app.vectorstore import ChromaVectorStore
 from tests.ai_fakes import StubEmbeddingModel
+
+TENANT_ID = "test-tenant-01"
 
 DOC_ONE = """---
 id: KB-001
@@ -58,6 +61,7 @@ def test_dry_run_writes_nothing(tmp_path: Path) -> None:
         dry_run=True,
         model=StubEmbeddingModel(),
         tokenizer=StubEmbeddingModel().tokenizer,
+        tenant_id=TENANT_ID,
     )
 
     assert result.dry_run is True
@@ -74,23 +78,26 @@ def test_indexing_is_idempotent_and_preserves_metadata(tmp_path: Path) -> None:
     model = StubEmbeddingModel()
     store = _store(tmp_path)
     try:
-        first = index_knowledge_base(directory=kb, store=store, model=model)
+        first = index_knowledge_base(directory=kb, store=store, model=model, tenant_id=TENANT_ID)
         assert first.documents == 2
         assert first.upserted == first.token_chunks
         assert first.collection_count == first.token_chunks
 
         ids_before = set(store.get(include=["metadatas"])["ids"])
-        second = index_knowledge_base(directory=kb, store=store, model=model)
+        second = index_knowledge_base(directory=kb, store=store, model=model, tenant_id=TENANT_ID)
         ids_after = set(store.get(include=["metadatas"])["ids"])
 
         assert second.upserted == first.token_chunks
         assert second.collection_count == first.collection_count
         assert ids_after == ids_before
 
-        record = store.get(ids=["KB-001::chunk::0000::tok::0000"])
-        assert record["ids"] == ["KB-001::chunk::0000::tok::0000"]
+        record_id = f"{TENANT_ID}#KB-001::chunk::0000::tok::0000"
+        record = store.get(ids=[record_id])
+        assert record["ids"] == [record_id]
         metadata = record["metadatas"][0]
-        assert metadata["doc_id"] == "KB-001"
+        assert metadata["tenant_id"] == TENANT_ID
+        assert metadata["doc_id"] == f"{TENANT_ID}#KB-001"
+        assert metadata["source_doc_id"] == "KB-001"
         assert metadata["title"] == "Connection pool exhaustion"
         assert metadata["source_path"] == "KB-001.md"
         assert metadata["tokenizer_name"] == "stub-fast-tokenizer"
@@ -103,7 +110,7 @@ def test_records_persist_across_store_reconstruction(tmp_path: Path) -> None:
     kb = _write_kb(tmp_path / "kb", DOC_ONE)
     model = StubEmbeddingModel()
     store = _store(tmp_path)
-    result = index_knowledge_base(directory=kb, store=store, model=model)
+    result = index_knowledge_base(directory=kb, store=store, model=model, tenant_id=TENANT_ID)
     store.close()
 
     reopened = _store(tmp_path)
@@ -119,11 +126,11 @@ def test_invalid_document_preserves_existing_records(tmp_path: Path) -> None:
     model = StubEmbeddingModel()
     store = _store(tmp_path)
     try:
-        good = index_knowledge_base(directory=kb, store=store, model=model)
+        good = index_knowledge_base(directory=kb, store=store, model=model, tenant_id=TENANT_ID)
         (kb / "KB-999.md").write_text("no frontmatter here", encoding="utf-8")
 
         with pytest.raises(Exception, match="KB-999.md"):
-            index_knowledge_base(directory=kb, store=store, model=model)
+            index_knowledge_base(directory=kb, store=store, model=model, tenant_id=TENANT_ID)
 
         assert store.count() == good.collection_count
     finally:
@@ -138,11 +145,15 @@ def test_cli_dry_run_and_failure(
     import backend.app.indexing.indexer as indexer
 
     monkeypatch.setattr(indexer, "_load_tokenizer", lambda **_: StubEmbeddingModel().tokenizer)
+    db = provision_tenant_database(tmp_path / "app.sqlite", tenant_id=TENANT_ID)
     kb = _write_kb(tmp_path / "kb", DOC_ONE)
-    assert cli_main(["--dry-run", "--knowledge-base", str(kb)]) == 0
+    base = ["--db-path", str(db), "--tenant-id", TENANT_ID]
+
+    assert cli_main([*base, "--dry-run", "--knowledge-base", str(kb)]) == 0
     output = capsys.readouterr().out
     assert '"dry_run": true' in output
     assert '"documents": 1' in output
+    assert f'"tenant_id": "{TENANT_ID}"' in output
 
-    assert cli_main(["--knowledge-base", str(tmp_path / "missing")]) == 1
+    assert cli_main([*base, "--knowledge-base", str(tmp_path / "missing")]) == 1
     assert "indexing failed" in capsys.readouterr().err

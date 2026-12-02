@@ -6,7 +6,8 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Response, status
 
-from backend.app.api.dependencies import require_operator, require_viewer
+from backend.app.api.dependencies import require_operator, require_tenant, require_viewer
+from backend.app.auth.models import TenantContext
 from backend.app.api.rate_limit import rate_limit
 from backend.app.api.schemas import ErrorResponse
 from backend.app.incidents.models import Approval
@@ -42,12 +43,13 @@ def start_investigation(
     payload: InvestigationStartRequest | None = None,
     service: InvestigationOrchestrationService = Depends(get_orchestration_service),
     principal: Any = Depends(require_operator),
+    tenant: TenantContext = Depends(require_tenant),
     # Expensive endpoint: bounded per principal. Declared after the role check
     # so an unauthorized caller still receives 403, never 429.
     _rate: None = Depends(rate_limit("investigation_start")),
 ) -> InvestigationStartResponse:
     result = service.start_investigation(
-        incident_id, payload or InvestigationStartRequest(), principal
+        incident_id, payload or InvestigationStartRequest(), principal, tenant=tenant
     )
     response.status_code = (
         status.HTTP_202_ACCEPTED
@@ -73,6 +75,7 @@ def decide_investigation(
     investigation_id: str = Path(..., min_length=1),
     service: InvestigationOrchestrationService = Depends(get_orchestration_service),
     principal: Any = Depends(require_operator),
+    tenant: TenantContext = Depends(require_tenant),
     # Approval and rejection are sensitive state transitions; bound them too.
     _rate: None = Depends(rate_limit("investigation_approval")),
 ) -> InvestigationApprovalResponse:
@@ -81,6 +84,7 @@ def decide_investigation(
         payload.decision,
         reason=payload.reason,
         principal=principal,
+        tenant=tenant,
     )
 
 
@@ -98,9 +102,17 @@ def get_investigation_approval(
     investigation_id: str = Path(..., min_length=1),
     service: InvestigationOrchestrationService = Depends(get_orchestration_service),
     principal: Any = Depends(require_viewer),
+    tenant: TenantContext = Depends(require_tenant),
 ) -> Approval:
-    service.get_investigation(investigation_id)
-    approval = service.get_approval(investigation_id)
+    # Fails closed for a foreign tenant before the approval is looked up. The
+    # investigation and the approval are read with the same authenticated
+    # tenant, and the approval must belong to both that investigation and its
+    # incident. A foreign approval is the same safe 404 as a missing one.
+    approval = service.get_approval_for_investigation(
+        investigation_id, tenant=tenant
+    )
     if approval is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="approval not found")
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="approval not found"
+        )
     return approval

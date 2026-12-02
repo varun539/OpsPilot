@@ -2,6 +2,12 @@
 
 Runs entirely offline using the persisted ChromaDB collection and the cached
 embedding model. No model weights are downloaded.
+
+Phase 26.4 Stage 1: retrieval execution is fail-closed. The persisted
+collection has no tenant ownership metadata, so this script refuses to run
+rather than print ranking metrics produced by an unscoped corpus read. Use the
+fixture-based suites in ``backend.app.evaluation`` until tenant-scoped retrieval
+lands.
 """
 
 from __future__ import annotations
@@ -95,6 +101,14 @@ def main() -> int:
     parser.add_argument("--top-k", type=int, default=DEFAULT_TOP_K)
     parser.add_argument("--reranker-model", type=str, default=None)
     args = parser.parse_args()
+
+    print(
+        "Retrieval evaluation is unavailable: the shared knowledge corpus has no "
+        "tenant ownership metadata, so retrieval is disabled for every tenant "
+        "(Phase 26.4 Stage 1 fail-closed gate).",
+        file=sys.stderr,
+    )
+    return 2
 
     with args.dataset.open("r", encoding="utf-8") as f:
         data = json.load(f)

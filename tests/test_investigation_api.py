@@ -1,15 +1,22 @@
-"""REST API tests for investigation orchestration."""
+"""REST API tests for investigation orchestration.
+
+Every request here runs the real route dependency chain, including the single
+canonical tenant dependency. Principals are overridden only where a test needs
+a role other than the development default, and always carry the provisioned
+tenant so role assertions cannot pass for a tenant reason instead.
+"""
 
 from __future__ import annotations
 
 from unittest.mock import MagicMock
 
+from conftest import TEST_TENANT_ID, provision_tenant_database, tenant_context
 from fastapi.testclient import TestClient
 
 from backend.app.agent.models import InvestigationPlan
 from backend.app.auth.config import AuthSettings
 from backend.app.auth.dependencies import get_current_principal
-from backend.app.auth.models import Principal
+from backend.app.auth.models import Principal, TenantContext
 from backend.app.main import create_app
 from backend.app.rag.models import InvestigationReport
 
@@ -43,10 +50,13 @@ class FakeProvider:
 
 def _app(tmp_path):
     settings = AuthSettings(
-        auth_mode="development", dev_auth_enabled=True, host="127.0.0.1"
+        auth_mode="development",
+        dev_auth_enabled=True,
+        host="127.0.0.1",
+        dev_tenant_id=TEST_TENANT_ID,
     )
     return create_app(
-        db_path=str(tmp_path / "app.sqlite"),
+        db_path=str(provision_tenant_database(tmp_path / "app.sqlite")),
         checkpoint_db_path=str(tmp_path / "checkpoints.sqlite"),
         auth_settings=settings,
         llm_provider=FakeProvider(),
@@ -57,7 +67,7 @@ def _incident(client: TestClient) -> dict:
     return client.post("/api/v1/incidents", json={"title": "boom"}).json()
 
 
-def test_operator_can_start_investigation(tmp_path) -> None:
+def test_operator_can_start_investigation(tmp_path, tenant_context: TenantContext) -> None:
     app = _app(tmp_path)
     with TestClient(app) as client:
         incident = _incident(client)
@@ -83,10 +93,10 @@ def test_operator_can_start_investigation(tmp_path) -> None:
         assert approval.json()["status"] == "pending"
 
 
-def test_admin_can_start_investigation(tmp_path) -> None:
+def test_admin_can_start_investigation(tmp_path, tenant_context: TenantContext) -> None:
     app = _app(tmp_path)
     app.dependency_overrides[get_current_principal] = lambda: Principal(
-        subject="admin", roles=["admin"]
+        subject="admin", roles=["admin"], tenant_id=TEST_TENANT_ID
     )
     with TestClient(app) as client:
         incident = _incident(client)
@@ -96,12 +106,12 @@ def test_admin_can_start_investigation(tmp_path) -> None:
         assert response.status_code == 202
 
 
-def test_viewer_cannot_start_investigation(tmp_path) -> None:
+def test_viewer_cannot_start_investigation(tmp_path, tenant_context: TenantContext) -> None:
     app = _app(tmp_path)
     with TestClient(app) as client:
         incident = _incident(client)
         app.dependency_overrides[get_current_principal] = lambda: Principal(
-            subject="viewer", roles=["viewer"]
+            subject="viewer", roles=["viewer"], tenant_id=TEST_TENANT_ID
         )
         response = client.post(
             f"/api/v1/incidents/{incident['id']}/investigations", json={}
@@ -109,7 +119,7 @@ def test_viewer_cannot_start_investigation(tmp_path) -> None:
         assert response.status_code == 403
 
 
-def test_viewer_can_read_investigation(tmp_path) -> None:
+def test_viewer_can_read_investigation(tmp_path, tenant_context: TenantContext) -> None:
     app = _app(tmp_path)
     with TestClient(app) as client:
         incident = _incident(client)
@@ -117,7 +127,7 @@ def test_viewer_can_read_investigation(tmp_path) -> None:
             f"/api/v1/incidents/{incident['id']}/investigations", json={}
         ).json()
         app.dependency_overrides[get_current_principal] = lambda: Principal(
-            subject="viewer", roles=["viewer"]
+            subject="viewer", roles=["viewer"], tenant_id=TEST_TENANT_ID
         )
         assert (
             client.get(f"/api/v1/investigations/{created['investigation_id']}").status_code
@@ -125,14 +135,25 @@ def test_viewer_can_read_investigation(tmp_path) -> None:
         )
 
 
-def test_missing_incident_returns_404(tmp_path) -> None:
+def test_missing_incident_returns_404(tmp_path, tenant_context: TenantContext) -> None:
     app = _app(tmp_path)
     with TestClient(app) as client:
         response = client.post("/api/v1/incidents/missing/investigations", json={})
         assert response.status_code == 404
 
 
-def test_invalid_input_returns_422(tmp_path) -> None:
+def test_missing_incident_returns_404_without_overrides(
+    tmp_path, tenant_context: TenantContext
+) -> None:
+    """A missing incident is a not-found, not a validation or auth failure."""
+    app = _app(tmp_path)
+    with TestClient(app) as client:
+        response = client.post("/api/v1/incidents/missing/investigations", json={})
+        assert response.status_code == 404
+        assert response.json()["error"]["code"] == "not_found"
+
+
+def test_invalid_input_returns_422(tmp_path, tenant_context: TenantContext) -> None:
     app = _app(tmp_path)
     with TestClient(app) as client:
         incident = _incident(client)
@@ -144,7 +165,7 @@ def test_invalid_input_returns_422(tmp_path) -> None:
         assert response.json()["error"]["code"] == "validation_error"
 
 
-def test_oversized_input_returns_422(tmp_path) -> None:
+def test_oversized_input_returns_422(tmp_path, tenant_context: TenantContext) -> None:
     app = _app(tmp_path)
     with TestClient(app) as client:
         incident = _incident(client)
@@ -155,7 +176,7 @@ def test_oversized_input_returns_422(tmp_path) -> None:
         assert response.status_code == 422
 
 
-def test_duplicate_active_investigation_returns_409(tmp_path) -> None:
+def test_duplicate_active_investigation_returns_409(tmp_path, tenant_context: TenantContext) -> None:
     app = _app(tmp_path)
     with TestClient(app) as client:
         incident = _incident(client)
@@ -169,7 +190,7 @@ def test_duplicate_active_investigation_returns_409(tmp_path) -> None:
         assert second.status_code == 409
 
 
-def test_operator_can_approve(tmp_path) -> None:
+def test_operator_can_approve(tmp_path, tenant_context: TenantContext) -> None:
     app = _app(tmp_path)
     with TestClient(app) as client:
         incident = _incident(client)
@@ -186,7 +207,7 @@ def test_operator_can_approve(tmp_path) -> None:
         assert client.get(f"/api/v1/incidents/{incident['id']}").json()["status"] == "investigating"
 
 
-def test_viewer_cannot_approve(tmp_path) -> None:
+def test_viewer_cannot_approve(tmp_path, tenant_context: TenantContext) -> None:
     app = _app(tmp_path)
     with TestClient(app) as client:
         incident = _incident(client)
@@ -194,7 +215,7 @@ def test_viewer_cannot_approve(tmp_path) -> None:
             f"/api/v1/incidents/{incident['id']}/investigations", json={}
         ).json()
         app.dependency_overrides[get_current_principal] = lambda: Principal(
-            subject="viewer", roles=["viewer"]
+            subject="viewer", roles=["viewer"], tenant_id=TEST_TENANT_ID
         )
         response = client.post(
             f"/api/v1/investigations/{created['investigation_id']}/approval",
@@ -203,7 +224,7 @@ def test_viewer_cannot_approve(tmp_path) -> None:
         assert response.status_code == 403
 
 
-def test_invalid_decision_returns_422(tmp_path) -> None:
+def test_invalid_decision_returns_422(tmp_path, tenant_context: TenantContext) -> None:
     app = _app(tmp_path)
     with TestClient(app) as client:
         incident = _incident(client)
@@ -217,7 +238,7 @@ def test_invalid_decision_returns_422(tmp_path) -> None:
         assert response.status_code == 422
 
 
-def test_duplicate_approval_returns_409(tmp_path) -> None:
+def test_duplicate_approval_returns_409(tmp_path, tenant_context: TenantContext) -> None:
     app = _app(tmp_path)
     with TestClient(app) as client:
         incident = _incident(client)
@@ -230,7 +251,7 @@ def test_duplicate_approval_returns_409(tmp_path) -> None:
         assert duplicate.status_code == 409
 
 
-def test_history_includes_events(tmp_path) -> None:
+def test_history_includes_events(tmp_path, tenant_context: TenantContext) -> None:
     app = _app(tmp_path)
     with TestClient(app) as client:
         incident = _incident(client)

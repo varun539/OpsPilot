@@ -15,3 +15,7 @@ class AuthConfigurationError(AuthError):
 
 class AuthorizationError(Exception):
     """Raised when an authenticated principal lacks required permissions."""
+
+
+class TenantContextError(AuthorizationError):
+    """Raised when a verified principal lacks a valid tenant identity."""

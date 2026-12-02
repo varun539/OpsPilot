@@ -1,0 +1,134 @@
+# OpsPilot staging Compose override.
+#
+# Uses staging-only named volumes and the staging environment file.
+# Production data is never mounted or referenced.
+#
+# Usage:
+#   COMPOSE_FILE=compose.yaml:compose.staging.yaml docker compose -p opspilot-staging up -d --build
+
+services:
+  backend:
+    depends_on:
+      checkpoint-permissions-init:
+        condition: service_completed_successfully
+      keycloak:
+        condition: service_healthy
+    env_file:
+      - path: .env.staging
+        required: true
+    environment:
+      OPSPILOT_APP_DB: /var/lib/opspilot/app/opspilot_app.sqlite
+      OPSPILOT_CHECKPOINT_DB: /var/lib/opspilot/checkpoints/opspilot_checkpoints.sqlite
+      OPSPILOT_CHROMA_DIR: /var/lib/opspilot/chroma
+      HF_HOME: /var/lib/opspilot/models
+      SENTENCE_TRANSFORMERS_HOME: /var/lib/opspilot/models
+      PYTHONUNBUFFERED: "1"
+      ANONYMIZED_TELEMETRY: "False"
+    ports:
+      # Loopback-bound staging backend
+      - "127.0.0.1:8001:8000"
+    volumes:
+      - opspilot-staging-app-data:/var/lib/opspilot/app
+      - opspilot-staging-checkpoint-data:/var/lib/opspilot/checkpoints
+      - opspilot-staging-chroma-data:/var/lib/opspilot/chroma
+      - opspilot-staging-model-cache:/var/lib/opspilot/models
+      - opspilot-staging-backups:/var/lib/opspilot/backups
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3).read()",
+        ]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
+
+  checkpoint-permissions-init:
+    image: alpine:latest
+    user: "0:0"
+    init: true
+    volumes:
+      - opspilot-staging-checkpoint-data:/var/lib/opspilot/checkpoints
+    command:
+      - /bin/sh
+      - -c
+      - >-
+        mkdir -p /var/lib/opspilot/checkpoints &&
+        chown -R 10001:10001 /var/lib/opspilot/checkpoints &&
+        chmod 0700 /var/lib/opspilot/checkpoints &&
+        echo "checkpoint permissions initialized"
+    restart: "no"
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_OPSPILOT_API_URL: http://127.0.0.1:8001
+        NEXT_PUBLIC_OPSPILOT_OIDC_AUTHORITY: http://127.0.0.1:8080/realms/opspilot-staging
+        NEXT_PUBLIC_OPSPILOT_OIDC_CLIENT_ID: opspilot-frontend
+        NEXT_PUBLIC_OPSPILOT_OIDC_REDIRECT_URI: http://127.0.0.1:3001/auth/callback
+        NEXT_PUBLIC_OPSPILOT_OIDC_SCOPE: openid profile email
+        NEXT_PUBLIC_OPSPILOT_ROLES_CLAIM: roles
+        NEXT_PUBLIC_OPSPILOT_DEV_AUTH: "false"
+    ports:
+      - "127.0.0.1:3001:3000"
+    environment:
+      # Frontend reads OIDC config from build-time args; no runtime secrets here.
+      NODE_ENV: production
+      NEXT_TELEMETRY_DISABLED: 1
+      PORT: 3000
+      HOSTNAME: 0.0.0.0
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:3000/').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))",
+        ]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
+
+  keycloak:
+    image: quay.io/keycloak/keycloak:25.0.0
+    command: ["start-dev", "--import-realm"]
+    env_file:
+      - path: .env.staging
+        required: true
+    environment:
+      KC_HTTP_ENABLED: "true"
+      KC_HOSTNAME_STRICT: "false"
+      KC_HOSTNAME_STRICT_HTTPS: "false"
+      KC_HEALTH_ENABLED: "true"
+    ports:
+      # Localhost-only Keycloak admin/OIDC endpoint (staging only)
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - opspilot-staging-keycloak-data:/opt/keycloak/data
+      - ./keycloak/import:/opt/keycloak/data/import:ro
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "bash -c ': > /dev/tcp/127.0.0.1/8080'",
+        ]
+      interval: 10s
+      timeout: 5s
+      start_period: 30s
+      retries: 10
+    restart: unless-stopped
+
+volumes:
+  # Staging-only named volumes. Never reused by production.
+  opspilot-staging-app-data:
+  opspilot-staging-checkpoint-data:
+  opspilot-staging-chroma-data:
+  opspilot-staging-model-cache:
+  opspilot-staging-backups:
+  opspilot-staging-keycloak-data:

@@ -12,11 +12,14 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from conftest import TEST_TENANT_ID
 
 from backend.app.embeddings import EmbeddedChunk
 from backend.app.vectorstore import ChromaVectorStore
 
 pytestmark = pytest.mark.filterwarnings("ignore::DeprecationWarning")
+
+TENANT_ID = TEST_TENANT_ID
 
 
 def _normalized_vectors(n: int, dim: int = 4) -> np.ndarray:
@@ -93,7 +96,7 @@ def test_upsert_representative_embeddings(tmp_path: Path) -> None:
     try:
         embedded = _embedded(5)
         tokens = _token_chunks(5)
-        n = store.upsert(embedded, token_chunks=tokens)
+        n = store.upsert(embedded, token_chunks=tokens, tenant_id=TENANT_ID)
         assert n == 5
         assert store.count() == 5
     finally:
@@ -103,7 +106,7 @@ def test_upsert_representative_embeddings(tmp_path: Path) -> None:
 def test_correct_vector_dimensions(tmp_path: Path) -> None:
     store = ChromaVectorStore(persist_directory=tmp_path / "chroma", expected_dimension=4)
     try:
-        store.upsert(_embedded(3), token_chunks=_token_chunks(3))
+        store.upsert(_embedded(3), token_chunks=_token_chunks(3), tenant_id=TENANT_ID)
         got = store.get(limit=3)
         assert got["embeddings"] is not None
         for vec in got["embeddings"]:
@@ -115,12 +118,16 @@ def test_correct_vector_dimensions(tmp_path: Path) -> None:
 def test_metadata_preservation(tmp_path: Path) -> None:
     store = ChromaVectorStore(persist_directory=tmp_path / "chroma")
     try:
-        store.upsert(_embedded(2), token_chunks=_token_chunks(2))
-        got = store.get(ids=["chunk-0"])
+        store.upsert(_embedded(2), token_chunks=_token_chunks(2), tenant_id=TENANT_ID)
+        got = store.get(ids=[f"{TENANT_ID}#chunk-0"])
         meta = got["metadatas"][0]
-        assert meta["token_chunk_id"] == "chunk-0"
-        assert meta["parent_chunk_id"] == "parent-0"
-        assert meta["doc_id"] == "doc-0"
+        assert meta["tenant_id"] == TENANT_ID
+        assert meta["token_chunk_id"] == f"{TENANT_ID}#chunk-0"
+        assert meta["parent_chunk_id"] == f"{TENANT_ID}#parent-0"
+        assert meta["doc_id"] == f"{TENANT_ID}#doc-0"
+        assert meta["source_token_chunk_id"] == "chunk-0"
+        assert meta["source_parent_chunk_id"] == "parent-0"
+        assert meta["source_doc_id"] == "doc-0"
         assert meta["title"] == "Title 0"
         assert meta["category"] == "configuration"
         assert meta["component"] == "api"
@@ -142,8 +149,8 @@ def test_metadata_preservation(tmp_path: Path) -> None:
 def test_original_text_preservation(tmp_path: Path) -> None:
     store = ChromaVectorStore(persist_directory=tmp_path / "chroma")
     try:
-        store.upsert(_embedded(2), token_chunks=_token_chunks(2))
-        got = store.get(ids=["chunk-1"])
+        store.upsert(_embedded(2), token_chunks=_token_chunks(2), tenant_id=TENANT_ID)
+        got = store.get(ids=[f"{TENANT_ID}#chunk-1"])
         assert got["documents"][0] == "chunk text 1"
     finally:
         store.close()
@@ -152,9 +159,13 @@ def test_original_text_preservation(tmp_path: Path) -> None:
 def test_stable_record_ids(tmp_path: Path) -> None:
     store = ChromaVectorStore(persist_directory=tmp_path / "chroma")
     try:
-        store.upsert(_embedded(3), token_chunks=_token_chunks(3))
+        store.upsert(_embedded(3), token_chunks=_token_chunks(3), tenant_id=TENANT_ID)
         got = store.get()
-        assert sorted(got["ids"]) == ["chunk-0", "chunk-1", "chunk-2"]
+        assert sorted(got["ids"]) == [
+            f"{TENANT_ID}#chunk-0",
+            f"{TENANT_ID}#chunk-1",
+            f"{TENANT_ID}#chunk-2",
+        ]
     finally:
         store.close()
 
@@ -162,8 +173,8 @@ def test_stable_record_ids(tmp_path: Path) -> None:
 def test_repeated_upsert_no_duplicates(tmp_path: Path) -> None:
     store = ChromaVectorStore(persist_directory=tmp_path / "chroma")
     try:
-        store.upsert(_embedded(4), token_chunks=_token_chunks(4))
-        store.upsert(_embedded(4), token_chunks=_token_chunks(4))
+        store.upsert(_embedded(4), token_chunks=_token_chunks(4), tenant_id=TENANT_ID)
+        store.upsert(_embedded(4), token_chunks=_token_chunks(4), tenant_id=TENANT_ID)
         assert store.count() == 4
     finally:
         store.close()
@@ -172,13 +183,13 @@ def test_repeated_upsert_no_duplicates(tmp_path: Path) -> None:
 def test_persistence_across_reopen(tmp_path: Path) -> None:
     directory = tmp_path / "chroma"
     store = ChromaVectorStore(persist_directory=directory)
-    store.upsert(_embedded(6), token_chunks=_token_chunks(6))
+    store.upsert(_embedded(6), token_chunks=_token_chunks(6), tenant_id=TENANT_ID)
     store.close()
 
     reopened = ChromaVectorStore(persist_directory=directory)
     try:
         assert reopened.count() == 6
-        got = reopened.get(ids=["chunk-3"])
+        got = reopened.get(ids=[f"{TENANT_ID}#chunk-3"])
         assert got["documents"][0] == "chunk text 3"
     finally:
         reopened.close()
@@ -190,7 +201,7 @@ def test_invalid_vector_dimension(tmp_path: Path) -> None:
         bad = _embedded(2, dim=3)
         # align token chunks count but vectors dim 3
         with pytest.raises(ValueError, match="dimension"):
-            store.upsert(bad, token_chunks=_token_chunks(2))
+            store.upsert(bad, token_chunks=_token_chunks(2), tenant_id=TENANT_ID)
     finally:
         store.close()
 
@@ -209,7 +220,7 @@ def test_nan_rejection(tmp_path: Path) -> None:
             ),
         ]
         with pytest.raises(ValueError, match="NaN"):
-            store.upsert(embedded)
+            store.upsert(embedded, tenant_id=TENANT_ID)
     finally:
         store.close()
 
@@ -228,7 +239,7 @@ def test_infinity_rejection(tmp_path: Path) -> None:
             ),
         ]
         with pytest.raises(ValueError, match="NaN"):
-            store.upsert(embedded)
+            store.upsert(embedded, tenant_id=TENANT_ID)
     finally:
         store.close()
 
@@ -236,7 +247,7 @@ def test_infinity_rejection(tmp_path: Path) -> None:
 def test_empty_input(tmp_path: Path) -> None:
     store = ChromaVectorStore(persist_directory=tmp_path / "chroma")
     try:
-        assert store.upsert([]) == 0
+        assert store.upsert([], tenant_id=TENANT_ID) == 0
         assert store.count() == 0
     finally:
         store.close()
@@ -244,7 +255,7 @@ def test_empty_input(tmp_path: Path) -> None:
 
 def test_context_manager(tmp_path: Path) -> None:
     with ChromaVectorStore(persist_directory=tmp_path / "chroma") as store:
-        store.upsert(_embedded(1), token_chunks=_token_chunks(1))
+        store.upsert(_embedded(1), token_chunks=_token_chunks(1), tenant_id=TENANT_ID)
         assert store.count() == 1
 
 
@@ -256,7 +267,7 @@ def test_zero_vector_rejection(tmp_path: Path) -> None:
             EmbeddedChunk(token_chunk_id="z0", parent_chunk_id="p0", doc_id="d0", embedding=zero),
         ]
         with pytest.raises(ValueError, match="zero-length"):
-            store.upsert(embedded)
+            store.upsert(embedded, tenant_id=TENANT_ID)
     finally:
         store.close()
 
@@ -271,6 +282,6 @@ def test_unnormalized_rejection(tmp_path: Path) -> None:
             )
         ]
         with pytest.raises(ValueError, match="not normalized"):
-            store.upsert(embedded)
+            store.upsert(embedded, tenant_id=TENANT_ID)
     finally:
         store.close()

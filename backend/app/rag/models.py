@@ -37,6 +37,10 @@ class RetrievedEvidence(BaseModel):
     source_path: str = ""
     chunk_text: str
     metadata: dict[str, Any] = Field(default_factory=dict)
+    #: Original identifiers preserved for display/audit; ``chunk_id`` and
+    #: ``doc_id`` remain the tenant-namespaced internal identities.
+    source_doc_id: str = ""
+    source_chunk_id: str = ""
     semantic_rank: int | None = None
     bm25_rank: int | None = None
     rrf_score: float | None = None

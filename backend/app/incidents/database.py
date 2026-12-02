@@ -132,7 +132,28 @@ def restrict_file_permissions(path: Path) -> None:
     if os.name != "posix":
         return
     try:
-        os.chmod(path, 0o600)
+        if path.is_dir():
+            # A directory needs the execute bit to be traversable; 0600 on a
+            # directory removes traversal and breaks SQLite access. Directories
+            # owned exclusively by the service account use 0700 instead.
+            os.chmod(path, 0o700)
+        else:
+            os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def restrict_directory_permissions(path: Path) -> None:
+    """Best-effort 0700 for a directory owned by the service account.
+
+    Provided for callers that manage checkpoint roots and other persistent
+    directories. On POSIX a directory must have the execute bit set to be
+    traversable; 0700 keeps it private to the owner.
+    """
+    if os.name != "posix":
+        return
+    try:
+        os.chmod(path, 0o700)
     except OSError:
         pass
 

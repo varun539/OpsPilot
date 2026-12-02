@@ -54,7 +54,12 @@ RUN groupadd --gid 10001 opspilot \
         /var/lib/opspilot/chroma \
         /var/lib/opspilot/models \
         /var/lib/opspilot/backups \
-    && chown -R opspilot:opspilot /var/lib/opspilot
+        /var/lib/opspilot-staging/app \
+        /var/lib/opspilot-staging/checkpoints \
+        /var/lib/opspilot-staging/chroma \
+        /var/lib/opspilot-staging/models \
+        /var/lib/opspilot-staging/backups \
+    && chown -R opspilot:opspilot /var/lib/opspilot /var/lib/opspilot-staging
 
 COPY --from=builder /opt/venv /opt/venv
 COPY --chown=opspilot:opspilot backend ./backend

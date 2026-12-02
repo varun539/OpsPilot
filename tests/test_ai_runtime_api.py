@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from conftest import TEST_TENANT_ID, provision_tenant_database
 from fastapi.testclient import TestClient
 
 from backend.app.ai import AIRuntimeConfigurationError
@@ -14,10 +15,13 @@ from backend.app.main import create_app
 
 def _app(tmp_path: Path):
     return create_app(
-        db_path=str(tmp_path / "app.sqlite"),
+        db_path=str(provision_tenant_database(tmp_path / "app.sqlite")),
         checkpoint_db_path=str(tmp_path / "checkpoints.sqlite"),
         auth_settings=AuthSettings(
-            auth_mode="development", dev_auth_enabled=True, host="127.0.0.1"
+            auth_mode="development",
+            dev_auth_enabled=True,
+            host="127.0.0.1",
+            dev_tenant_id=TEST_TENANT_ID,
         ),
     )
 

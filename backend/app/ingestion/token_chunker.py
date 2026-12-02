@@ -78,7 +78,9 @@ from collections.abc import Iterable
 from datetime import date
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from backend.app.tenant_namespace import RESERVED_TENANT_METADATA_FIELDS
 
 from .models import (
     CHUNK_ID_PATTERN,
@@ -196,6 +198,14 @@ class TokenDocumentChunk(BaseModel):
         default_factory=dict,
         description="Additional source frontmatter keys, preserved verbatim.",
     )
+
+    @field_validator("extra_metadata")
+    @classmethod
+    def _reject_reserved_ownership_extras(cls, extra: dict[str, Any]) -> dict[str, Any]:
+        """Token chunks inherit ownership from the trusted writer, not extras."""
+        if RESERVED_TENANT_METADATA_FIELDS.intersection(extra):
+            raise ValueError("tenant ownership fields are reserved")
+        return extra
 
     @model_validator(mode="after")
     def _validate_derived_fields(self) -> TokenDocumentChunk:

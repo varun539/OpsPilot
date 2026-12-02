@@ -29,6 +29,7 @@ from backend.app.agent.nodes import (
     validate_request,
 )
 from backend.app.agent.planner import InvestigationPlanner
+from backend.app.auth.models import TenantContext
 from backend.app.investigation_tools import analyze_logs, analyze_stack_trace
 from backend.app.rag.generator import RAGService
 from backend.app.rag.models import InvestigationReport
@@ -175,13 +176,14 @@ def test_unresolvable_citation_invalidates_the_report() -> None:
     metrics = SecurityMetrics()
 
     class _Retrieval:
-        def search(self, query, top_k=5, filters=None):
+        def search(self, query, *, tenant, top_k=5, filters=None):
             return [
                 {
                     "chunk_id": "c1",
                     "chunk_text": "genuine evidence",
                     "title": "t",
                     "doc_id": "d1",
+                    "metadata": {"tenant_id": tenant.tenant_id},
                 }
             ]
 
@@ -202,7 +204,12 @@ def test_unresolvable_citation_invalidates_the_report() -> None:
             return result
 
     service = RAGService(_Retrieval(), _CitationProvider())
-    response = service.investigate("synthetic query")
+    response = service.investigate(
+        "synthetic query",
+        tenant=TenantContext(
+            tenant_id="test-tenant-01", actor_subject="test-operator"
+        ),
+    )
     assert response.generation_status == "citation_validation_failed"
     assert response.valid is False
     assert response.citation_valid is False

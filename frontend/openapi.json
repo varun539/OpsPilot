@@ -1373,6 +1373,68 @@
           }
         }
       }
+    },
+    "/api/v1/tenant/retrieval-settings": {
+      "get": {
+        "tags": [
+          "tenant-retrieval"
+        ],
+        "summary": "Get the authenticated tenant's retrieval settings and readiness",
+        "description": "Return the retrieval settings for the authenticated tenant.\n\nRequires viewer role or higher. Returns only the authenticated tenant's settings.\nDoes not accept a tenant ID from URL, query string, or request body.",
+        "operationId": "get_retrieval_settings_api_v1_tenant_retrieval_settings_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RetrievalSettingsResponse"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "tenant-retrieval"
+        ],
+        "summary": "Update the authenticated tenant's retrieval settings",
+        "description": "Update the retrieval setting for the authenticated tenant.\n\nRequires admin role. Accepts only the retrieval_enabled boolean.\nRejects tenant_id in the request body (enforced by schema extra='forbid').\nUpdates only the current authenticated tenant's settings.\nDoes not allow tenant settings to modify the global production kill switch.",
+        "operationId": "update_retrieval_settings_api_v1_tenant_retrieval_settings_patch",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RetrievalSettingsUpdateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RetrievalSettingsResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -2494,6 +2556,96 @@
         ],
         "title": "Resolution"
       },
+      "RetrievalSettingsResponse": {
+        "properties": {
+          "tenant_id": {
+            "type": "string",
+            "title": "Tenant Id"
+          },
+          "retrieval_enabled": {
+            "type": "boolean",
+            "title": "Retrieval Enabled"
+          },
+          "updated_at": {
+            "type": "string",
+            "title": "Updated At"
+          },
+          "updated_by": {
+            "type": "string",
+            "title": "Updated By"
+          },
+          "tenant_status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tenant Status"
+          },
+          "tenant_active": {
+            "type": "boolean",
+            "title": "Tenant Active"
+          },
+          "has_indexed_knowledge": {
+            "type": "boolean",
+            "title": "Has Indexed Knowledge"
+          },
+          "retrieval_ready": {
+            "type": "boolean",
+            "title": "Retrieval Ready"
+          },
+          "retrieval_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Retrieval Reason"
+          },
+          "global_kill_switch_open": {
+            "type": "boolean",
+            "title": "Global Kill Switch Open"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "tenant_id",
+          "retrieval_enabled",
+          "updated_at",
+          "updated_by",
+          "tenant_status",
+          "tenant_active",
+          "has_indexed_knowledge",
+          "retrieval_ready",
+          "retrieval_reason",
+          "global_kill_switch_open"
+        ],
+        "title": "RetrievalSettingsResponse",
+        "description": "Tenant retrieval configuration and effective readiness."
+      },
+      "RetrievalSettingsUpdateRequest": {
+        "properties": {
+          "retrieval_enabled": {
+            "type": "boolean",
+            "title": "Retrieval Enabled",
+            "description": "Enable or disable retrieval for this tenant"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "retrieval_enabled"
+        ],
+        "title": "RetrievalSettingsUpdateRequest",
+        "description": "Request to update tenant retrieval settings."
+      },
       "Ticket": {
         "properties": {
           "id": {
@@ -2731,13 +2883,6 @@
           "type": {
             "type": "string",
             "title": "Error Type"
-          },
-          "input": {
-            "title": "Input"
-          },
-          "ctx": {
-            "type": "object",
-            "title": "Context"
           }
         },
         "type": "object",

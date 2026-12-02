@@ -6,8 +6,10 @@ import threading
 from unittest.mock import MagicMock
 
 import pytest
+from conftest import provision_tenant_database
 
 from backend.app.agent.models import InvestigationPlan
+from backend.app.auth.models import TenantContext
 from backend.app.incidents import IncidentService
 from backend.app.incidents.exceptions import InvalidStateTransitionError
 from backend.app.orchestration.exceptions import (
@@ -62,22 +64,26 @@ def _orchestration(tmp_path, incident_service=None):
     )
 
 
-def test_restart_recovery_resumes_original_thread(tmp_path) -> None:
-    app_db = str(tmp_path / "app.sqlite")
+def test_restart_recovery_resumes_original_thread(
+    tmp_path, tenant_context: TenantContext
+) -> None:
+    app_db = str(provision_tenant_database(tmp_path / "app.sqlite"))
     checkpoint_db = str(tmp_path / "checkpoints.sqlite")
 
     service = IncidentService(db_path=app_db)
-    incident = service.create_incident(title="restart")
+    incident = service.create_incident(title="restart", tenant=tenant_context)
     orchestration = InvestigationOrchestrationService(
         incident_service=service,
         checkpoint_db_path=checkpoint_db,
         llm_provider=FakeProvider(),
     )
     started = orchestration.start_investigation(
-        incident.id, InvestigationStartRequest(logs="ERROR restart")
+        incident.id,
+        InvestigationStartRequest(logs="ERROR restart"),
+        tenant=tenant_context,
     )
     investigation_id = started.investigation_id
-    thread_id = service.get_investigation(investigation_id).thread_id
+    thread_id = service.get_investigation(investigation_id, tenant=tenant_context).thread_id
     assert thread_id
     orchestration.close()
     service.database.close()
@@ -89,28 +95,41 @@ def test_restart_recovery_resumes_original_thread(tmp_path) -> None:
         checkpoint_db_path=checkpoint_db,
         llm_provider=FakeProvider(),
     )
-    assert service2.get_investigation(investigation_id).workflow_status == "awaiting_approval"
-    assert service2.get_investigation(investigation_id).thread_id == thread_id
+    assert service2.get_investigation(investigation_id, tenant=tenant_context).workflow_status == "awaiting_approval"
+    assert service2.get_investigation(investigation_id, tenant=tenant_context).thread_id == thread_id
 
     response = orchestration2.approve_investigation(
-        investigation_id, "approved", reason="resume", principal=Principal("alice")
+        investigation_id,
+        "approved",
+        reason="resume",
+        principal=Principal("alice"),
+        tenant=tenant_context,
     )
     assert response.workflow_status == "completed"
-    investigation = service2.get_investigation(investigation_id)
+    investigation = service2.get_investigation(investigation_id, tenant=tenant_context)
     assert investigation.workflow_status == "completed"
     assert investigation.status == "completed"
     assert investigation.thread_id == thread_id
-    assert len(service2.list_investigations(incident.id)) == 1
-    assert service2.get_incident(incident.id).status == "investigating"
+    assert len(
+        service2.list_investigations(incident.id, tenant=tenant_context)
+    ) == 1
+    assert (
+        service2.get_incident(incident.id, tenant=tenant_context).status
+        == "investigating"
+    )
     orchestration2.close()
 
 
-def test_resume_failure_preserves_approval_and_allows_retry(tmp_path) -> None:
-    service = IncidentService(db_path=str(tmp_path / "app.sqlite"))
+def test_resume_failure_preserves_approval_and_allows_retry(
+    tmp_path, tenant_context: TenantContext
+) -> None:
+    service = IncidentService(db_path=str(provision_tenant_database(tmp_path / "app.sqlite")))
     orchestration = _orchestration(tmp_path, service)
-    incident = service.create_incident(title="resume failure")
+    incident = service.create_incident(title="resume failure", tenant=tenant_context)
     started = orchestration.start_investigation(
-        incident.id, InvestigationStartRequest(logs="ERROR x")
+        incident.id,
+        InvestigationStartRequest(logs="ERROR x"),
+        tenant=tenant_context,
     )
     investigation_id = started.investigation_id
     original_resume = orchestration.agent.resume
@@ -121,11 +140,16 @@ def test_resume_failure_preserves_approval_and_allows_retry(tmp_path) -> None:
     orchestration.agent.resume = failing_resume
     with pytest.raises(InvestigationResumeError):
         orchestration.approve_investigation(
-            investigation_id, "approved", principal=Principal("alice")
+            investigation_id,
+            "approved",
+            principal=Principal("alice"),
+            tenant=tenant_context,
         )
 
-    investigation = service.get_investigation(investigation_id)
-    approval = orchestration.get_approval(investigation_id)
+    investigation = service.get_investigation(investigation_id, tenant=tenant_context)
+    approval = orchestration.get_approval_for_investigation(
+        investigation_id, tenant=tenant_context
+    )
     assert investigation.workflow_status == "resume_failed"
     assert investigation.last_error
     assert approval.status == "approved"
@@ -133,20 +157,34 @@ def test_resume_failure_preserves_approval_and_allows_retry(tmp_path) -> None:
 
     orchestration.agent.resume = original_resume
     retried = orchestration.approve_investigation(
-        investigation_id, "approved", principal=Principal("alice")
+        investigation_id,
+        "approved",
+        principal=Principal("alice"),
+        tenant=tenant_context,
     )
     assert retried.workflow_status == "completed"
-    assert service.get_investigation(investigation_id).workflow_status == "completed"
-    assert len(service.list_approvals(investigation_id=investigation_id)) == 1
+    assert service.get_investigation(investigation_id, tenant=tenant_context).workflow_status == "completed"
+    assert (
+        len(
+            service.list_approvals(
+                investigation_id=investigation_id, tenant=tenant_context
+            )
+        )
+        == 1
+    )
     orchestration.close()
 
 
-def test_conflicting_retry_after_resume_failure_rejected(tmp_path) -> None:
-    service = IncidentService(db_path=str(tmp_path / "app.sqlite"))
+def test_conflicting_retry_after_resume_failure_rejected(
+    tmp_path, tenant_context: TenantContext
+) -> None:
+    service = IncidentService(db_path=str(provision_tenant_database(tmp_path / "app.sqlite")))
     orchestration = _orchestration(tmp_path, service)
-    incident = service.create_incident(title="conflict")
+    incident = service.create_incident(title="conflict", tenant=tenant_context)
     started = orchestration.start_investigation(
-        incident.id, InvestigationStartRequest(logs="ERROR x")
+        incident.id,
+        InvestigationStartRequest(logs="ERROR x"),
+        tenant=tenant_context,
     )
 
     def failing_resume(**kwargs):
@@ -155,21 +193,33 @@ def test_conflicting_retry_after_resume_failure_rejected(tmp_path) -> None:
     orchestration.agent.resume = failing_resume
     with pytest.raises(InvestigationResumeError):
         orchestration.approve_investigation(
-            started.investigation_id, "approved", principal=Principal("alice")
+            started.investigation_id,
+            "approved",
+            principal=Principal("alice"),
+            tenant=tenant_context,
         )
     with pytest.raises(InvalidStateTransitionError):
         orchestration.approve_investigation(
-            started.investigation_id, "rejected", principal=Principal("bob")
+            started.investigation_id,
+            "rejected",
+            principal=Principal("bob"),
+            tenant=tenant_context,
         )
     orchestration.close()
 
 
-def test_final_report_persistence_failure_is_recoverable(tmp_path) -> None:
-    service = IncidentService(db_path=str(tmp_path / "app.sqlite"))
+def test_final_report_persistence_failure_is_recoverable(
+    tmp_path, tenant_context: TenantContext
+) -> None:
+    service = IncidentService(db_path=str(provision_tenant_database(tmp_path / "app.sqlite")))
     orchestration = _orchestration(tmp_path, service)
-    incident = service.create_incident(title="persistence failure")
+    incident = service.create_incident(
+        title="persistence failure", tenant=tenant_context
+    )
     started = orchestration.start_investigation(
-        incident.id, InvestigationStartRequest(logs="ERROR x")
+        incident.id,
+        InvestigationStartRequest(logs="ERROR x"),
+        tenant=tenant_context,
     )
     investigation_id = started.investigation_id
     original_persist = service.persist_pending_report
@@ -184,25 +234,40 @@ def test_final_report_persistence_failure_is_recoverable(tmp_path) -> None:
     service.persist_pending_report = flaky_persist
     with pytest.raises(InvestigationResumeError):
         orchestration.approve_investigation(
-            investigation_id, "approved", principal=Principal("alice")
+            investigation_id,
+            "approved",
+            principal=Principal("alice"),
+            tenant=tenant_context,
         )
-    investigation = service.get_investigation(investigation_id)
+    investigation = service.get_investigation(investigation_id, tenant=tenant_context)
     assert investigation.workflow_status == "resume_failed"
-    assert orchestration.get_approval(investigation_id).status == "approved"
+    assert (
+        orchestration.get_approval_for_investigation(
+            investigation_id, tenant=tenant_context
+        ).status
+        == "approved"
+    )
 
     service.persist_pending_report = original_persist
     retried = orchestration.approve_investigation(
-        investigation_id, "approved", principal=Principal("alice")
+        investigation_id,
+        "approved",
+        principal=Principal("alice"),
+        tenant=tenant_context,
     )
     assert retried.workflow_status == "completed"
-    assert service.get_investigation(investigation_id).report is not None
+    assert service.get_investigation(investigation_id, tenant=tenant_context).report is not None
     orchestration.close()
 
 
-def test_evidence_persistence_failure_marks_failed(tmp_path) -> None:
-    service = IncidentService(db_path=str(tmp_path / "app.sqlite"))
+def test_evidence_persistence_failure_marks_failed(
+    tmp_path, tenant_context: TenantContext
+) -> None:
+    service = IncidentService(db_path=str(provision_tenant_database(tmp_path / "app.sqlite")))
     orchestration = _orchestration(tmp_path, service)
-    incident = service.create_incident(title="evidence failure")
+    incident = service.create_incident(
+        title="evidence failure", tenant=tenant_context
+    )
     original = service.store_evidence
 
     def failing_store(*args, **kwargs):
@@ -211,21 +276,27 @@ def test_evidence_persistence_failure_marks_failed(tmp_path) -> None:
     service.store_evidence = failing_store
     with pytest.raises(InvestigationStartError):
         orchestration.start_investigation(
-            incident.id, InvestigationStartRequest(logs="ERROR x")
+            incident.id,
+            InvestigationStartRequest(logs="ERROR x"),
+            tenant=tenant_context,
         )
     service.store_evidence = original
-    investigations = service.list_investigations(incident.id)
+    investigations = service.list_investigations(incident.id, tenant=tenant_context)
     assert investigations[0].workflow_status == "failed"
     assert investigations[0].status == "failed"
     assert investigations[0].last_error
-    assert service.list_approvals(incident_id=incident.id) == []
+    assert (
+        service.list_approvals(incident_id=incident.id, tenant=tenant_context) == []
+    )
     orchestration.close()
 
 
-def test_graph_failure_marks_failed_without_leaking_secrets(tmp_path) -> None:
-    service = IncidentService(db_path=str(tmp_path / "app.sqlite"))
+def test_graph_failure_marks_failed_without_leaking_secrets(
+    tmp_path, tenant_context: TenantContext
+) -> None:
+    service = IncidentService(db_path=str(provision_tenant_database(tmp_path / "app.sqlite")))
     orchestration = _orchestration(tmp_path, service)
-    incident = service.create_incident(title="graph failure")
+    incident = service.create_incident(title="graph failure", tenant=tenant_context)
 
     def failing_investigate(*args, **kwargs):
         raise RuntimeError("failure with api_key=super-secret-value")
@@ -233,38 +304,59 @@ def test_graph_failure_marks_failed_without_leaking_secrets(tmp_path) -> None:
     orchestration.agent.investigate = failing_investigate
     with pytest.raises(InvestigationStartError):
         orchestration.start_investigation(
-            incident.id, InvestigationStartRequest(logs="ERROR x")
+            incident.id,
+            InvestigationStartRequest(logs="ERROR x"),
+            tenant=tenant_context,
         )
-    investigation = service.list_investigations(incident.id)[0]
+    investigation = service.list_investigations(
+        incident.id, tenant=tenant_context
+    )[0]
     assert investigation.workflow_status == "failed"
     assert investigation.status == "failed"
     assert "super-secret-value" not in (investigation.last_error or "")
-    assert "RuntimeError" in (investigation.last_error or "")
+    # The persisted value is a stable code; the exception text never reaches it.
+    assert investigation.last_error == "INVESTIGATION_EXECUTION_FAILED"
+    assert "RuntimeError" not in (investigation.last_error or "")
     orchestration.close()
 
 
-def test_evidence_not_duplicated_during_resume(tmp_path) -> None:
-    service = IncidentService(db_path=str(tmp_path / "app.sqlite"))
+def test_evidence_not_duplicated_during_resume(
+    tmp_path, tenant_context: TenantContext
+) -> None:
+    service = IncidentService(db_path=str(provision_tenant_database(tmp_path / "app.sqlite")))
     orchestration = _orchestration(tmp_path, service)
-    incident = service.create_incident(title="dedupe")
+    incident = service.create_incident(title="dedupe", tenant=tenant_context)
     started = orchestration.start_investigation(
-        incident.id, InvestigationStartRequest(logs="ERROR x")
+        incident.id,
+        InvestigationStartRequest(logs="ERROR x"),
+        tenant=tenant_context,
     )
-    before = len(service.list_evidence(started.investigation_id))
+    before = len(
+        service.list_evidence(started.investigation_id, tenant=tenant_context)
+    )
     orchestration.approve_investigation(
-        started.investigation_id, "approved", principal=Principal("alice")
+        started.investigation_id,
+        "approved",
+        principal=Principal("alice"),
+        tenant=tenant_context,
     )
-    after = len(service.list_evidence(started.investigation_id))
+    after = len(
+        service.list_evidence(started.investigation_id, tenant=tenant_context)
+    )
     assert after == before
     orchestration.close()
 
 
-def test_concurrent_approvals_only_one_wins(tmp_path) -> None:
-    service = IncidentService(db_path=str(tmp_path / "app.sqlite"))
+def test_concurrent_approvals_only_one_wins(
+    tmp_path, tenant_context: TenantContext
+) -> None:
+    service = IncidentService(db_path=str(provision_tenant_database(tmp_path / "app.sqlite")))
     orchestration = _orchestration(tmp_path, service)
-    incident = service.create_incident(title="concurrent")
+    incident = service.create_incident(title="concurrent", tenant=tenant_context)
     started = orchestration.start_investigation(
-        incident.id, InvestigationStartRequest(logs="ERROR x")
+        incident.id,
+        InvestigationStartRequest(logs="ERROR x"),
+        tenant=tenant_context,
     )
     barrier = threading.Barrier(2)
     outcomes: list[str] = []
@@ -274,7 +366,10 @@ def test_concurrent_approvals_only_one_wins(tmp_path) -> None:
         barrier.wait()
         try:
             orchestration.approve_investigation(
-                started.investigation_id, "approved", principal=Principal("alice")
+                started.investigation_id,
+                "approved",
+                principal=Principal("alice"),
+                tenant=tenant_context,
             )
             result = "ok"
         except (InvalidStateTransitionError, InvestigationResumeError):
@@ -290,5 +385,12 @@ def test_concurrent_approvals_only_one_wins(tmp_path) -> None:
 
     assert outcomes.count("ok") == 1
     assert outcomes.count("error") == 1
-    assert len(service.list_approvals(investigation_id=started.investigation_id)) == 1
+    assert (
+        len(
+            service.list_approvals(
+                investigation_id=started.investigation_id, tenant=tenant_context
+            )
+        )
+        == 1
+    )
     orchestration.close()

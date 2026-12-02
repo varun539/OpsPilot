@@ -17,6 +17,13 @@ from typing import Any
 import chromadb
 import numpy as np
 
+from backend.app.tenant_namespace import (
+    ensure_no_reserved_metadata,
+    local_id_of,
+    namespace_id,
+    require_trusted_tenant_id,
+)
+
 from .constants import DEFAULT_COLLECTION_NAME
 
 DEFAULT_BATCH_SIZE = 100
@@ -113,18 +120,34 @@ def _token_chunk_map(token_chunks: Sequence[Any] | None) -> dict[str, Any]:
     return result
 
 
-def _metadata_from(embedded: Any, token_chunk: Any | None) -> dict[str, Any]:
-    token_id = str(getattr(embedded, "token_chunk_id", getattr(embedded, "chunk_id", "")))
+def _metadata_from(
+    embedded: Any, token_chunk: Any | None, *, tenant_id: str
+) -> dict[str, Any]:
+    """Build Chroma metadata with tenant ownership injected by the writer.
+
+    Ownership and every grouping identifier come from ``tenant_id`` plus the
+    chunk's own *local* ID. A source document cannot supply either: extra
+    metadata is serialized opaquely into one key and never flattened, and the
+    reserved ownership keys are rejected before this function returns.
+    """
+    local_token_id = str(getattr(embedded, "token_chunk_id", getattr(embedded, "chunk_id", "")))
+    local_parent_id = str(getattr(embedded, "parent_chunk_id", "") or "")
+    local_doc_id = str(getattr(embedded, "doc_id", "") or "")
+
     metadata: dict[str, Any] = {
-        "token_chunk_id": token_id,
-        "parent_chunk_id": str(getattr(embedded, "parent_chunk_id", "")),
-        "doc_id": str(getattr(embedded, "doc_id", "")),
+        "tenant_id": tenant_id,
+        "token_chunk_id": namespace_id(tenant_id, local_token_id),
+        "source_token_chunk_id": local_id_of(local_token_id),
     }
+    if local_parent_id:
+        metadata["parent_chunk_id"] = namespace_id(tenant_id, local_parent_id)
+        metadata["source_parent_chunk_id"] = local_id_of(local_parent_id)
+    if local_doc_id:
+        metadata["doc_id"] = namespace_id(tenant_id, local_doc_id)
+        metadata["source_doc_id"] = local_id_of(local_doc_id)
 
     if token_chunk is None:
-        return {
-            k: v for k, v in metadata.items() if v not in (None, "") or k in ("token_chunk_id",)
-        }
+        return metadata
 
     # Fields copied directly when present.
     direct_fields = [
@@ -176,7 +199,13 @@ def _metadata_from(embedded: Any, token_chunk: Any | None) -> dict[str, Any]:
 
     extra = getattr(token_chunk, "extra_metadata", None)
     if extra:
+        # Defence in depth: models already reject reserved keys, but a
+        # programmatically constructed chunk must not reach Chroma either.
+        ensure_no_reserved_metadata(extra)
         metadata["extra_metadata"] = json.dumps(extra, default=str, sort_keys=True)
+
+    # Trusted ownership always wins over anything derived from the chunk.
+    metadata["tenant_id"] = tenant_id
 
     # Drop None values; keep empty strings only where already set.
     cleaned: dict[str, Any] = {}
@@ -185,6 +214,28 @@ def _metadata_from(embedded: Any, token_chunk: Any | None) -> dict[str, Any]:
             continue
         cleaned[key] = value
     return cleaned
+
+
+def _filter_owned(raw: Any, tenant_id: str) -> dict[str, Any]:
+    """Drop records whose metadata does not name ``tenant_id``."""
+    if not isinstance(raw, dict):
+        return {"ids": []}
+    metadatas = raw.get("metadatas") or []
+    ids = list(raw.get("ids") or [])
+    keep = [
+        index
+        for index in range(len(ids))
+        if index < len(metadatas)
+        and isinstance(metadatas[index], dict)
+        and metadatas[index].get("tenant_id") == tenant_id
+    ]
+    filtered: dict[str, Any] = {}
+    for key, values in raw.items():
+        if isinstance(values, list) and len(values) == len(ids):
+            filtered[key] = [values[index] for index in keep]
+        else:
+            filtered[key] = values
+    return filtered
 
 
 class ChromaVectorStore:
@@ -272,7 +323,19 @@ class ChromaVectorStore:
         embedded_chunks: Sequence[Any] | Iterable[Any],
         token_chunks: Sequence[Any] | None = None,
         batch_size: int | None = None,
+        *,
+        tenant_id: str,
     ) -> int:
+        """Upsert chunks that are owned by ``tenant_id``.
+
+        ``tenant_id`` is mandatory, keyword-only and validated with the single
+        canonical tenant-ID policy. It is the *only* source of record ownership:
+        Chroma record IDs and the ``doc_id``/``parent_chunk_id`` metadata fields
+        are namespaced from it, so two tenants can index the same source
+        document without colliding or overwriting each other. There is no
+        default tenant and no unscoped production write path.
+        """
+        tenant = require_trusted_tenant_id(tenant_id)
         if embedded_chunks is None:
             chunk_list = []
         else:
@@ -309,12 +372,14 @@ class ChromaVectorStore:
         vectors: list[np.ndarray] = []
 
         for embedded, token_chunk in zip(chunk_list, aligned_tokens, strict=True):
-            token_chunk_id = str(
+            local_id = str(
                 getattr(embedded, "token_chunk_id", getattr(embedded, "chunk_id", ""))
             )
-            if not token_chunk_id:
+            if not local_id:
                 raise ValueError("embedded chunk is missing a token_chunk_id")
-            ids.append(token_chunk_id)
+            # A record ID already namespaced for another tenant is rejected by
+            # the helper, so an upsert can never target that tenant's record.
+            ids.append(namespace_id(tenant, local_id))
 
             vector = _as_vector(getattr(embedded, "embedding", getattr(embedded, "vector", None)))
             vectors.append(vector)
@@ -325,7 +390,10 @@ class ChromaVectorStore:
                 text = getattr(embedded, "text", "")
             documents.append("" if text is None else str(text))
 
-            metadatas.append(_metadata_from(embedded, token_chunk))
+            metadata = _metadata_from(embedded, token_chunk, tenant_id=tenant)
+            if metadata.get("tenant_id") != tenant:  # pragma: no cover - defensive
+                raise ValueError("refusing to write metadata without trusted tenant ownership")
+            metadatas.append(metadata)
 
         self._validate_vectors(chunk_list, vectors)
 
@@ -356,10 +424,55 @@ class ChromaVectorStore:
     # Inspection
     # ------------------------------------------------------------------ #
     def count(self) -> int:
+        """Return the *global* collection count.
+
+        Administrative/inspection only. Request-facing retrieval must use
+        :meth:`count_tenant`, because a non-zero global count never implies that
+        a particular tenant's knowledge base is ready.
+        """
         return int(self.collection.count())
 
     def peek(self, limit: int = 10) -> Any:
         return self.collection.peek(limit=limit)
+
+    def count_tenant(self, tenant_id: str) -> int:
+        """Return how many records in the collection are owned by ``tenant_id``."""
+        tenant = require_trusted_tenant_id(tenant_id)
+        raw = self.collection.get(where={"tenant_id": tenant}, include=["metadatas"])
+        return len(raw.get("ids") or [])
+
+    def get_tenant(
+        self,
+        tenant_id: str,
+        *,
+        ids: Sequence[str] | None = None,
+        limit: int | None = None,
+        include: Sequence[str] | None = None,
+    ) -> Any:
+        """Return only records owned by ``tenant_id``.
+
+        The tenant predicate is applied by ChromaDB itself. The only
+        post-fetch step is the defence-in-depth ownership filter for explicit
+        ``ids`` lookups, which cannot be combined with a ``where`` clause in the
+        supported ChromaDB API.
+        """
+        tenant = require_trusted_tenant_id(tenant_id)
+        if include is None:
+            include_list = ["documents", "metadatas"]
+        else:
+            include_list = list(include)
+
+        if ids is not None:
+            raw = self.collection.get(ids=list(ids), include=include_list)
+            return _filter_owned(raw, tenant)
+
+        kwargs: dict[str, Any] = {
+            "where": {"tenant_id": tenant},
+            "include": include_list,
+        }
+        if limit is not None:
+            kwargs["limit"] = limit
+        return self.collection.get(**kwargs)
 
     def get(
         self,
@@ -367,6 +480,10 @@ class ChromaVectorStore:
         limit: int | None = None,
         include: Sequence[str] | None = None,
     ) -> Any:
+        """Unscoped read used only by trusted indexing/inspection code.
+
+        Never call this from a retrieval path: use :meth:`get_tenant`.
+        """
         if include is None:
             include_list = ["embeddings", "documents", "metadatas"]
         else:
