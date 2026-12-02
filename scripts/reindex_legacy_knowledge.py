@@ -14,6 +14,8 @@ Key principles:
 - Production retrieval remains disabled throughout
 """
 
+# ruff: noqa: E402
+
 from __future__ import annotations
 
 import argparse
@@ -24,7 +26,7 @@ import shutil
 import sys
 import tempfile
 import uuid
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -36,36 +38,22 @@ if str(REPO_ROOT) not in sys.path:
 import chromadb
 import numpy as np
 
-from scripts.prepare_legacy_manifest import (
-    MANIFEST_VERSION,
-    DEFAULT_KNOWLEDGE_BASE_DIR,
-    SourceDocument,
-    ManifestEntry,
-    OwnershipManifest,
-    ValidationResult,
-    ReindexEligibility,
-    inventory_source_documents,
-    validate_manifest,
-    get_reindex_eligibility,
-    _load_manifest,
-    _compute_sha256,
-    _is_subpath,
-)
+from backend.app.embeddings import EXPECTED_DIMENSION
+from backend.app.indexing import KnowledgeIndexResult, index_knowledge_base
+from backend.app.indexing.tenant_preflight import IndexingTenantError, verify_indexing_target
+from backend.app.retrieval_scope import PRODUCTION_ISOLATION_GATE
+from backend.app.storage import migrations
 from backend.app.tenant_namespace import (
     NAMESPACE_SEPARATOR,
-    require_trusted_tenant_id,
     namespace_id,
-    local_id_of,
 )
-from backend.app.indexing import index_knowledge_base, KnowledgeIndexResult
-from backend.app.indexing.tenant_preflight import IndexingTenantError, verify_indexing_target
 from backend.app.vectorstore import ChromaVectorStore
-from backend.app.embeddings import EXPECTED_DIMENSION
-from backend.app.retrieval_scope import PRODUCTION_ISOLATION_GATE
-from backend.app.incidents.exceptions import DatabaseWriteError, TenantSchemaNotReadyError
-from backend.app.incidents.persistence import ensure_tenant_schema_ready
-from backend.app.storage import migrations
-
+from scripts.prepare_legacy_manifest import (
+    ReindexEligibility,
+    _compute_sha256,
+    get_reindex_eligibility,
+    validate_manifest,
+)
 
 # --------------------------------------------------------------------------- #
 # Constants
@@ -86,6 +74,7 @@ NO_APPROVED_DOCUMENTS = "NO_APPROVED_DOCUMENTS"
 @dataclass(frozen=True, slots=True)
 class DryRunPlan:
     """Dry-run plan for manifest-driven reindexing."""
+
     operation_id: str
     timestamp: str
     manifest_path: str
@@ -113,6 +102,7 @@ class DryRunPlan:
 @dataclass(frozen=True, slots=True)
 class IndexingAssignmentResult:
     """Result of one document-to-tenant indexing assignment."""
+
     operation_id: str
     timestamp: str
     document_id: str
@@ -129,6 +119,7 @@ class IndexingAssignmentResult:
 @dataclass(frozen=True, slots=True)
 class MigrationReport:
     """Complete migration report for a reindexing operation."""
+
     operation_id: str
     timestamp: str
     manifest_path: str
@@ -173,10 +164,12 @@ def _verify_tenant_retrieval_disabled(db_path: Path) -> tuple[bool, str | None]:
     """Verify tenant retrieval settings are disabled for all tenants."""
     try:
         import sqlite3
+
         conn = sqlite3.connect(str(db_path))
         conn.row_factory = sqlite3.Row
         rows = conn.execute(
-            "SELECT tenant_id, retrieval_enabled FROM tenant_retrieval_settings WHERE retrieval_enabled = 1"
+            "SELECT tenant_id, retrieval_enabled FROM tenant_retrieval_settings "
+            "WHERE retrieval_enabled = 1"
         ).fetchall()
         conn.close()
         if rows:
@@ -196,14 +189,17 @@ def _check_existing_conflicts(
     conflicts = []
     try:
         import chromadb
+
         client = chromadb.PersistentClient(path=str(chroma_path))
         # Check if collection exists without creating it
         collections = {c.name for c in client.list_collections()}
         DEFAULT_COLLECTION_NAME = "opspilot_embeddings"
         if DEFAULT_COLLECTION_NAME not in collections:
             return conflicts  # No collection exists yet, no conflicts possible
-        
-        store = ChromaVectorStore(persist_directory=chroma_path, expected_dimension=EXPECTED_DIMENSION)
+
+        store = ChromaVectorStore(
+            persist_directory=chroma_path, expected_dimension=EXPECTED_DIMENSION
+        )
         for assignment in planned_assignments:
             if not assignment.eligible:
                 continue
@@ -225,6 +221,7 @@ def _validate_database_migration(db_path: Path) -> tuple[bool, str | None]:
     """Validate all migration checksums in the database."""
     try:
         import sqlite3
+
         conn = sqlite3.connect(str(db_path))
         conn.row_factory = sqlite3.Row
         rows = conn.execute(
@@ -284,12 +281,14 @@ def run_dry_run(
     planned_assignments = []
     for e in eligibility:
         if e.eligible:
-            planned_assignments.append({
-                "document_id": e.document_id,
-                "source_path": e.source_path,
-                "tenant_id": e.tenant_id,
-                "ownership_type": e.ownership_type,
-            })
+            planned_assignments.append(
+                {
+                    "document_id": e.document_id,
+                    "source_path": e.source_path,
+                    "tenant_id": e.tenant_id,
+                    "ownership_type": e.ownership_type,
+                }
+            )
 
     # Check existing conflicts
     existing_conflicts = _check_existing_conflicts(chroma_path, eligibility)
@@ -396,7 +395,9 @@ def print_dry_run_plan(plan: DryRunPlan) -> None:
     print("=" * 80)
 
 
-def _revalidate_source_hash(kb_root: Path, source_path: str, expected_sha256: str) -> tuple[bool, str | None]:
+def _revalidate_source_hash(
+    kb_root: Path, source_path: str, expected_sha256: str
+) -> tuple[bool, str | None]:
     """Revalidate source document hash immediately before indexing."""
     try:
         source_file = kb_root / source_path
@@ -431,16 +432,18 @@ def _verify_indexed_records(
 
     try:
         # Get all records for this tenant
-        tenant_records = store.get_tenant(tenant_id, include=["metadatas", "embeddings", "documents"])
+        tenant_records = store.get_tenant(
+            tenant_id, include=["metadatas", "embeddings", "documents"]
+        )
         ids = tenant_records.get("ids") or []
         metadatas = tenant_records.get("metadatas") or []
         embeddings_raw = tenant_records.get("embeddings")
-        
+
         # Convert embeddings to list if it's a numpy array
         if embeddings_raw is not None:
-            if hasattr(embeddings_raw, 'tolist'):
+            if hasattr(embeddings_raw, "tolist"):
                 embeddings = embeddings_raw.tolist()
-            elif hasattr(embeddings_raw, '__iter__'):
+            elif hasattr(embeddings_raw, "__iter__"):
                 embeddings = list(embeddings_raw)
             else:
                 embeddings = []
@@ -460,14 +463,18 @@ def _verify_indexed_records(
             verification["details"].append("Some records missing correct tenant_id")
 
         # Check namespaced IDs
-        all_namespaced = all(NAMESPACE_SEPARATOR in i and i.startswith(f"{tenant_id}{NAMESPACE_SEPARATOR}") for i in doc_ids)
+        all_namespaced = all(
+            NAMESPACE_SEPARATOR in i and i.startswith(f"{tenant_id}{NAMESPACE_SEPARATOR}")
+            for i in doc_ids
+        )
         verification["namespaced_ids_correct"] = all_namespaced
         if not all_namespaced:
             verification["details"].append("Some records not properly namespaced")
 
         # Check source IDs preserved
         all_source_preserved = all(
-            m.get("source_doc_id") == document_id or m.get("source_token_chunk_id", "").startswith(document_id)
+            m.get("source_doc_id") == document_id
+            or m.get("source_token_chunk_id", "").startswith(document_id)
             for m in doc_metas
         )
         verification["source_ids_preserved"] = all_source_preserved
@@ -477,28 +484,27 @@ def _verify_indexed_records(
         # Check record count
         verification["record_count_match"] = len(doc_ids) == expected_token_count
         if not verification["record_count_match"]:
-            verification["details"].append(f"Expected {expected_token_count} records, got {len(doc_ids)}")
+            verification["details"].append(
+                f"Expected {expected_token_count} records, got {len(doc_ids)}"
+            )
 
         # Check embedding dimension
         if doc_embeds:
             dims = {len(e) for e in doc_embeds if e is not None}
-            verification["embedding_dimension_correct"] = len(dims) == 1 and EXPECTED_DIMENSION in dims
+            verification["embedding_dimension_correct"] = (
+                len(dims) == 1 and EXPECTED_DIMENSION in dims
+            )
             if not verification["embedding_dimension_correct"]:
                 verification["details"].append(f"Embedding dimensions: {dims}")
 
         # Check embeddings finite
-        finite = all(
-            e is not None and np.all(np.isfinite(np.array(e)))
-            for e in doc_embeds
-        )
+        finite = all(e is not None and np.all(np.isfinite(np.array(e))) for e in doc_embeds)
         verification["embeddings_finite"] = finite
         if not finite:
             verification["details"].append("Non-finite embeddings found")
 
         # Check no cross-tenant leakage
-        cross_tenant = any(
-            m.get("tenant_id") != tenant_id for m in doc_metas
-        )
+        cross_tenant = any(m.get("tenant_id") != tenant_id for m in doc_metas)
         verification["no_cross_tenant_leakage"] = not cross_tenant
         if cross_tenant:
             verification["details"].append("Cross-tenant leakage detected")
@@ -579,17 +585,19 @@ def run_execute(
             # Revalidate source hash immediately before indexing
             hash_ok, hash_error = _revalidate_source_hash(kb_root, e.source_path, e.source_sha256)
             if not hash_ok:
-                assignments_results.append(IndexingAssignmentResult(
-                    operation_id=assign_op_id,
-                    timestamp=assign_timestamp,
-                    document_id=e.document_id,
-                    source_path=e.source_path,
-                    source_sha256=e.source_sha256,
-                    tenant_id=e.tenant_id,
-                    ownership_type=e.ownership_type,
-                    success=False,
-                    error=hash_error,
-                ))
+                assignments_results.append(
+                    IndexingAssignmentResult(
+                        operation_id=assign_op_id,
+                        timestamp=assign_timestamp,
+                        document_id=e.document_id,
+                        source_path=e.source_path,
+                        source_sha256=e.source_sha256,
+                        tenant_id=e.tenant_id,
+                        ownership_type=e.ownership_type,
+                        success=False,
+                        error=hash_error,
+                    )
+                )
                 failed += 1
                 continue
 
@@ -601,7 +609,7 @@ def run_execute(
                     src_file = kb_root / e.source_path
                     dst_file = tmp_path / src_file.name
                     shutil.copy2(src_file, dst_file)
-                    
+
                     index_result = index_knowledge_base(
                         tenant_id=e.tenant_id,
                         directory=tmp_path,
@@ -617,34 +625,57 @@ def run_execute(
                     index_result.token_chunks,
                 )
 
-                verification_passed = all([
-                    verification["tenant_id_correct"],
-                    verification["namespaced_ids_correct"],
-                    verification["source_ids_preserved"],
-                    verification["record_count_match"],
-                    verification["embedding_dimension_correct"],
-                    verification["embeddings_finite"],
-                    verification["no_cross_tenant_leakage"],
-                    verification["no_overwrites"],
-                ])
+                verification_passed = all(
+                    [
+                        verification["tenant_id_correct"],
+                        verification["namespaced_ids_correct"],
+                        verification["source_ids_preserved"],
+                        verification["record_count_match"],
+                        verification["embedding_dimension_correct"],
+                        verification["embeddings_finite"],
+                        verification["no_cross_tenant_leakage"],
+                        verification["no_overwrites"],
+                    ]
+                )
 
                 if verification_passed:
                     successful += 1
-                    assignments_results.append(IndexingAssignmentResult(
-                        operation_id=assign_op_id,
-                        timestamp=assign_timestamp,
-                        document_id=e.document_id,
-                        source_path=e.source_path,
-                        source_sha256=e.source_sha256,
-                        tenant_id=e.tenant_id,
-                        ownership_type=e.ownership_type,
-                        success=True,
-                        indexing_result=index_result,
-                        verification_result=verification,
-                    ))
+                    assignments_results.append(
+                        IndexingAssignmentResult(
+                            operation_id=assign_op_id,
+                            timestamp=assign_timestamp,
+                            document_id=e.document_id,
+                            source_path=e.source_path,
+                            source_sha256=e.source_sha256,
+                            tenant_id=e.tenant_id,
+                            ownership_type=e.ownership_type,
+                            success=True,
+                            indexing_result=index_result,
+                            verification_result=verification,
+                        )
+                    )
                 else:
                     failed += 1
-                    assignments_results.append(IndexingAssignmentResult(
+                    assignments_results.append(
+                        IndexingAssignmentResult(
+                            operation_id=assign_op_id,
+                            timestamp=assign_timestamp,
+                            document_id=e.document_id,
+                            source_path=e.source_path,
+                            source_sha256=e.source_sha256,
+                            tenant_id=e.tenant_id,
+                            ownership_type=e.ownership_type,
+                            success=False,
+                            error="Post-index verification failed",
+                            indexing_result=index_result,
+                            verification_result=verification,
+                        )
+                    )
+
+            except Exception as exc:
+                failed += 1
+                assignments_results.append(
+                    IndexingAssignmentResult(
                         operation_id=assign_op_id,
                         timestamp=assign_timestamp,
                         document_id=e.document_id,
@@ -653,24 +684,9 @@ def run_execute(
                         tenant_id=e.tenant_id,
                         ownership_type=e.ownership_type,
                         success=False,
-                        error="Post-index verification failed",
-                        indexing_result=index_result,
-                        verification_result=verification,
-                    ))
-
-            except Exception as exc:
-                failed += 1
-                assignments_results.append(IndexingAssignmentResult(
-                    operation_id=assign_op_id,
-                    timestamp=assign_timestamp,
-                    document_id=e.document_id,
-                    source_path=e.source_path,
-                    source_sha256=e.source_sha256,
-                    tenant_id=e.tenant_id,
-                    ownership_type=e.ownership_type,
-                    success=False,
-                    error=f"Indexing failed: {exc}",
-                ))
+                        error=f"Indexing failed: {exc}",
+                    )
+                )
 
     finally:
         store.close()
@@ -729,10 +745,13 @@ def print_migration_report(report: MigrationReport) -> None:
             print(f"    Error: {a.error}")
         if a.verification_result:
             vr = a.verification_result
-            print(f"    Verification: tenant_id={vr['tenant_id_correct']} namespaced={vr['namespaced_ids_correct']} "
-                  f"source_ids={vr['source_ids_preserved']} count={vr['record_count_match']} "
-                  f"dim={vr['embedding_dimension_correct']} finite={vr['embeddings_finite']} "
-                  f"no_leak={vr['no_cross_tenant_leakage']} no_overwrite={vr['no_overwrites']}")
+            print(
+                f"    Verification: tenant_id={vr['tenant_id_correct']} "
+                f"namespaced={vr['namespaced_ids_correct']} "
+                f"source_ids={vr['source_ids_preserved']} count={vr['record_count_match']} "
+                f"dim={vr['embedding_dimension_correct']} finite={vr['embeddings_finite']} "
+                f"no_leak={vr['no_cross_tenant_leakage']} no_overwrite={vr['no_overwrites']}"
+            )
     print()
     print(f"Production Gate Disabled:     {report.production_gate_disabled}")
     print(f"Tenant Retrieval Disabled:    {report.tenant_retrieval_disabled}")

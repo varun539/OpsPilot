@@ -14,6 +14,7 @@ from typing import Any
 
 import numpy as np
 
+from backend.app.auth.models import TenantContext
 from backend.app.embeddings import (
     EXPECTED_DIMENSION,
     MODEL_ID,
@@ -21,10 +22,6 @@ from backend.app.embeddings import (
     EmbeddingEncoder,
     load_embedding_model,
 )
-from backend.app.auth.models import TenantContext
-from backend.app.vectorstore import ChromaVectorStore
-
-from .models import SearchResult
 from backend.app.retrieval_scope import (
     PRODUCTION_ISOLATION_GATE,
     RESERVED_SCOPE_FIELDS,
@@ -32,7 +29,10 @@ from backend.app.retrieval_scope import (
     require_metadata_owner,
     require_tenant_scope,
 )
-from backend.app.tenant_registry import TenantRegistry, TenantReadinessGate, require_active_tenant
+from backend.app.tenant_registry import TenantReadinessGate, TenantRegistry, require_active_tenant
+from backend.app.vectorstore import ChromaVectorStore
+
+from .models import SearchResult
 
 # Metadata fields that may be used for filtering. Arbitrary Chroma filter
 # expressions are not accepted from callers. ``tenant_id`` is deliberately
@@ -363,7 +363,7 @@ class SemanticSearchEngine:
         self.isolation_gate = (
             isolation_gate if isolation_gate is not None else PRODUCTION_ISOLATION_GATE
         )
-        # Per-tenant readiness gate: combines global gate + tenant lifecycle + indexed records + persistent setting.
+        # Combine the global gate, tenant lifecycle, index, and setting.
         self.readiness_gate = TenantReadinessGate(
             registry=tenant_registry,
             store=self.store,

@@ -6,6 +6,7 @@ from typing import Any
 
 from langgraph.graph import END, START, StateGraph
 
+from backend.app.agent.context import InvestigationContext
 from backend.app.agent.nodes import (
     classify_incident,
     correlate_findings,
@@ -18,7 +19,6 @@ from backend.app.agent.nodes import (
     validate_report,
     validate_request,
 )
-from backend.app.agent.context import InvestigationContext
 from backend.app.agent.state import InvestigationState
 
 

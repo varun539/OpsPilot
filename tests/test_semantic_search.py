@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from conftest import provision_tenant_database
 
 from backend.app.auth.models import TenantContext
 from backend.app.embeddings import EmbeddedChunk, EmbeddingEncoder
@@ -22,7 +23,6 @@ from backend.app.retrieval import (
 from backend.app.retrieval_scope import synthetic_corpus_gate
 from backend.app.tenant_registry import TenantRegistry
 from backend.app.vectorstore import ChromaVectorStore
-from conftest import provision_tenant_database
 
 pytestmark = pytest.mark.filterwarnings
 TENANT = TenantContext("test-tenant-01", "test-operator")
@@ -40,8 +40,8 @@ def _make_engine(store, tmp_path: Path) -> SemanticSearchEngine:
     """Create a SemanticSearchEngine with a test registry."""
     registry = _make_registry(tmp_path)
     return SemanticSearchEngine(
-        store, 
-        expected_dimension=4, 
+        store,
+        expected_dimension=4,
         isolation_gate=synthetic_corpus_gate(),
         tenant_registry=registry,
     )
@@ -227,7 +227,9 @@ def test_metadata_filtering(tmp_path: Path) -> None:
     try:
         vectors = _populate(store, n=6, dim=4)
         engine = _make_engine(store, tmp_path)
-        results = engine.search(vectors[0].tolist(), top_k=6, category="configuration", tenant=TENANT)
+        results = engine.search(
+            vectors[0].tolist(), top_k=6, category="configuration", tenant=TENANT
+        )
         assert all(r.category == "configuration" for r in results)
         results2 = engine.search(
             vectors[0].tolist(),
@@ -422,8 +424,14 @@ class _MockModel:
     def get_sentence_embedding_dimension(self) -> int:
         return self._vector.shape[0]
 
-    def encode(self, texts, batch_size=16, normalize_embeddings=True,
-               convert_to_numpy=True, show_progress_bar=False):
+    def encode(
+        self,
+        texts,
+        batch_size=16,
+        normalize_embeddings=True,
+        convert_to_numpy=True,
+        show_progress_bar=False,
+    ):
         return np.tile(self._vector, (len(texts), 1))
 
 
@@ -457,11 +465,11 @@ HAS_MODEL_CACHE = (MODEL_CACHE / "snapshots").exists() and any(
 @pytest.mark.skipif(not HAS_MODEL_CACHE, reason="pinned model not cached")
 def test_real_model_search(tmp_path: Path) -> None:
     import transformers
+    from conftest import provision_tenant_database
 
     from backend.app.embeddings import load_embedding_model
     from backend.app.ingestion import chunk_documents, ingest_knowledge_base, token_chunk_documents
     from backend.app.tenant_registry import TenantRegistry
-    from conftest import provision_tenant_database
 
     documents = ingest_knowledge_base()
     parents = chunk_documents(documents)
@@ -473,25 +481,26 @@ def test_real_model_search(tmp_path: Path) -> None:
     )
     token_chunks = token_chunk_documents(parents, tokenizer)
 
-
     model = load_embedding_model(device="cpu", local_files_only=True)
     encoder = EmbeddingEncoder(model, batch_size=16, show_progress_bar=False)
     embedded = encoder.encode(token_chunks)
 
     store = ChromaVectorStore(persist_directory=tmp_path / "chroma")
     store.upsert(embedded, token_chunks=token_chunks, tenant_id=TENANT_ID)
-    
+
     # Create registry with correct dimension (384 for real model)
     db_path = provision_tenant_database(tmp_path / "app.sqlite", tenant_id=TENANT_ID)
     registry = TenantRegistry(db_path)
-    
+
     engine = SemanticSearchEngine(
-        store, 
-        model=model, 
+        store,
+        model=model,
         isolation_gate=synthetic_corpus_gate(),
         tenant_registry=registry,
     )
-    results = engine.search("Why does FastAPI return internal server error 500?", top_k=3, tenant=TENANT)
+    results = engine.search(
+        "Why does FastAPI return internal server error 500?", top_k=3, tenant=TENANT
+    )
     assert len(results) == 3
     assert results[0].chunk_text
     store.close()

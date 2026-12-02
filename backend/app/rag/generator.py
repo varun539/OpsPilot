@@ -17,11 +17,11 @@ from backend.app.investigation_tools.sanitization import (
 )
 from backend.app.llm.base import LLMProvider
 
+from ..retrieval_scope import require_evidence_owner, require_tenant_scope
 from .citation_validator import CitationValidator
 from .context_builder import ContextBuilder
 from .models import InvestigationReport, RAGResponse, RetrievedEvidence
 from .prompts import SYSTEM_PROMPT, build_user_prompt
-from ..retrieval_scope import require_evidence_owner, require_tenant_scope
 
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 

@@ -11,7 +11,6 @@ from typing import Any
 from uuid import UUID
 
 from backend.app.incidents.database import ApplicationDatabase
-from backend.app.incidents.exceptions import DuplicateRecordError
 from backend.app.incidents.models import (
     Approval,
     Evidence,

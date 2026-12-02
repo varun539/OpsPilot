@@ -31,31 +31,23 @@ def test_database_initializes(tmp_path: Path) -> None:
     db.initialize()
     assert db_path.exists()
     conn = db.connect()
-    tables = {r[0] for r in conn.execute(
-        "SELECT name FROM sqlite_master WHERE type='table'"
-    ).fetchall()}
+    tables = {
+        r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+    }
     conn.close()
     assert "incidents" in tables
     assert "tickets" in tables
 
 
-def test_foreign_keys_enforced(
-    tmp_path: Path, tenant_context: TenantContext
-) -> None:
+def test_foreign_keys_enforced(tmp_path: Path, tenant_context: TenantContext) -> None:
     service = make_service(tmp_path)
     with pytest.raises(Exception):
-        service.create_ticket(
-            title="t", incident_id="missing", tenant=tenant_context
-        )
+        service.create_ticket(title="t", incident_id="missing", tenant=tenant_context)
 
 
-def test_incident_create_and_get(
-    tmp_path: Path, tenant_context: TenantContext
-) -> None:
+def test_incident_create_and_get(tmp_path: Path, tenant_context: TenantContext) -> None:
     service = make_tenant_service(tmp_path)
-    incident = service.create_incident(
-        title="boom", severity="high", tenant=tenant_context
-    )
+    incident = service.create_incident(title="boom", severity="high", tenant=tenant_context)
     assert incident.title == "boom"
     fetched = service.get_incident(incident.id, tenant=tenant_context)
     assert fetched.id == incident.id
@@ -72,9 +64,7 @@ def test_unique_incident_numbers(tmp_path: Path, tenant_context: TenantContext) 
 def test_invalid_severity(tmp_path: Path, tenant_context: TenantContext) -> None:
     service = make_tenant_service(tmp_path)
     with pytest.raises(InvalidInputError):
-        service.create_incident(
-            title="x", severity="bogus", tenant=tenant_context
-        )
+        service.create_incident(title="x", severity="bogus", tenant=tenant_context)
 
 
 def test_list_filter_pagination(tmp_path: Path, tenant_context: TenantContext) -> None:
@@ -94,9 +84,7 @@ def test_list_filter_pagination(tmp_path: Path, tenant_context: TenantContext) -
 def test_status_transition_valid(tmp_path: Path, tenant_context: TenantContext) -> None:
     service = make_tenant_service(tmp_path)
     incident = service.create_incident(title="x", tenant=tenant_context)
-    updated = service.transition_incident(
-        incident.id, "investigating", tenant=tenant_context
-    )
+    updated = service.transition_incident(incident.id, "investigating", tenant=tenant_context)
     assert updated.status == "investigating"
 
 
@@ -104,17 +92,13 @@ def test_status_transition_invalid(tmp_path: Path, tenant_context: TenantContext
     service = make_tenant_service(tmp_path)
     incident = service.create_incident(title="x", tenant=tenant_context)
     with pytest.raises(InvalidStateTransitionError):
-        service.transition_incident(
-            incident.id, "resolved", tenant=tenant_context
-        )
+        service.transition_incident(incident.id, "resolved", tenant=tenant_context)
 
 
 def test_resolve_and_reopen(tmp_path: Path, tenant_context: TenantContext) -> None:
     service = make_tenant_service(tmp_path)
     incident = service.create_incident(title="x", tenant=tenant_context)
-    service.transition_incident(
-        incident.id, "investigating", tenant=tenant_context
-    )
+    service.transition_incident(incident.id, "investigating", tenant=tenant_context)
     resolution = service.resolve_incident(
         incident.id, "fixed", tenant=tenant_context, resolved_by="alice"
     )
@@ -126,14 +110,10 @@ def test_resolve_and_reopen(tmp_path: Path, tenant_context: TenantContext) -> No
     assert service.list_resolutions(incident.id, tenant=tenant_context)
 
 
-def test_reopen_preserves_resolutions(
-    tmp_path: Path, tenant_context: TenantContext
-) -> None:
+def test_reopen_preserves_resolutions(tmp_path: Path, tenant_context: TenantContext) -> None:
     service = make_tenant_service(tmp_path)
     incident = service.create_incident(title="x", tenant=tenant_context)
-    service.transition_incident(
-        incident.id, "investigating", tenant=tenant_context
-    )
+    service.transition_incident(incident.id, "investigating", tenant=tenant_context)
     service.resolve_incident(incident.id, "first fix", tenant=tenant_context)
     service.reopen_incident(incident.id, tenant=tenant_context)
     assert len(service.list_resolutions(incident.id, tenant=tenant_context)) == 1
@@ -146,9 +126,7 @@ def test_ticket_lifecycle(tmp_path: Path, tenant_context: TenantContext) -> None
         incident_id=incident.id, title="ticket", priority="high", tenant=tenant_context
     )
     assert ticket.incident_id == incident.id
-    updated = service.update_ticket(
-        ticket.id, status="in_progress", tenant=tenant_context
-    )
+    updated = service.update_ticket(ticket.id, status="in_progress", tenant=tenant_context)
     assert updated.status == "in_progress"
     closed = service.close_ticket(ticket.id, tenant=tenant_context)
     assert closed.status == "closed"
@@ -174,18 +152,14 @@ def test_persist_report(tmp_path: Path, tenant_context: TenantContext) -> None:
     incident = service.create_incident(title="x", tenant=tenant_context)
     investigation = service.create_investigation(incident_id=incident.id, tenant=tenant_context)
     report = {"summary": "done", "root_cause_hypotheses": [{"title": "db"}]}
-    updated = service.persist_investigation_report(
-        investigation.id, report, tenant=tenant_context
-    )
+    updated = service.persist_investigation_report(investigation.id, report, tenant=tenant_context)
     assert updated.status == "completed"
     fetched = service.get_investigation(investigation.id, tenant=tenant_context)
     assert fetched.report["summary"] == "done"
     assert fetched.suspected_root_cause == "db"
 
 
-def test_store_and_get_evidence(
-    tmp_path: Path, tenant_context: TenantContext
-) -> None:
+def test_store_and_get_evidence(tmp_path: Path, tenant_context: TenantContext) -> None:
     service = make_tenant_service(tmp_path)
     incident = service.create_incident(title="x", tenant=tenant_context)
     investigation = service.create_investigation(incident_id=incident.id, tenant=tenant_context)
@@ -218,11 +192,13 @@ def test_approval_flow(tmp_path: Path, tenant_context: TenantContext) -> None:
 def test_resolution_history(tmp_path: Path, tenant_context: TenantContext) -> None:
     service = make_tenant_service(tmp_path)
     incident = service.create_incident(title="x", tenant=tenant_context)
-    service.transition_incident(
-        incident.id, "investigating", tenant=tenant_context
+    service.transition_incident(incident.id, "investigating", tenant=tenant_context)
+    service.record_resolution(
+        incident_id=incident.id, resolution_summary="r1", tenant=tenant_context
     )
-    service.record_resolution(incident_id=incident.id, resolution_summary="r1", tenant=tenant_context)
-    service.record_resolution(incident_id=incident.id, resolution_summary="r2", tenant=tenant_context)
+    service.record_resolution(
+        incident_id=incident.id, resolution_summary="r2", tenant=tenant_context
+    )
     items = service.list_resolutions(incident.id, tenant=tenant_context)
     assert len(items) == 2
 
@@ -235,9 +211,7 @@ def test_incident_history(tmp_path: Path, tenant_context: TenantContext) -> None
     assert isinstance(history["tickets"], list)
 
 
-def test_reinitialization_preserves_records(
-    tmp_path: Path, tenant_context: TenantContext
-) -> None:
+def test_reinitialization_preserves_records(tmp_path: Path, tenant_context: TenantContext) -> None:
     db_path = provision_tenant_database(tmp_path / "app.sqlite")
     service = IncidentService(db_path=db_path)
     incident = service.create_incident(title="x", tenant=tenant_context)
@@ -245,9 +219,7 @@ def test_reinitialization_preserves_records(
     assert service2.get_incident(incident.id, tenant=tenant_context).title == "x"
 
 
-def test_database_separate_from_checkpoint(
-    tmp_path: Path, tenant_context: TenantContext
-) -> None:
+def test_database_separate_from_checkpoint(tmp_path: Path, tenant_context: TenantContext) -> None:
     app_db = provision_tenant_database(tmp_path / "app.sqlite")
     checkpoint_db = tmp_path / "checkpoint.sqlite"
     assert app_db != checkpoint_db
@@ -256,34 +228,24 @@ def test_database_separate_from_checkpoint(
     assert checkpoint_db.exists() is False
 
 
-def test_invalid_transition_ticket(
-    tmp_path: Path, tenant_context: TenantContext
-) -> None:
+def test_invalid_transition_ticket(tmp_path: Path, tenant_context: TenantContext) -> None:
     service = make_tenant_service(tmp_path)
     incident = service.create_incident(title="x", tenant=tenant_context)
     ticket = service.create_ticket(incident_id=incident.id, title="t", tenant=tenant_context)
     service.close_ticket(ticket.id, tenant=tenant_context)
     with pytest.raises(InvalidStateTransitionError):
-        service.update_ticket(
-            ticket.id, status="in_progress", tenant=tenant_context
-        )
+        service.update_ticket(ticket.id, status="in_progress", tenant=tenant_context)
 
 
-def test_update_incident_fields(
-    tmp_path: Path, tenant_context: TenantContext
-) -> None:
+def test_update_incident_fields(tmp_path: Path, tenant_context: TenantContext) -> None:
     service = make_tenant_service(tmp_path)
     incident = service.create_incident(title="x", tenant=tenant_context)
-    updated = service.update_incident(
-        incident.id, title="y", severity="low", tenant=tenant_context
-    )
+    updated = service.update_incident(incident.id, title="y", severity="low", tenant=tenant_context)
     assert updated.title == "y"
     assert updated.severity == "low"
 
 
-def test_get_missing_incident(
-    tmp_path: Path, tenant_context: TenantContext
-) -> None:
+def test_get_missing_incident(tmp_path: Path, tenant_context: TenantContext) -> None:
     service = make_tenant_service(tmp_path)
     with pytest.raises(IncidentNotFoundError):
         service.get_incident("missing", tenant=tenant_context)

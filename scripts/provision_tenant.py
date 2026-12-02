@@ -14,6 +14,8 @@ Usage::
 Exit codes: 0 success, non-zero on any validation, readiness or write failure.
 """
 
+# ruff: noqa: E402
+
 from __future__ import annotations
 
 import argparse

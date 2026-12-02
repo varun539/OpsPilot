@@ -318,10 +318,9 @@ def _empty_corpus_abstains() -> bool:
         HybridSearchEngine,
         SemanticSearchEngine,
     )
+    from backend.app.retrieval_scope import synthetic_corpus_gate
 
     from .offline import FixtureVectorStore, LexicalEmbeddingModel
-
-    from backend.app.retrieval_scope import synthetic_corpus_gate
 
     store = FixtureVectorStore()
     model = LexicalEmbeddingModel()

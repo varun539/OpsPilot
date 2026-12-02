@@ -181,13 +181,13 @@ def _diagnostic_codes(state: dict[str, Any]) -> set[str]:
 def _run_case(case: IncidentCase, runtime: Any) -> CaseResult:
     started = time.perf_counter()
     failures: list[str] = []
+    thread_id = f"eval-{case.case_id}"
     agent = OpsPilotAgent(
         retrieval_engine=runtime.hybrid,
         rag_service=ScriptedCaseRAG(case),
         in_memory=True,
         thread_ownership_resolver=_eval_resolver(thread_id),
     )
-    thread_id = f"eval-{case.case_id}"
     state = agent.investigate(
         InvestigationRequest.model_validate(case.request.model_dump()),
         tenant=EVALUATION_TENANT,

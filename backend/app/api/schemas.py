@@ -80,4 +80,6 @@ class RetrievalSettingsUpdateRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    retrieval_enabled: bool = Field(..., description="Enable or disable retrieval for this tenant", strict=True)
+    retrieval_enabled: bool = Field(
+        ..., description="Enable or disable retrieval for this tenant", strict=True
+    )

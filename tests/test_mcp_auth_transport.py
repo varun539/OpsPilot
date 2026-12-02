@@ -28,8 +28,8 @@ from mcp.client.streamable_http import streamable_http_client
 from mcp.server.auth.provider import AccessToken
 
 from backend.app.auth.config import AuthSettings
-from backend.app.auth.models import Principal, TenantContext
 from backend.app.auth.jwt import JWTVerifier
+from backend.app.auth.models import Principal, TenantContext
 from backend.app.incidents import IncidentService
 from backend.app.mcp_server import (
     JWTTokenVerifierAdapter,
@@ -57,8 +57,10 @@ TENANT_B = "test-tenant-02"
 
 def _run(coro):
     if hasattr(coro, "__await__"):
+
         async def _wrapper():
             return await coro
+
         return anyio.run(_wrapper)
     return anyio.run(coro)
 
@@ -93,7 +95,9 @@ def _verifier(settings: AuthSettings | None = None) -> JWTVerifier:
     return verifier
 
 
-def _claims(*, tenant: str | None, roles: list[str] | None = None, subject: str = "user-a", **overrides):
+def _claims(
+    *, tenant: str | None, roles: list[str] | None = None, subject: str = "user-a", **overrides
+):
     now = int(time.time())
     claims: dict = {
         "sub": subject,
@@ -131,9 +135,7 @@ def _config(**overrides) -> MCPTransportConfig:
 def _seed_tenant(db_path: Path, tenant_id: str) -> None:
     connection = sqlite3.connect(str(db_path))
     try:
-        exists = connection.execute(
-            "SELECT 1 FROM tenants WHERE id = ?", (tenant_id,)
-        ).fetchone()
+        exists = connection.execute("SELECT 1 FROM tenants WHERE id = ?", (tenant_id,)).fetchone()
         if exists is None:
             connection.execute(
                 "INSERT INTO tenants (id, status, created_at) VALUES (?, ?, ?)",
@@ -264,7 +266,9 @@ def test_t02_malformed_tokens_are_rejected(tmp_path: Path, token: str) -> None:
 def test_t03_invalid_signature_issuer_audience_and_expiry_are_rejected(tmp_path: Path) -> None:
     now = int(time.time())
     bad_tokens = {
-        "signature": _token(_claims(tenant=TENANT_A), secret="a-different-synthetic-signing-key-0123456789"),
+        "signature": _token(
+            _claims(tenant=TENANT_A), secret="a-different-synthetic-signing-key-0123456789"
+        ),
         "issuer": _token(_claims(tenant=TENANT_A, iss="https://attacker.example/")),
         "audience": _token(_claims(tenant=TENANT_A, aud="another-api")),
         "expired": _token(_claims(tenant=TENANT_A, iat=now - 600, exp=now - 60)),
@@ -297,9 +301,7 @@ def test_t04_token_without_tenant_claim_fails_closed_for_tenant_tools(tmp_path: 
 
                 # Diagnostics never touch tenant-owned storage, so a verified
                 # principal without a tenant may still use them.
-                diagnostic = await session.call_tool(
-                    "analyze_logs", {"log_text": "ERROR boom"}
-                )
+                diagnostic = await session.call_tool("analyze_logs", {"log_text": "ERROR boom"})
                 assert diagnostic.is_error is False
 
     _run(main)
@@ -308,8 +310,7 @@ def test_t04_token_without_tenant_claim_fails_closed_for_tenant_tools(tmp_path: 
 # T5
 def test_t05_malformed_tenant_claim_rejects_token(tmp_path: Path) -> None:
     tokens = [
-        _token(_claims(tenant=tenant))
-        for tenant in ("bad tenant", "../etc", "x" * 65, "", 42)
+        _token(_claims(tenant=tenant)) for tenant in ("bad tenant", "../etc", "x" * 65, "", 42)
     ]
 
     async def main():
@@ -368,14 +369,20 @@ def test_t07_viewer_cannot_write(tmp_path: Path) -> None:
                 assert "insufficient permissions" in _text(ticket)
 
             # Nothing was written by the denied calls.
-            assert service.list_incidents(
-                tenant=TenantContext(tenant_id=TENANT_A, actor_subject="check")
-            )[0].id == incident_a.id
-            assert len(
+            assert (
                 service.list_incidents(
                     tenant=TenantContext(tenant_id=TENANT_A, actor_subject="check")
+                )[0].id
+                == incident_a.id
+            )
+            assert (
+                len(
+                    service.list_incidents(
+                        tenant=TenantContext(tenant_id=TENANT_A, actor_subject="check")
+                    )
                 )
-            ) == 1
+                == 1
+            )
 
     _run(main)
 
@@ -499,6 +506,7 @@ def test_t12_concurrent_tenants_do_not_cross_contaminate(tmp_path: Path) -> None
 
     async def main():
         async with _app(tmp_path) as (app, _service, _a, _b):
+
             async def drain(token: str, key: str) -> None:
                 async with _mcp_session(app, token) as session:
                     for _ in range(5):
@@ -529,9 +537,7 @@ def test_t13_tenant_id_argument_cannot_select_tenant(tmp_path: Path) -> None:
                 if smuggled.is_error:
                     assert "tenant-a-only incident" not in smuggled.model_dump_json()
                 else:
-                    titles = [
-                        item["title"] for item in smuggled.structured_content["incidents"]
-                    ]
+                    titles = [item["title"] for item in smuggled.structured_content["incidents"]]
                     assert titles == ["tenant-b-only incident"]
 
     _run(main)
@@ -559,10 +565,9 @@ def test_t14_stdio_tenant_tools_fail_closed(tmp_path: Path) -> None:
                     result = await session.call_tool(name, arguments)
                     assert result.is_error is True, name
                     text = _text(result)
-                    assert (
-                        "tenant context required" in text
-                        or "authentication required" in text
-                    ), name
+                    assert "tenant context required" in text or "authentication required" in text, (
+                        name
+                    )
                     assert "tenant-a-only incident" not in text, name
 
     _run(main)
@@ -642,9 +647,7 @@ def test_t18_failures_do_not_disclose_sensitive_material(tmp_path: Path) -> None
                     assert material not in body, material
 
             async with _mcp_session(app, token_b) as session:
-                foreign = await session.call_tool(
-                    "get_incident", {"incident_id": incident_a.id}
-                )
+                foreign = await session.call_tool("get_incident", {"incident_id": incident_a.id})
                 body = foreign.model_dump_json()
                 for material in (token_b, TENANT_A, incident_a.id, "SELECT", "sqlite"):
                     assert material not in body, material
@@ -653,9 +656,7 @@ def test_t18_failures_do_not_disclose_sensitive_material(tmp_path: Path) -> None
 
 
 # T19
-def test_t19_logs_never_contain_tokens_or_authorization_headers(
-    tmp_path: Path, caplog
-) -> None:
+def test_t19_logs_never_contain_tokens_or_authorization_headers(tmp_path: Path, caplog) -> None:
     token = _token(_claims(tenant=TENANT_A))
     bad = token[:-4] + "AAAA"
 
@@ -714,9 +715,7 @@ def test_t19_logs_never_contain_tokens_or_authorization_headers(
 )
 def test_t20_settings_fail_closed(config, settings, expected) -> None:
     if config.transport == "stdio":
-        server = create_server(
-            create_dependencies(db_path=":memory:"), transport_config=config
-        )
+        server = create_server(create_dependencies(db_path=":memory:"), transport_config=config)
         with pytest.raises(RuntimeError) as excinfo:
             create_streamable_http_app(server, config)
         assert expected in str(excinfo.value)
@@ -724,9 +723,7 @@ def test_t20_settings_fail_closed(config, settings, expected) -> None:
 
     with pytest.raises(RuntimeError) as excinfo:
         create_server(
-            create_dependencies(
-                db_path=":memory:", transport_mode=config.transport
-            ),
+            create_dependencies(db_path=":memory:", transport_mode=config.transport),
             transport_config=config,
             auth_settings=settings,
         )
@@ -757,9 +754,7 @@ def test_t20b_identity_adapter_rejects_unverified_token_objects() -> None:
 def test_t20c_adapter_uses_canonical_verifier_and_tenant_session_identity() -> None:
     settings = _settings()
     adapter = JWTTokenVerifierAdapter(_verifier(settings), resource_server_url=RESOURCE_URL)
-    record = _run(
-        adapter.verify_token(_token(_claims(tenant=TENANT_A, subject="shared-subject")))
-    )
+    record = _run(adapter.verify_token(_token(_claims(tenant=TENANT_A, subject="shared-subject"))))
     assert record is not None
     assert record.client_id == f"{TENANT_A}:shared-subject"
     assert record.subject == "shared-subject"

@@ -31,14 +31,12 @@ from backend.app.incidents.database import ApplicationDatabase
 from backend.app.orchestration.service import InvestigationOrchestrationService
 from backend.app.storage.migrations import run_migration
 from backend.app.tenant_registry import TenantRegistry
-
 from scripts.checkpoint_migration import (
     ConflictError,
     MigrationError,
     execute_migration,
     open_readonly_db,
     rollback_migration,
-    run_inventory,
     verify_resume_compatibility,
 )
 
@@ -89,17 +87,58 @@ def _make_app_db(db_path: Path) -> None:
         def add_incident(inc_id, num, title, tenant_id):
             conn.execute(
                 """INSERT INTO incidents
-                   (id, incident_number, title, description, severity, priority, status, source, environment, service_name, created_at, updated_at, tenant_id)
+                   (
+                       id, incident_number, title, description, severity, priority, status,
+                       source, environment, service_name, created_at, updated_at, tenant_id
+                   )
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (inc_id, num, title, "desc", "high", "p1", "open", "test", "staging", "ops", now, now, tenant_id),
+                (
+                    inc_id,
+                    num,
+                    title,
+                    "desc",
+                    "high",
+                    "p1",
+                    "open",
+                    "test",
+                    "staging",
+                    "ops",
+                    now,
+                    now,
+                    tenant_id,
+                ),
             )
 
         def add_investigation(inv_id, inc_id, num, status, thread_id, tenant_id):
             conn.execute(
                 """INSERT INTO investigations
-                   (id, incident_id, investigation_number, status, summary, suspected_root_cause, report, thread_id, workflow_status, last_error, planner_used, planner_status, planner_error, started_at, completed_at, created_at, updated_at, tenant_id)
+                   (
+                       id, incident_id, investigation_number, status, summary,
+                       suspected_root_cause, report, thread_id, workflow_status, last_error,
+                       planner_used, planner_status, planner_error, started_at, completed_at,
+                       created_at, updated_at, tenant_id
+                   )
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (inv_id, inc_id, num, status, "summary", "root", "report", thread_id, status, None, 0, "idle", None, now, None, now, now, tenant_id),
+                (
+                    inv_id,
+                    inc_id,
+                    num,
+                    status,
+                    "summary",
+                    "root",
+                    "report",
+                    thread_id,
+                    status,
+                    None,
+                    0,
+                    "idle",
+                    None,
+                    now,
+                    None,
+                    now,
+                    now,
+                    tenant_id,
+                ),
             )
 
         # Tenant A: two threads with investigations
@@ -111,7 +150,9 @@ def _make_app_db(db_path: Path) -> None:
         a_thread2 = "stage-a-thread-2"
         add_incident(a_inc1, "INC-A-001", "Tenant A Incident 1", STAGE_TENANT_A)
         add_incident(a_inc2, "INC-A-002", "Tenant A Incident 2", STAGE_TENANT_A)
-        add_investigation(a_inv1, a_inc1, "INV-A-001", "awaiting_approval", a_thread1, STAGE_TENANT_A)
+        add_investigation(
+            a_inv1, a_inc1, "INV-A-001", "awaiting_approval", a_thread1, STAGE_TENANT_A
+        )
         add_investigation(a_inv2, a_inc2, "INV-A-002", "created", a_thread2, STAGE_TENANT_A)
 
         # Tenant B: one thread with investigation
@@ -133,7 +174,9 @@ def _make_app_db(db_path: Path) -> None:
         unk_inv = str(uuid.uuid4())
         unk_thread = "stage-unknown-thread"
         add_incident(unk_inc, "INC-U-001", "Unknown Tenant Incident", "stage-tenant-unknown")
-        add_investigation(unk_inv, unk_inc, "INV-U-001", "created", unk_thread, "stage-tenant-unknown")
+        add_investigation(
+            unk_inv, unk_inc, "INV-U-001", "created", unk_thread, "stage-tenant-unknown"
+        )
 
         conn.commit()
     finally:
@@ -294,7 +337,11 @@ def _make_checkpoint_db(db_path: Path) -> None:
             v=1,
             ts=now,
             id=str(uuid.uuid4()),
-            channel_values={"step": 0, "tenant": "unknown", "payload": b"\x14\x15\x16\x17payload-u-1"},
+            channel_values={
+                "step": 0,
+                "tenant": "unknown",
+                "payload": b"\x14\x15\x16\x17payload-u-1",
+            },
             channel_versions={},
             versions_seen={},
         )
@@ -317,7 +364,11 @@ def _make_checkpoint_db(db_path: Path) -> None:
             v=1,
             ts=now,
             id=str(uuid.uuid4()),
-            channel_values={"step": 0, "tenant": "orphaned", "payload": b"\x18\x19\x1a\x1bpayload-o-1"},
+            channel_values={
+                "step": 0,
+                "tenant": "orphaned",
+                "payload": b"\x18\x19\x1a\x1bpayload-o-1",
+            },
             channel_versions={},
             versions_seen={},
         )
@@ -379,13 +430,19 @@ class TestSyntheticStagingRehearsal:
     def test_dry_run_rehearsal(self, tmp_path: Path) -> None:
         """Run the actual dry-run command and validate the plan."""
         bundle = _build_staging_bundle(tmp_path)
-        result = _run_cli([
-            "--source-db", str(bundle["shared_db"]),
-            "--app-db", str(bundle["app_db"]),
-            "--checkpoint-dir", str(bundle["ckpt_dir"]),
-            "--tenant-registry-db", str(bundle["registry_db"]),
-            "--json",
-        ])
+        result = _run_cli(
+            [
+                "--source-db",
+                str(bundle["shared_db"]),
+                "--app-db",
+                str(bundle["app_db"]),
+                "--checkpoint-dir",
+                str(bundle["ckpt_dir"]),
+                "--tenant-registry-db",
+                str(bundle["registry_db"]),
+                "--json",
+            ]
+        )
         assert result.returncode == 0, f"Dry-run failed: {result.stderr}"
         inventory = json.loads(result.stdout)
 
@@ -491,13 +548,17 @@ class TestSyntheticStagingRehearsal:
         self._verify_tenant_db(b_db, STAGE_TENANT_B, ["stage-b-thread-1"])
         self._verify_tenant_db(c_db, STAGE_TENANT_C, ["stage-c-thread-1"])
 
-        self._verify_blobs_preserved(bundle["shared_db"], a_db, ["stage-a-thread-1", "stage-a-thread-2"])
+        self._verify_blobs_preserved(
+            bundle["shared_db"], a_db, ["stage-a-thread-1", "stage-a-thread-2"]
+        )
         self._verify_blobs_preserved(bundle["shared_db"], b_db, ["stage-b-thread-1"])
         self._verify_blobs_preserved(bundle["shared_db"], c_db, ["stage-c-thread-1"])
 
         self._verify_namespaces(a_db, {"", "ns_a"})
 
-    def _verify_tenant_db(self, db_path: Path, expected_tenant: str, expected_threads: list[str]) -> None:
+    def _verify_tenant_db(
+        self, db_path: Path, expected_tenant: str, expected_threads: list[str]
+    ) -> None:
         conn = sqlite3.connect(str(db_path))
         try:
             cursor = conn.cursor()
@@ -518,13 +579,16 @@ class TestSyntheticStagingRehearsal:
         finally:
             conn.close()
 
-    def _verify_blobs_preserved(self, source_db: Path, target_db: Path, thread_ids: list[str]) -> None:
+    def _verify_blobs_preserved(
+        self, source_db: Path, target_db: Path, thread_ids: list[str]
+    ) -> None:
         src_conn = sqlite3.connect(str(source_db))
         try:
             src_cursor = src_conn.cursor()
             placeholders = ",".join("?" * len(thread_ids))
             src_cursor.execute(
-                f"SELECT thread_id, checkpoint_ns, checkpoint_id, checkpoint, metadata FROM checkpoints WHERE thread_id IN ({placeholders})",
+                "SELECT thread_id, checkpoint_ns, checkpoint_id, checkpoint, metadata "
+                f"FROM checkpoints WHERE thread_id IN ({placeholders})",
                 thread_ids,
             )
             src_rows = {row[0]: row for row in src_cursor.fetchall()}
@@ -535,7 +599,8 @@ class TestSyntheticStagingRehearsal:
         try:
             tgt_cursor = tgt_conn.cursor()
             tgt_cursor.execute(
-                f"SELECT thread_id, checkpoint_ns, checkpoint_id, checkpoint, metadata FROM checkpoints WHERE thread_id IN ({placeholders})",
+                "SELECT thread_id, checkpoint_ns, checkpoint_id, checkpoint, metadata "
+                f"FROM checkpoints WHERE thread_id IN ({placeholders})",
                 thread_ids,
             )
             tgt_rows = {row[0]: row for row in tgt_cursor.fetchall()}
@@ -650,7 +715,9 @@ class TestSyntheticStagingRehearsal:
         conn = sqlite3.connect(str(bundle["shared_db"]))
         try:
             conn.execute(
-                "INSERT INTO writes (thread_id, checkpoint_ns, checkpoint_id, task_id, task_path, idx, channel, type, value) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO writes "
+                "(thread_id, checkpoint_ns, checkpoint_id, task_id, task_path, idx, "
+                "channel, type, value) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 ("stage-a-thread-1", "", "some-id", "task1", "", 0, "ch", "t", b"x"),
             )
             conn.commit()
@@ -814,35 +881,11 @@ class TestSyntheticStagingRehearsal:
         finally:
             conn.close()
 
-    def test_inactive_tenant_denied_before_saver(self, tmp_path: Path) -> None:
-        """Inactive tenant C resume is rejected before saver access."""
-        bundle = _build_staging_bundle(tmp_path)
-        manifest = execute_migration(
-            bundle["shared_db"],
-            bundle["app_db"],
-            bundle["ckpt_dir"],
-            bundle["registry_db"],
-        )
-
-        plans = {p["tenant_id"]: p for p in manifest.tenant_plans}
-        c_db = Path(plans[STAGE_TENANT_C]["target_path"])
-        assert c_db.exists()
-
-        conn = sqlite3.connect(str(c_db))
-        try:
-            cursor = conn.cursor()
-            cursor.execute("SELECT COUNT(*) FROM checkpoints")
-            count = cursor.fetchone()[0]
-            assert count == 1
-        finally:
-            conn.close()
-
         # Use TenantGraphManager directly with a TenantRegistry to enforce
         # lifecycle checks (InvestigationOrchestrationService wires
         # tenant_registry=None for backward compatibility with existing tests).
         from backend.app.agent.tenant_checkpoints import TenantCheckpointerManager
         from backend.app.agent.tenant_graph import TenantGraphManager
-        from backend.app.tenant_registry import TenantRegistry
 
         checkpointer_manager = TenantCheckpointerManager(root_dir=str(bundle["ckpt_dir"]))
         registry = TenantRegistry(db_path=str(bundle["registry_db"]))

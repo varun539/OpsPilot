@@ -14,9 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from backend.app.auth.models import TenantContext
-from backend.app.auth.tenant import is_valid_tenant_id
 from backend.app.incidents.exceptions import TenantBoundaryError
-from backend.app.storage.settings import get_storage_settings
 from backend.app.tenant_registry import TenantRegistry, current_registry_path
 
 
@@ -77,7 +75,9 @@ class TenantRetrievalSettingsService:
     def __init__(self, db_path: str | Path | None = None) -> None:
         self.db_path = Path(db_path) if db_path is not None else Path(current_registry_path())
 
-    def _verify_tenant_provisioned(self, tenant: TenantContext, registry: TenantRegistry | None = None) -> None:
+    def _verify_tenant_provisioned(
+        self, tenant: TenantContext, registry: TenantRegistry | None = None
+    ) -> None:
         """Verify tenant is provisioned (exists in registry), regardless of status."""
         if registry is None:
             registry = TenantRegistry(self.db_path)
@@ -85,13 +85,17 @@ class TenantRetrievalSettingsService:
         if record is None:
             raise TenantRetrievalSettingsNotFoundError("tenant is not provisioned")
 
-    def _verify_tenant_active(self, tenant: TenantContext, registry: TenantRegistry | None = None) -> None:
+    def _verify_tenant_active(
+        self, tenant: TenantContext, registry: TenantRegistry | None = None
+    ) -> None:
         """Verify tenant is provisioned and active."""
         if registry is None:
             registry = TenantRegistry(self.db_path)
         registry.require_active(tenant)
 
-    def get_settings(self, tenant: TenantContext, registry: TenantRegistry | None = None) -> TenantRetrievalSettings:
+    def get_settings(
+        self, tenant: TenantContext, registry: TenantRegistry | None = None
+    ) -> TenantRetrievalSettings:
         """Return the retrieval settings for the authenticated tenant.
 
         If no settings row exists, returns a default disabled settings object.
@@ -171,7 +175,9 @@ class TenantRetrievalSettingsService:
             # Upsert the settings row.
             connection.execute(
                 """
-                INSERT INTO tenant_retrieval_settings (tenant_id, retrieval_enabled, updated_at, updated_by)
+                INSERT INTO tenant_retrieval_settings (
+                    tenant_id, retrieval_enabled, updated_at, updated_by
+                )
                 VALUES (?, ?, ?, ?)
                 ON CONFLICT(tenant_id) DO UPDATE SET
                     retrieval_enabled = excluded.retrieval_enabled,
@@ -186,7 +192,9 @@ class TenantRetrievalSettingsService:
             connection.rollback()
             if "FOREIGN KEY constraint failed" in str(e):
                 raise TenantRetrievalSettingsNotFoundError("tenant is not provisioned") from e
-            raise TenantRetrievalSettingsError("settings update failed due to constraint violation") from e
+            raise TenantRetrievalSettingsError(
+                "settings update failed due to constraint violation"
+            ) from e
         except sqlite3.Error as e:
             connection.rollback()
             raise TenantRetrievalSettingsError("settings update failed") from e
@@ -201,6 +209,8 @@ class TenantRetrievalSettingsService:
         )
 
 
-def get_tenant_retrieval_settings_service(db_path: str | Path | None = None) -> TenantRetrievalSettingsService:
+def get_tenant_retrieval_settings_service(
+    db_path: str | Path | None = None,
+) -> TenantRetrievalSettingsService:
     """Factory for creating a tenant retrieval settings service."""
     return TenantRetrievalSettingsService(db_path)

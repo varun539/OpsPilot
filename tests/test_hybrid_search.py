@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from conftest import provision_tenant_database
 
 from backend.app.auth.models import TenantContext
 from backend.app.embeddings import EmbeddedChunk
@@ -17,7 +18,6 @@ from backend.app.retrieval.semantic_search import SemanticSearchEngine
 from backend.app.retrieval_scope import synthetic_corpus_gate
 from backend.app.tenant_registry import TenantRegistry
 from backend.app.vectorstore import ChromaVectorStore
-from conftest import provision_tenant_database
 
 pytestmark = pytest.mark.filterwarnings
 TENANT = TenantContext("test-tenant-01", "test-operator")
@@ -215,7 +215,7 @@ def test_metadata_filter_consistency(tmp_path: Path) -> None:
 def test_empty_search_results(tmp_path: Path) -> None:
     store = ChromaVectorStore(persist_directory=tmp_path / "chroma", expected_dimension=4)
     try:
-        semantic = _make_semantic_engine(store, tmp_path)
+        _make_semantic_engine(store, tmp_path)
         bm25 = _make_bm25_engine(store, tmp_path)
         bm25.build_index(tenant=TENANT)
         hybrid = _make_hybrid_engine(store, tmp_path)
@@ -335,7 +335,7 @@ def test_diversity_cap_falls_back_when_window_cannot_fill(tmp_path: Path) -> Non
         ]
         store.upsert(embedded, token_chunks=tokens, tenant_id=TENANT_ID)
         mock = _MockModel(vectors[0])
-        semantic = _make_semantic_engine(store, tmp_path, model=mock)
+        _make_semantic_engine(store, tmp_path, model=mock)
         bm25 = _make_bm25_engine(store, tmp_path)
         bm25.build_index(tenant=TENANT)
         hybrid = _make_hybrid_engine(store, tmp_path, model=mock)

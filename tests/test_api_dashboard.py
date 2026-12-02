@@ -6,7 +6,7 @@ import os
 import tempfile
 from pathlib import Path
 
-from conftest import TEST_TENANT_ID, provision_tenant_database, tenant_context
+from conftest import TEST_TENANT_ID, provision_tenant_database
 from fastapi.testclient import TestClient
 
 from backend.app.auth.config import AuthSettings
@@ -46,9 +46,10 @@ def test_dashboard_stats_are_tenant_scoped(tmp_path: Path) -> None:
         assert body["open_incidents"] == 1
         assert body["total_tickets"] == 0
         assert body["pending_approvals"] == 0
-        assert {
-            item["name"]: item["count"] for item in body["incidents_by_severity"]
-        } == {"critical": 1, "low": 1}
+        assert {item["name"]: item["count"] for item in body["incidents_by_severity"]} == {
+            "critical": 1,
+            "low": 1,
+        }
 
 
 def test_global_ticket_listing_and_filters(tmp_path: Path) -> None:
@@ -78,14 +79,15 @@ def test_global_investigation_listing_is_tenant_scoped(
     with TestClient(app) as client:
         incident = client.post("/api/v1/incidents", json={"title": "a"}).json()
         investigation = app.state.incident_service.create_investigation(
-            incident_id=incident["id"], status="started", workflow_status="running", tenant=tenant_context
+            incident_id=incident["id"],
+            status="started",
+            workflow_status="running",
+            tenant=tenant_context,
         )
         response = client.get("/api/v1/investigations")
         assert response.status_code == 200
         assert [item["id"] for item in response.json()] == [investigation.id]
-        filtered = client.get(
-            "/api/v1/investigations", params={"workflow_status": "completed"}
-        )
+        filtered = client.get("/api/v1/investigations", params={"workflow_status": "completed"})
         assert filtered.status_code == 200
         assert filtered.json() == []
 
@@ -128,20 +130,13 @@ def test_viewer_can_read_scoped_data_but_not_mutate(tmp_path: Path) -> None:
         assert client.get("/api/v1/dashboard/stats").status_code == 200
         assert client.get("/api/v1/approvals").status_code == 200
         assert client.get("/api/v1/investigations").status_code == 200
-        assert (
-            client.post("/api/v1/incidents", json={"title": "nope"}).status_code
-            == 403
-        )
+        assert client.post("/api/v1/incidents", json={"title": "nope"}).status_code == 403
 
 
 def test_dashboard_requires_authentication() -> None:
     directory = tempfile.mkdtemp()
     db_path = provision_tenant_database(os.path.join(directory, "app.sqlite"))
-    settings = AuthSettings(
-        auth_mode="development", dev_auth_enabled=False, host="127.0.0.1"
-    )
-    app = create_app(
-        db_path=str(db_path), auth_settings=settings
-    )
+    settings = AuthSettings(auth_mode="development", dev_auth_enabled=False, host="127.0.0.1")
+    app = create_app(db_path=str(db_path), auth_settings=settings)
     with TestClient(app) as client:
         assert client.get("/api/v1/dashboard/stats").status_code == 401

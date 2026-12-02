@@ -14,6 +14,8 @@ The quarantine collection is for administrative audit and recovery only.
 It is never included in tenant retrieval, BM25, RAG, or MCP search.
 """
 
+# ruff: noqa: E402
+
 from __future__ import annotations
 
 import argparse
@@ -21,9 +23,8 @@ import hashlib
 import json
 import os
 import sys
-import time
 import uuid
-from dataclasses import dataclass, asdict, field
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -34,7 +35,6 @@ if str(REPO_ROOT) not in sys.path:
 
 import chromadb
 import numpy as np
-
 
 # --------------------------------------------------------------------------- #
 # Constants and configuration
@@ -55,6 +55,7 @@ NAMESPACE_SEPARATOR = "#"
 @dataclass(frozen=True, slots=True)
 class RecordHashes:
     """Integrity hashes for a single record."""
+
     id: str
     document: str
     metadata: str
@@ -64,6 +65,7 @@ class RecordHashes:
 @dataclass(frozen=True, slots=True)
 class InventoryReport:
     """Dry-run inventory results."""
+
     operation_id: str
     timestamp: str
     source_collection: str
@@ -86,6 +88,7 @@ class InventoryReport:
 @dataclass(frozen=True, slots=True)
 class QuarantineResult:
     """Quarantine copy execution results."""
+
     operation_id: str
     timestamp: str
     source_collection: str
@@ -103,6 +106,7 @@ class QuarantineResult:
 @dataclass(frozen=True, slots=True)
 class PurgeResult:
     """Source purge execution results."""
+
     operation_id: str
     timestamp: str
     source_collection: str
@@ -117,6 +121,7 @@ class PurgeResult:
 @dataclass(frozen=True, slots=True)
 class AuditManifest:
     """Complete audit manifest for quarantine operations."""
+
     operation_id: str
     timestamp: str
     chroma_version: str
@@ -159,7 +164,9 @@ def _hash_record(record: dict[str, Any]) -> RecordHashes:
 
 def _is_legacy_id(record_id: str) -> bool:
     """Check if a record ID follows the legacy format (no namespace)."""
-    return not record_id.startswith(f"{NAMESPACE_SEPARATOR}") and NAMESPACE_SEPARATOR not in record_id
+    return (
+        not record_id.startswith(f"{NAMESPACE_SEPARATOR}") and NAMESPACE_SEPARATOR not in record_id
+    )
 
 
 def _has_tenant_metadata(metadata: dict[str, Any] | None) -> bool:
@@ -260,12 +267,14 @@ def _fetch_all_records(
         embeddings = list(embeddings_raw) if embeddings_raw is not None else []
 
         for i, record_id in enumerate(ids):
-            all_records.append({
-                "id": record_id,
-                "document": documents[i] if i < len(documents) else "",
-                "metadata": metadatas[i] if i < len(metadatas) else {},
-                "embedding": embeddings[i] if i < len(embeddings) else None,
-            })
+            all_records.append(
+                {
+                    "id": record_id,
+                    "document": documents[i] if i < len(documents) else "",
+                    "metadata": metadatas[i] if i < len(metadatas) else {},
+                    "embedding": embeddings[i] if i < len(embeddings) else None,
+                }
+            )
 
         if len(ids) < batch_size:
             break
@@ -397,7 +406,9 @@ def run_inventory(
     try:
         source_collection = client.get_collection(name=source_collection_name)
     except Exception as exc:
-        raise RuntimeError(f"Source collection '{source_collection_name}' not found: {exc}") from exc
+        raise RuntimeError(
+            f"Source collection '{source_collection_name}' not found: {exc}"
+        ) from exc
 
     # Get collection config
     config = _get_collection_config(source_collection)
@@ -571,7 +582,9 @@ def run_quarantine_copy(
     try:
         source_collection = client.get_collection(name=source_collection_name)
     except Exception as exc:
-        raise RuntimeError(f"Source collection '{source_collection_name}' not found: {exc}") from exc
+        raise RuntimeError(
+            f"Source collection '{source_collection_name}' not found: {exc}"
+        ) from exc
 
     # Create or get quarantine collection with same config
     source_config = _get_collection_config(source_collection)
@@ -581,7 +594,7 @@ def run_quarantine_copy(
         create=True,
     )
     if quarantine_collection is None:
-        raise RuntimeError(f"Failed to create/get quarantine collection")
+        raise RuntimeError("Failed to create/get quarantine collection")
 
     # Verify quarantine collection config matches
     q_config = _get_collection_config(quarantine_collection)
@@ -695,9 +708,7 @@ def run_source_purge(
 
     expected_phrase = "PURGE VERIFIED LEGACY RECORDS"
     if confirm_phrase != expected_phrase:
-        raise ValueError(
-            f"Invalid confirmation phrase. Expected: {expected_phrase!r}"
-        )
+        raise ValueError(f"Invalid confirmation phrase. Expected: {expected_phrase!r}")
 
     client = _open_client(chroma_path)
     chroma_version = chromadb.__version__
@@ -706,12 +717,16 @@ def run_source_purge(
     try:
         source_collection = client.get_collection(name=source_collection_name)
     except Exception as exc:
-        raise RuntimeError(f"Source collection '{source_collection_name}' not found: {exc}") from exc
+        raise RuntimeError(
+            f"Source collection '{source_collection_name}' not found: {exc}"
+        ) from exc
 
     try:
         quarantine_collection = client.get_collection(name=quarantine_collection_name)
     except Exception as exc:
-        raise RuntimeError(f"Quarantine collection '{quarantine_collection_name}' not found: {exc}") from exc
+        raise RuntimeError(
+            f"Quarantine collection '{quarantine_collection_name}' not found: {exc}"
+        ) from exc
 
     # Fetch all records from both
     source_records = _fetch_all_records(source_collection)
@@ -723,9 +738,7 @@ def run_source_purge(
     # Verify counts match
     errors = []
     if len(source_ids) != len(quarantine_ids):
-        errors.append(
-            f"Count mismatch: source={len(source_ids)}, quarantine={len(quarantine_ids)}"
-        )
+        errors.append(f"Count mismatch: source={len(source_ids)}, quarantine={len(quarantine_ids)}")
 
     # Verify every source record has exact match in quarantine
     verified, verify_errors = _verify_records_match(
@@ -822,7 +835,10 @@ def create_audit_manifest(
     if quarantine and quarantine.verification_passed:
         rollback_info = {
             "available": True,
-            "procedure": "To restore: copy records from quarantine collection back to source collection using same IDs",
+            "procedure": (
+                "To restore: copy records from quarantine collection back to "
+                "source collection using same IDs"
+            ),
             "quarantine_collection": quarantine_collection,
             "record_count": quarantine.verified_record_count,
             "record_ids": [h.id for h in quarantine.record_hashes],
@@ -830,7 +846,10 @@ def create_audit_manifest(
     elif purge and purge.verification_passed:
         rollback_info = {
             "available": True,
-            "procedure": "To restore: copy records from quarantine collection back to source collection",
+            "procedure": (
+                "To restore: copy records from quarantine collection back to "
+                "source collection"
+            ),
             "quarantine_collection": quarantine_collection,
             "record_count": purge.purged_count,
         }
@@ -853,6 +872,7 @@ def create_audit_manifest(
 
 def save_audit_manifest(manifest: AuditManifest, output_path: Path) -> None:
     """Save audit manifest to JSON file."""
+
     def _asdict(obj: Any) -> Any:
         if hasattr(obj, "__dataclass_fields__"):
             return {k: _asdict(v) for k, v in asdict(obj).items()}
@@ -909,7 +929,9 @@ def run_rollback(
     try:
         quarantine_collection = client.get_collection(name=quarantine_collection_name)
     except Exception as exc:
-        raise RuntimeError(f"Quarantine collection '{quarantine_collection_name}' not found: {exc}") from exc
+        raise RuntimeError(
+            f"Quarantine collection '{quarantine_collection_name}' not found: {exc}"
+        ) from exc
 
     # Get or create source collection
     source_collection = _get_or_create_collection(
@@ -918,7 +940,7 @@ def run_rollback(
         create=True,
     )
     if source_collection is None:
-        raise RuntimeError(f"Failed to create/get source collection")
+        raise RuntimeError("Failed to create/get source collection")
 
     # Fetch all quarantine records
     quarantine_records = _fetch_all_records(quarantine_collection)
@@ -1004,7 +1026,9 @@ def verify_security_restrictions(
     default_collection = "opspilot_embeddings"
     if quarantine_collection_name == default_collection:
         results["excluded_from_tenant_retrieval"] = False
-        results["details"].append("WARNING: Quarantine collection name matches default retrieval collection")
+        results["details"].append(
+            "WARNING: Quarantine collection name matches default retrieval collection"
+        )
 
     # Check production isolation gate (from environment)
     if os.getenv("OPSPILOT_PRODUCTION_ISOLATION_GATE", "false").lower() == "true":

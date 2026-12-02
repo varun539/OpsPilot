@@ -4,11 +4,10 @@ from __future__ import annotations
 
 import pytest
 
-from backend.app.llm.base import LLMResult
 from backend.app.auth.models import TenantContext
+from backend.app.llm.base import LLMResult
 from backend.app.rag.generator import RAGService
 from backend.app.rag.models import InvestigationReport
-
 
 TENANT = TenantContext("test-tenant-01", "test-operator")
 

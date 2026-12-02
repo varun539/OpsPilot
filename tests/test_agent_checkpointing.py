@@ -52,7 +52,9 @@ class FakeProvider:
         return res
 
 
-def _agent_with_resolver(thread_id: str, db_path: Path | None = None, in_memory: bool = False) -> OpsPilotAgent:
+def _agent_with_resolver(
+    thread_id: str, db_path: Path | None = None, in_memory: bool = False
+) -> OpsPilotAgent:
     if in_memory:
         agent = OpsPilotAgent(llm_provider=FakeProvider(), in_memory=True)
     elif db_path is not None:

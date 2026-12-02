@@ -30,8 +30,7 @@ import json
 import os
 import sqlite3
 import sys
-import uuid
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -337,7 +336,8 @@ def get_all_checkpoint_threads(source_conn: sqlite3.Connection) -> list[Checkpoi
 
         # Get write rows for this thread
         cursor.execute(
-            "SELECT * FROM writes WHERE thread_id = ? ORDER BY checkpoint_ns, checkpoint_id, task_id, task_path, idx",
+            "SELECT * FROM writes WHERE thread_id = ? "
+            "ORDER BY checkpoint_ns, checkpoint_id, task_id, task_path, idx",
             (thread_id,),
         )
         write_rows = [dict(row) for row in cursor.fetchall()]
@@ -369,7 +369,9 @@ def get_all_checkpoint_threads(source_conn: sqlite3.Connection) -> list[Checkpoi
 
 
 def resolve_ownership(
-    app_conn: sqlite3.Connection, thread_ids: list[str], tenant_registry_conn: sqlite3.Connection | None = None
+    app_conn: sqlite3.Connection,
+    thread_ids: list[str],
+    tenant_registry_conn: sqlite3.Connection | None = None,
 ) -> list[OwnershipClassification]:
     """Resolve ownership for each thread_id using the investigations table.
 
@@ -442,7 +444,10 @@ def resolve_ownership(
                     classification="ambiguous",
                     tenant_id=None,
                     investigation_ids=investigation_ids,
-                    reason=f"multiple investigations ({len(rows)}) with same thread_id, tenants: {tenant_ids}",
+                    reason=(
+                        f"multiple investigations ({len(rows)}) with same thread_id, "
+                        f"tenants: {tenant_ids}"
+                    ),
                 )
             )
         else:
@@ -475,7 +480,10 @@ def resolve_ownership(
                         classification="inactive",
                         tenant_id=tenant_id,
                         investigation_ids=(investigation_id,),
-                        reason=f"tenant {tenant_id} is not active (status={tenant_status[tenant_id]})",
+                        reason=(
+                            f"tenant {tenant_id} is not active "
+                            f"(status={tenant_status[tenant_id]})"
+                        ),
                     )
                 )
             else:
@@ -566,9 +574,7 @@ def validate_tenant_registry(conn: sqlite3.Connection) -> None:
             "tenant registry is missing the required tenants table",
             code="TENANT_REGISTRY_INVALID",
         )
-    columns = {
-        r[1] for r in conn.execute("PRAGMA table_info(tenants)").fetchall()
-    }
+    columns = {r[1] for r in conn.execute("PRAGMA table_info(tenants)").fetchall()}
     if not {"id", "status"}.issubset(columns):
         raise MigrationError(
             "tenant registry tenants table is missing required columns (id, status)",
@@ -633,19 +639,22 @@ def run_inventory(
                 tenant_registry_conn.close()
 
         # Build migration plan
-        tenant_plans, quarantine_records = build_migration_plan(threads, classifications, checkpoint_dir)
+        tenant_plans, quarantine_records = build_migration_plan(
+            threads, classifications, checkpoint_dir
+        )
 
         # Compute ownership mapping hash
         ownership_data = sorted(
-            (c.thread_id, c.classification, c.tenant_id or "", c.reason)
-            for c in classifications
+            (c.thread_id, c.classification, c.tenant_id or "", c.reason) for c in classifications
         )
         ownership_hash = hashlib.sha256(str(ownership_data).encode()).hexdigest()
 
         # Count by classification
         classification_counts: dict[str, int] = {}
         for c in classifications:
-            classification_counts[c.classification] = classification_counts.get(c.classification, 0) + 1
+            classification_counts[c.classification] = (
+                classification_counts.get(c.classification, 0) + 1
+            )
 
         # Per-tenant checkpoint counts
         per_tenant_counts: dict[str, int] = {}
@@ -655,9 +664,7 @@ def run_inventory(
         # Missing checkpoint records for investigations
         # Check investigations that have thread_id but no checkpoints
         cursor = app_conn.cursor()
-        cursor.execute(
-            "SELECT thread_id FROM investigations WHERE thread_id IS NOT NULL"
-        )
+        cursor.execute("SELECT thread_id FROM investigations WHERE thread_id IS NOT NULL")
         investigation_threads = {row[0] for row in cursor.fetchall()}
         checkpoint_threads = {t.thread_id for t in threads}
         missing_threads = investigation_threads - checkpoint_threads
@@ -677,7 +684,9 @@ def run_inventory(
             "inactive_threads": sum(1 for c in classifications if c.classification == "inactive"),
             "ambiguous_threads": sum(1 for c in classifications if c.classification == "ambiguous"),
             "orphaned_threads": sum(1 for c in classifications if c.classification == "orphaned"),
-            "invalid_owner_threads": sum(1 for c in classifications if c.classification == "invalid_owner"),
+            "invalid_owner_threads": sum(
+                1 for c in classifications if c.classification == "invalid_owner"
+            ),
             "unrecognized_schema_threads": sum(
                 1 for c in classifications if c.classification == "unrecognized_schema"
             ),
@@ -765,12 +774,13 @@ def execute_migration(
                 tenant_registry_conn.close()
 
         # Build migration plan
-        tenant_plans, quarantine_records = build_migration_plan(threads, classifications, checkpoint_dir)
+        tenant_plans, quarantine_records = build_migration_plan(
+            threads, classifications, checkpoint_dir
+        )
 
         # Compute ownership mapping hash
         ownership_data = sorted(
-            (c.thread_id, c.classification, c.tenant_id or "", c.reason)
-            for c in classifications
+            (c.thread_id, c.classification, c.tenant_id or "", c.reason) for c in classifications
         )
         ownership_mapping_hash = hashlib.sha256(str(ownership_data).encode()).hexdigest()
 
@@ -785,24 +795,28 @@ def execute_migration(
         import langgraph.checkpoint.sqlite
 
         langgraph_version = getattr(langgraph, "__version__", "unknown")
-        checkpoint_version = getattr(langgraph.checkpoint.sqlite, "__version__", SUPPORTED_CHECKPOINT_VERSION)
+        checkpoint_version = getattr(
+            langgraph.checkpoint.sqlite, "__version__", SUPPORTED_CHECKPOINT_VERSION
+        )
 
         # Compute content-bound operation ID. Bound to source path+content,
         # app path+ownership fingerprint, target dir, schema/package versions,
         # ownership mapping, and migration tool version. Any change to these
         # inputs produces a distinct operation (fail-closed on retry).
-        op_id_input = "|".join([
-            str(source_db.resolve()),
-            str(app_db.resolve()),
-            str(checkpoint_dir.resolve()),
-            source_hash,
-            app_hash,
-            ownership_mapping_hash,
-            SUPPORTED_CHECKPOINT_VERSION,
-            langgraph_version,
-            checkpoint_version,
-            MIGRATION_VERSION,
-        ])
+        op_id_input = "|".join(
+            [
+                str(source_db.resolve()),
+                str(app_db.resolve()),
+                str(checkpoint_dir.resolve()),
+                source_hash,
+                app_hash,
+                ownership_mapping_hash,
+                SUPPORTED_CHECKPOINT_VERSION,
+                langgraph_version,
+                checkpoint_version,
+                MIGRATION_VERSION,
+            ]
+        )
         operation_id = hashlib.sha256(op_id_input.encode()).hexdigest()[:32]
 
         # Get app database schema version
@@ -828,12 +842,14 @@ def execute_migration(
                         continue
                     else:
                         raise ConflictError(
-                            f"Target database {plan.target_path} already exists from different migration "
+                            f"Target database {plan.target_path} already exists "
+                            "from different migration "
                             f"(operation {existing.get('operation_id')})"
                         )
                 else:
                     raise ConflictError(
-                        f"Target database {plan.target_path} already exists without migration manifest"
+                        f"Target database {plan.target_path} already exists "
+                        "without migration manifest"
                     )
 
         # Execute per-tenant migrations
@@ -947,7 +963,9 @@ def execute_migration(
                         channel TEXT NOT NULL,
                         type TEXT,
                         value BLOB,
-                        PRIMARY KEY (thread_id, checkpoint_ns, checkpoint_id, task_id, task_path, idx)
+                        PRIMARY KEY (
+                            thread_id, checkpoint_ns, checkpoint_id, task_id, task_path, idx
+                        )
                     );
                 """)
 
@@ -972,7 +990,10 @@ def execute_migration(
                     cols = ",".join(CHECKPOINT_TABLE_COLUMNS.keys())
                     target_conn.executemany(
                         f"INSERT INTO checkpoints ({cols}) VALUES ({placeholders})",
-                        [tuple(row[c] for c in CHECKPOINT_TABLE_COLUMNS.keys()) for row in checkpoint_rows],
+                        [
+                            tuple(row[c] for c in CHECKPOINT_TABLE_COLUMNS.keys())
+                            for row in checkpoint_rows
+                        ],
                     )
 
                 if write_rows:
@@ -1031,9 +1052,7 @@ def execute_migration(
                     target_writes, tuple(WRITES_TABLE_COLUMNS.keys())
                 )
                 if source_wr_hash != target_wr_hash:
-                    raise IntegrityError(
-                        f"Write content hash mismatch for tenant {plan.tenant_id}"
-                    )
+                    raise IntegrityError(f"Write content hash mismatch for tenant {plan.tenant_id}")
 
                 # Record integrity hashes
                 for thread_id in plan.thread_ids:
@@ -1054,9 +1073,7 @@ def execute_migration(
                 )
                 cp_rows = [dict(row) for row in source_cursor.fetchall()]
 
-                source_cursor.execute(
-                    "SELECT * FROM writes WHERE thread_id = ?", (qr.thread_id,)
-                )
+                source_cursor.execute("SELECT * FROM writes WHERE thread_id = ?", (qr.thread_id,))
                 wr_rows = [dict(row) for row in source_cursor.fetchall()]
 
                 quarantined_threads.append(
@@ -1073,7 +1090,7 @@ def execute_migration(
         quarantine_db_path = None
         if quarantined_threads:
             quarantine_db_path = checkpoint_dir / f"quarantine_{operation_id[:8]}.sqlite"
-            
+
             # Check if quarantine database already exists (idempotent retry)
             if quarantine_db_path.exists():
                 # Verify it has the correct operation ID and content matches source
@@ -1093,22 +1110,26 @@ def execute_migration(
 
                             # Verify quarantine_threads summary counts match source
                             verify_cursor.execute(
-                                "SELECT checkpoint_count, write_count FROM quarantine_threads WHERE thread_id = ?",
+                                "SELECT checkpoint_count, write_count "
+                                "FROM quarantine_threads WHERE thread_id = ?",
                                 (thread_id,),
                             )
                             qt_row = verify_cursor.fetchone()
                             if qt_row is None:
                                 raise IntegrityError(
-                                    f"Quarantine thread {thread_id} missing from quarantine_threads table"
+                                    f"Quarantine thread {thread_id} missing from "
+                                    "quarantine_threads table"
                                 )
                             if qt_row[0] != expected_cp_count:
                                 raise IntegrityError(
-                                    f"Quarantine thread checkpoint count mismatch for thread {thread_id}: "
+                                    f"Quarantine thread checkpoint count mismatch "
+                                    f"for thread {thread_id}: "
                                     f"expected={expected_cp_count}, actual={qt_row[0]}"
                                 )
                             if qt_row[1] != expected_wr_count:
                                 raise IntegrityError(
-                                    f"Quarantine thread write count mismatch for thread {thread_id}: "
+                                    f"Quarantine thread write count mismatch "
+                                    f"for thread {thread_id}: "
                                     f"expected={expected_wr_count}, actual={qt_row[1]}"
                                 )
 
@@ -1181,7 +1202,8 @@ def execute_migration(
                                 src_cp_rows, tuple(CHECKPOINT_TABLE_COLUMNS.keys())
                             ):
                                 raise IntegrityError(
-                                    f"Quarantine checkpoint content hash mismatch for thread {thread_id}"
+                                    f"Quarantine checkpoint content hash mismatch "
+                                    f"for thread {thread_id}"
                                 )
 
                             if compute_full_rows_hash(
@@ -1197,7 +1219,8 @@ def execute_migration(
                         pass
                     else:
                         raise ConflictError(
-                            f"Quarantine database {quarantine_db_path} exists from different operation"
+                            f"Quarantine database {quarantine_db_path} exists "
+                            "from different operation"
                         )
                 finally:
                     verify_conn.close()
@@ -1235,7 +1258,9 @@ def execute_migration(
                             channel TEXT NOT NULL,
                             type TEXT,
                             value BLOB,
-                            PRIMARY KEY (thread_id, checkpoint_ns, checkpoint_id, task_id, task_path, idx)
+                            PRIMARY KEY (
+                                thread_id, checkpoint_ns, checkpoint_id, task_id, task_path, idx
+                            )
                         );
                     """)
 
@@ -1243,8 +1268,8 @@ def execute_migration(
                         cls = next(c for c in classifications if c.thread_id == qr.thread_id)
                         if cls.classification != "verified":
                             source_cursor.execute(
-                            "SELECT * FROM checkpoints WHERE thread_id = ?", (qr.thread_id,)
-                        )
+                                "SELECT * FROM checkpoints WHERE thread_id = ?", (qr.thread_id,)
+                            )
                         cp_rows = [dict(row) for row in source_cursor.fetchall()]
 
                         source_cursor.execute(
@@ -1253,16 +1278,30 @@ def execute_migration(
                         wr_rows = [dict(row) for row in source_cursor.fetchall()]
 
                         quarantine_conn.execute(
-                            "INSERT INTO quarantine_threads (thread_id, classification, reason, checkpoint_count, write_count, operation_id) VALUES (?, ?, ?, ?, ?, ?)",
-                            (qr.thread_id, cls.classification, cls.reason, len(cp_rows), len(wr_rows), operation_id),
+                            "INSERT INTO quarantine_threads "
+                            "(thread_id, classification, reason, checkpoint_count, "
+                            "write_count, operation_id) "
+                            "VALUES (?, ?, ?, ?, ?, ?)",
+                            (
+                                qr.thread_id,
+                                cls.classification,
+                                cls.reason,
+                                len(cp_rows),
+                                len(wr_rows),
+                                operation_id,
+                            ),
                         )
 
                         if cp_rows:
                             placeholders = ",".join("?" * len(CHECKPOINT_TABLE_COLUMNS))
                             cols = ",".join(CHECKPOINT_TABLE_COLUMNS.keys())
                             quarantine_conn.executemany(
-                                f"INSERT INTO quarantine_checkpoints ({cols}) VALUES ({placeholders})",
-                                [tuple(row[c] for c in CHECKPOINT_TABLE_COLUMNS.keys()) for row in cp_rows],
+                                f"INSERT INTO quarantine_checkpoints ({cols}) "
+                                f"VALUES ({placeholders})",
+                                [
+                                    tuple(row[c] for c in CHECKPOINT_TABLE_COLUMNS.keys())
+                                    for row in cp_rows
+                                ],
                             )
 
                         if wr_rows:
@@ -1270,7 +1309,10 @@ def execute_migration(
                             cols = ",".join(WRITES_TABLE_COLUMNS.keys())
                             quarantine_conn.executemany(
                                 f"INSERT INTO quarantine_writes ({cols}) VALUES ({placeholders})",
-                                [tuple(row[c] for c in WRITES_TABLE_COLUMNS.keys()) for row in wr_rows],
+                                [
+                                    tuple(row[c] for c in WRITES_TABLE_COLUMNS.keys())
+                                    for row in wr_rows
+                                ],
                             )
 
                     quarantine_conn.commit()
@@ -1436,7 +1478,8 @@ def rollback_migration(
                         if thread_ids:
                             placeholders = ",".join("?" * len(thread_ids))
                             src_cursor.execute(
-                                f"SELECT * FROM checkpoints WHERE thread_id IN ({placeholders})",
+                                "SELECT * FROM checkpoints WHERE thread_id IN "
+                                f"({placeholders})",
                                 thread_ids,
                             )
                             src_cp = [dict(row) for row in src_cursor.fetchall()]
@@ -1450,7 +1493,8 @@ def rollback_migration(
                             try:
                                 tgt_cursor = tgt_conn.cursor()
                                 tgt_cursor.execute(
-                                    f"SELECT * FROM checkpoints WHERE thread_id IN ({placeholders})",
+                                    "SELECT * FROM checkpoints WHERE thread_id IN "
+                                    f"({placeholders})",
                                     thread_ids,
                                 )
                                 tgt_cp = [dict(row) for row in tgt_cursor.fetchall()]
@@ -1466,7 +1510,8 @@ def rollback_migration(
                                     tgt_cp, tuple(CHECKPOINT_TABLE_COLUMNS.keys())
                                 ):
                                     errors.append(
-                                        f"Checkpoint content hash mismatch for {target_path}, not removed"
+                                        f"Checkpoint content hash mismatch for {target_path}, "
+                                        "not removed"
                                     )
                                     continue
                                 if compute_full_rows_hash(
@@ -1475,7 +1520,8 @@ def rollback_migration(
                                     tgt_wr, tuple(WRITES_TABLE_COLUMNS.keys())
                                 ):
                                     errors.append(
-                                        f"Write content hash mismatch for {target_path}, not removed"
+                                        f"Write content hash mismatch for {target_path}, "
+                                        "not removed"
                                     )
                                     continue
                             finally:
@@ -1483,7 +1529,9 @@ def rollback_migration(
                     finally:
                         src_conn.close()
                 except (sqlite3.Error, IntegrityError, MigrationError) as e:
-                    errors.append(f"Integrity verification failed for {target_path}: {e}, not removed")
+                    errors.append(
+                        f"Integrity verification failed for {target_path}: {e}, not removed"
+                    )
                     continue
 
             _safe_unlink(target_path, "tenant database")
@@ -1504,18 +1552,19 @@ def rollback_migration(
                     existing_op_ids = {row[0] for row in q_cursor.fetchall()}
                     if operation_id not in existing_op_ids:
                         errors.append(
-                            f"Quarantine database {qfile} belongs to different operation, not removed"
+                            f"Quarantine database {qfile} belongs to different operation, "
+                            "not removed"
                         )
                         continue
 
                     # Verify quarantine content matches manifest when source available
                     if source_db is not None and source_db.exists():
                         q_cursor.execute(
-                            "SELECT thread_id, checkpoint_count, write_count FROM quarantine_threads"
+                            "SELECT thread_id, checkpoint_count, write_count "
+                            "FROM quarantine_threads"
                         )
                         quarantine_rows = {
-                            row[0]: {"cp": row[1], "wr": row[2]}
-                            for row in q_cursor.fetchall()
+                            row[0]: {"cp": row[1], "wr": row[2]} for row in q_cursor.fetchall()
                         }
                         manifest_quarantine = manifest.get("quarantined_threads", [])
                         if isinstance(manifest_quarantine, list):
@@ -1524,12 +1573,14 @@ def rollback_migration(
                                 if tid in quarantine_rows:
                                     if quarantine_rows[tid]["cp"] != mq.get("checkpoint_count"):
                                         errors.append(
-                                            f"Quarantine checkpoint count mismatch for {tid} in {qfile}, not removed"
+                                            f"Quarantine checkpoint count mismatch for {tid} "
+                                            f"in {qfile}, not removed"
                                         )
                                         continue
                                     if quarantine_rows[tid]["wr"] != mq.get("write_count"):
                                         errors.append(
-                                            f"Quarantine write count mismatch for {tid} in {qfile}, not removed"
+                                            f"Quarantine write count mismatch for {tid} "
+                                            f"in {qfile}, not removed"
                                         )
                                         continue
                 finally:
@@ -1583,7 +1634,9 @@ def verify_resume_compatibility(
                     # Try to get the latest checkpoint for this thread
                     tuples = list(saver.list({"configurable": {"thread_id": thread_id}}))
                     if not tuples:
-                        results["errors"].append(f"No checkpoints found for thread {thread_id} in {target_path}")
+                        results["errors"].append(
+                            f"No checkpoints found for thread {thread_id} in {target_path}"
+                        )
                         results["failed_threads"] += 1
                         continue
 
@@ -1594,13 +1647,24 @@ def verify_resume_compatibility(
 
                     # Verify checkpoint structure
                     if not isinstance(checkpoint, dict):
-                        results["errors"].append(f"Invalid checkpoint format for thread {thread_id}")
+                        results["errors"].append(
+                            f"Invalid checkpoint format for thread {thread_id}"
+                        )
                         results["failed_threads"] += 1
                         continue
 
-                    required_keys = {"v", "ts", "id", "channel_values", "channel_versions", "versions_seen"}
+                    required_keys = {
+                        "v",
+                        "ts",
+                        "id",
+                        "channel_values",
+                        "channel_versions",
+                        "versions_seen",
+                    }
                     if not required_keys.issubset(checkpoint.keys()):
-                        results["errors"].append(f"Checkpoint missing required keys for thread {thread_id}")
+                        results["errors"].append(
+                            f"Checkpoint missing required keys for thread {thread_id}"
+                        )
                         results["failed_threads"] += 1
                         continue
 
@@ -1740,7 +1804,9 @@ Examples:
             return 0 if result["failed_threads"] == 0 else 1
 
         if not args.source_db or not args.app_db:
-            print("ERROR: --source-db and --app-db required for inventory/migration", file=sys.stderr)
+            print(
+                "ERROR: --source-db and --app-db required for inventory/migration", file=sys.stderr
+            )
             return 1
 
         if not args.source_db.exists():
@@ -1798,7 +1864,11 @@ Examples:
                 print()
                 print("Tenant migration plans:")
                 for plan in inventory["tenant_plans"]:
-                    print(f"  {plan['tenant_id']}: {plan['target_path']} ({plan['checkpoint_count']} checkpoints, {plan['write_count']} writes)")
+                    print(
+                        f"  {plan['tenant_id']}: {plan['target_path']} "
+                        f"({plan['checkpoint_count']} checkpoints, "
+                        f"{plan['write_count']} writes)"
+                    )
                 print()
                 print("Quarantine records:")
                 for qr in inventory["quarantine_records"]:
@@ -1814,6 +1884,7 @@ Examples:
     except Exception as e:
         print(f"UNEXPECTED ERROR: {e}", file=sys.stderr)
         import traceback
+
         traceback.print_exc()
         return 1
 

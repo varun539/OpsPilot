@@ -12,7 +12,7 @@ import hashlib
 import os
 import threading
 from pathlib import Path
-from unittest.mock import patch
+from typing import Any
 
 import pytest
 from langgraph.checkpoint.sqlite import SqliteSaver
@@ -36,6 +36,7 @@ def _make_manager(tmp_path: Path) -> TenantCheckpointerManager:
 # --------------------------------------------------------------------------- #
 # Stage 2 — Tenant checkpoint path derivation
 # --------------------------------------------------------------------------- #
+
 
 def test_tenant_a_and_b_receive_different_checkpoint_paths(tmp_path: Path) -> None:
     path_a = tenant_checkpoint_path(TENANT_A, root_dir=str(tmp_path / "checkpoints"))
@@ -74,6 +75,7 @@ def test_checkpoint_path_uses_digest_not_raw_id(tmp_path: Path) -> None:
 # Invalid tenant context rejection
 # --------------------------------------------------------------------------- #
 
+
 def test_invalid_tenant_context_is_rejected(tmp_path: Path) -> None:
     root = str(tmp_path / "checkpoints")
     with pytest.raises(TenantCheckpointError):
@@ -89,6 +91,7 @@ def test_missing_tenant_is_rejected(tmp_path: Path) -> None:
 # --------------------------------------------------------------------------- #
 # Path traversal protection
 # --------------------------------------------------------------------------- #
+
 
 def test_path_traversal_cannot_escape_configured_root(tmp_path: Path) -> None:
     root = str(tmp_path / "checkpoints")
@@ -110,13 +113,18 @@ def test_existing_symlink_checkpoint_target_is_rejected(tmp_path: Path) -> None:
     target_path = tenant_checkpoint_path(TENANT_A, root_dir=str(root))
     target_path.parent.mkdir(parents=True, exist_ok=True)
     target_path.symlink_to(tmp_path / "escape.sqlite")
-    with pytest.raises(TenantCheckpointError):
-        TenantCheckpointerManager(root_dir=str(root))
+    manager = TenantCheckpointerManager(root_dir=str(root))
+    try:
+        with pytest.raises(TenantCheckpointError):
+            manager.get_checkpointer(TENANT_A)
+    finally:
+        manager.close_all()
 
 
 # --------------------------------------------------------------------------- #
 # Stage 3 — TenantCheckpointerManager saver lifecycle
 # --------------------------------------------------------------------------- #
+
 
 def test_tenant_a_and_b_receive_different_saver_instances(tmp_path: Path) -> None:
     manager = _make_manager(tmp_path)
@@ -201,6 +209,7 @@ def test_concurrent_a_and_b_access_never_mixes_instances(tmp_path: Path) -> None
 # Stage 4 — Read/write isolation between tenants
 # --------------------------------------------------------------------------- #
 
+
 def test_tenant_a_can_write_and_read_own_checkpoint(tmp_path: Path) -> None:
     manager = _make_manager(tmp_path)
     try:
@@ -270,10 +279,11 @@ def test_tenant_a_saver_cannot_access_tenant_b_records(tmp_path: Path) -> None:
 # Stage 4 — Close lifecycle
 # --------------------------------------------------------------------------- #
 
+
 def test_closing_tenant_a_does_not_close_tenant_b_saver(tmp_path: Path) -> None:
     manager = _make_manager(tmp_path)
     try:
-        saver_a = manager.get_checkpointer(TENANT_A)
+        manager.get_checkpointer(TENANT_A)
         saver_b = manager.get_checkpointer(TENANT_B)
 
         manager.close_tenant(TENANT_A)
@@ -298,8 +308,8 @@ def test_closing_tenant_a_does_not_close_tenant_b_saver(tmp_path: Path) -> None:
 def test_close_all_closes_every_managed_saver(tmp_path: Path) -> None:
     manager = _make_manager(tmp_path)
     try:
-        saver_a = manager.get_checkpointer(TENANT_A)
-        saver_b = manager.get_checkpointer(TENANT_B)
+        manager.get_checkpointer(TENANT_A)
+        manager.get_checkpointer(TENANT_B)
         manager.close_all()
 
         # After close_all, get_checkpointer must reject use.
@@ -311,7 +321,7 @@ def test_close_all_closes_every_managed_saver(tmp_path: Path) -> None:
 
 def test_checkpoint_data_remains_available_after_close_and_reopen(tmp_path: Path) -> None:
     root = str(tmp_path / "checkpoints")
-    db_path = Path(root) / f"{hashlib.sha256(b'tenant-e2e-a').hexdigest()}.sqlite"
+    Path(root) / f"{hashlib.sha256(b'tenant-e2e-a').hexdigest()}.sqlite"
 
     # First manager: write a checkpoint.
     manager1 = TenantCheckpointerManager(root_dir=root)
@@ -345,7 +355,9 @@ def test_failed_initialization_does_not_leave_corrupted_entry(tmp_path: Path) ->
     manager = _make_manager(tmp_path)
     try:
         # Force a failure by pointing at an invalid root that cannot be created.
-        bad_manager = TenantCheckpointerManager(root_dir=str(tmp_path / "nonexistent_root" / "deep"))
+        bad_manager = TenantCheckpointerManager(
+            root_dir=str(tmp_path / "nonexistent_root" / "deep")
+        )
         try:
             bad_manager.get_checkpointer(TENANT_A)
         except TenantCheckpointError:
@@ -361,6 +373,7 @@ def test_failed_initialization_does_not_leave_corrupted_entry(tmp_path: Path) ->
 # --------------------------------------------------------------------------- #
 # Stage 5 — Filesystem safeguards
 # --------------------------------------------------------------------------- #
+
 
 @pytest.mark.skipif(os.name != "posix", reason="file permission test requires POSIX")
 def test_file_permission_restrictions_applied_on_posix(tmp_path: Path) -> None:
@@ -396,8 +409,9 @@ def test_no_access_to_legacy_shared_checkpoint_database(tmp_path: Path) -> None:
         legacy = Path("data") / "opspilot_checkpoints.sqlite"
         assert path_a != legacy
         assert path_b != legacy
-        assert str(path_a).startswith(str(Path(root_dir := tmp_path / "checkpoints").resolve()))
-        assert str(path_b).startswith(str(Path(root_dir := tmp_path / "checkpoints").resolve()))
+        root_dir = (tmp_path / "checkpoints").resolve()
+        assert str(path_a).startswith(str(root_dir))
+        assert str(path_b).startswith(str(root_dir))
     finally:
         manager.close_all()
 
@@ -405,6 +419,7 @@ def test_no_access_to_legacy_shared_checkpoint_database(tmp_path: Path) -> None:
 # --------------------------------------------------------------------------- #
 # Stage 4 — Manager shutdown lifecycle
 # --------------------------------------------------------------------------- #
+
 
 def test_manager_shutdown_rejects_subsequent_use_unless_reopened(
     tmp_path: Path,
@@ -428,6 +443,7 @@ def test_manager_shutdown_rejects_subsequent_use_unless_reopened(
 # --------------------------------------------------------------------------- #
 # TenantCheckpointerManager is thread-safe for different tenants
 # --------------------------------------------------------------------------- #
+
 
 def test_manager_creation_is_thread_safe(tmp_path: Path) -> None:
     root = str(tmp_path / "checkpoints")
@@ -454,6 +470,7 @@ def test_manager_creation_is_thread_safe(tmp_path: Path) -> None:
 # --------------------------------------------------------------------------- #
 # Verify saver is actual SqliteSaver, not a mock
 # --------------------------------------------------------------------------- #
+
 
 def test_get_checkpointer_returns_actual_sqlite_saver(tmp_path: Path) -> None:
     manager = _make_manager(tmp_path)

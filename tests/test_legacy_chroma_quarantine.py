@@ -4,13 +4,14 @@ All tests use tmp_path-backed ChromaDB collections with deterministic synthetic 
 No persistent ChromaDB directory is accessed.
 """
 
+# ruff: noqa: E402
+
 from __future__ import annotations
 
 import json
-import os
 import sys
 from pathlib import Path
-from types import SimpleNamespace
+from typing import Any
 
 import chromadb
 import numpy as np
@@ -21,31 +22,21 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from scripts.quarantine_legacy import (
-    DEFAULT_SOURCE_COLLECTION,
     DEFAULT_QUARANTINE_COLLECTION,
-    InventoryReport,
-    QuarantineResult,
-    PurgeResult,
-    AuditManifest,
-    RecordHashes,
-    run_inventory,
-    run_quarantine_copy,
-    run_source_purge,
-    run_rollback,
-    create_audit_manifest,
-    save_audit_manifest,
-    load_audit_manifest,
-    verify_security_restrictions,
+    DEFAULT_SOURCE_COLLECTION,
+    _has_tenant_metadata,
     _hash_data,
     _hash_record,
     _is_legacy_id,
-    _has_tenant_metadata,
-    _fetch_all_records,
-    _upsert_batch,
-    _verify_records_match,
-    _delete_records,
+    create_audit_manifest,
+    load_audit_manifest,
+    run_inventory,
+    run_quarantine_copy,
+    run_rollback,
+    run_source_purge,
+    save_audit_manifest,
+    verify_security_restrictions,
 )
-
 
 # --------------------------------------------------------------------------- #
 # Test fixtures and helpers
@@ -84,18 +75,21 @@ def _make_synthetic_records(
         if with_tenant_id:
             metadata["tenant_id"] = tenant_id
 
-        records.append({
-            "id": record_id,
-            "document": f"This is test document content {i}",
-            "metadata": metadata,
-            "embedding": _make_normalized_vector(dimension, seed=i).tolist(),
-        })
+        records.append(
+            {
+                "id": record_id,
+                "document": f"This is test document content {i}",
+                "metadata": metadata,
+                "embedding": _make_normalized_vector(dimension, seed=i).tolist(),
+            }
+        )
     return records
 
 
 def _unique_collection_name(base: str, tmp_path: Path) -> str:
     """Generate unique collection name per test to avoid ChromaDB isolation issues."""
     import hashlib
+
     suffix = hashlib.md5(tmp_path.name.encode()).hexdigest()[:8]
     return f"{base}_{suffix}"
 
@@ -189,10 +183,10 @@ class TestHelperFunctions:
         h2 = _hash_record(record)
         assert h1 == h2
         # RecordHashes is a dataclass with id, document, metadata, embedding fields
-        assert hasattr(h1, 'id')
-        assert hasattr(h1, 'document')
-        assert hasattr(h1, 'metadata')
-        assert hasattr(h1, 'embedding')
+        assert hasattr(h1, "id")
+        assert hasattr(h1, "document")
+        assert hasattr(h1, "metadata")
+        assert hasattr(h1, "embedding")
 
     def test_hash_record_different_order(self) -> None:
         """Record hash is order-independent for metadata."""
@@ -248,7 +242,7 @@ class TestInventory:
         _create_test_collection(tmp_path, source_name, source_records)
 
         # Run inventory
-        report = run_inventory(tmp_path, source_name, quarantine_name)
+        run_inventory(tmp_path, source_name, quarantine_name)
 
         # Verify quarantine collection doesn't exist
         client = chromadb.PersistentClient(path=str(tmp_path))
@@ -263,15 +257,15 @@ class TestInventory:
         source_records = _make_synthetic_records(5)
         _create_test_collection(tmp_path, source_name, source_records)
 
-        original_count = chromadb.PersistentClient(path=str(tmp_path)).get_collection(
-            source_name
-        ).count()
+        original_count = (
+            chromadb.PersistentClient(path=str(tmp_path)).get_collection(source_name).count()
+        )
 
         run_inventory(tmp_path, source_name, quarantine_name)
 
-        new_count = chromadb.PersistentClient(path=str(tmp_path)).get_collection(
-            source_name
-        ).count()
+        new_count = (
+            chromadb.PersistentClient(path=str(tmp_path)).get_collection(source_name).count()
+        )
         assert new_count == original_count
 
     def test_inventory_identifies_tenantless_legacy_records(
@@ -399,7 +393,9 @@ class TestQuarantineCopy:
         q_metas = q_collection.get(include=["metadatas"])["metadatas"]
         assert q_metas is not None
         # Order may differ, so compare as sets of JSON strings
-        src_json = sorted(json.dumps(m, sort_keys=True) for m in [r["metadata"] for r in source_records])
+        src_json = sorted(
+            json.dumps(m, sort_keys=True) for m in [r["metadata"] for r in source_records]
+        )
         q_json = sorted(json.dumps(m, sort_keys=True) for m in q_metas)
         assert src_json == q_json
 
@@ -612,22 +608,23 @@ class TestSecurityRestrictions:
         )
         assert result.verification_passed
 
-    @ pytest.mark.skipif(sys.platform == "win32", reason="Windows file locking issues with ChromaDB")
+    @pytest.mark.skipif(sys.platform == "win32", reason="Windows file locking issues with ChromaDB")
     def test_rejects_path_traversal_in_chroma_path(self) -> None:
         """Path traversal in chroma path is rejected."""
         # This test verifies the security check in verify_security_restrictions
         # The function checks that the chroma path is within the allowed directory
         # We test the internal logic by calling it with a traversal path
         import tempfile
+
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp_path = Path(tmpdir)
             safe_path = tmp_path / "chroma"
             safe_path.mkdir()
-            
+
             # Create a client with safe path
             client = chromadb.PersistentClient(path=str(safe_path))
             client.create_collection("test", embedding_function=None)
-            
+
             # This should pass - path is within allowed directory
             # The verify_security_restrictions function is called internally
             # We can't easily test the traversal rejection without modifying the allowed directory
@@ -808,18 +805,22 @@ class TestCLI:
         source_records = _make_synthetic_records(3, legacy_ids=True)
         _create_test_collection(tmp_path, source_name, source_records)
 
-        from scripts.quarantine_legacy import main
         import sys
         from io import StringIO
+
+        from scripts.quarantine_legacy import main
 
         old_argv = sys.argv
         old_stdout = sys.stdout
         try:
             sys.argv = [
                 "quarantine_legacy.py",
-                "--chroma-path", str(tmp_path),
-                "--source-collection", source_name,
-                "--quarantine-collection", quarantine_name,
+                "--chroma-path",
+                str(tmp_path),
+                "--source-collection",
+                source_name,
+                "--quarantine-collection",
+                quarantine_name,
             ]
             sys.stdout = StringIO()
             main()
@@ -836,9 +837,10 @@ class TestCLI:
         source_records = _make_synthetic_records(3, legacy_ids=True)
         _create_test_collection(tmp_path, source_name, source_records)
 
-        from scripts.quarantine_legacy import main
         import sys
         from io import StringIO
+
+        from scripts.quarantine_legacy import main
 
         old_argv = sys.argv
         old_stdout = sys.stdout
@@ -846,9 +848,12 @@ class TestCLI:
             sys.argv = [
                 "quarantine_legacy.py",
                 "--execute",
-                "--chroma-path", str(tmp_path),
-                "--source-collection", source_name,
-                "--quarantine-collection", quarantine_name,
+                "--chroma-path",
+                str(tmp_path),
+                "--source-collection",
+                source_name,
+                "--quarantine-collection",
+                quarantine_name,
             ]
             sys.stdout = StringIO()
             main()

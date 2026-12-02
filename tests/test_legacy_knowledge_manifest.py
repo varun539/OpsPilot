@@ -4,15 +4,15 @@ All tests use temporary source documents and temporary migrated SQLite databases
 No production persistent data is accessed.
 """
 
+# ruff: noqa: E402
+
 from __future__ import annotations
 
 import json
 import os
 import sqlite3
 import sys
-import tempfile
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -22,21 +22,17 @@ if str(REPO_ROOT) not in sys.path:
 
 from scripts.prepare_legacy_manifest import (
     MANIFEST_VERSION,
-    DEFAULT_KNOWLEDGE_BASE_DIR,
-    SourceDocument,
     ManifestEntry,
     OwnershipManifest,
-    inventory_source_documents,
-    generate_manifest,
-    validate_manifest,
-    get_reindex_eligibility,
-    ReindexEligibility,
-    _validate_tenant_id,
-    _parse_frontmatter,
     _compute_sha256,
+    _parse_frontmatter,
+    _validate_tenant_id,
     asdict,
+    generate_manifest,
+    get_reindex_eligibility,
+    inventory_source_documents,
+    validate_manifest,
 )
-
 
 # --------------------------------------------------------------------------- #
 # Test fixtures and helpers
@@ -150,7 +146,13 @@ def _create_test_kb(tmp_path: Path) -> Path:
 
     for i, doc in enumerate(docs, 1):
         filename = f"KB-{i:03d}-test-document.md"
-        frontmatter = "---\n" + "\n".join(f"{k}: {json.dumps(v) if isinstance(v, list) else v}" for k, v in doc.items()) + "\n---\n"
+        frontmatter = (
+            "---\n"
+            + "\n".join(
+                f"{k}: {json.dumps(v) if isinstance(v, list) else v}" for k, v in doc.items()
+            )
+            + "\n---\n"
+        )
         body = f"\n# {doc['title']}\n\nTest content for {doc['id']}.\n"
         (kb_root / filename).write_text(frontmatter + body, encoding="utf-8")
 
@@ -176,15 +178,23 @@ def _create_test_db(tmp_path: Path) -> Path:
         )
     """)
     # Insert test tenants
-    conn.execute("INSERT INTO tenants (id, status, created_at) VALUES (?, ?, ?)",
-                 ("tenant-a", "active", "2026-01-01T00:00:00Z"))
-    conn.execute("INSERT INTO tenants (id, status, created_at) VALUES (?, ?, ?)",
-                 ("tenant-b", "active", "2026-01-01T00:00:00Z"))
-    conn.execute("INSERT INTO tenants (id, status, created_at) VALUES (?, ?, ?)",
-                 ("tenant-inactive", "suspended", "2026-01-01T00:00:00Z"))
+    conn.execute(
+        "INSERT INTO tenants (id, status, created_at) VALUES (?, ?, ?)",
+        ("tenant-a", "active", "2026-01-01T00:00:00Z"),
+    )
+    conn.execute(
+        "INSERT INTO tenants (id, status, created_at) VALUES (?, ?, ?)",
+        ("tenant-b", "active", "2026-01-01T00:00:00Z"),
+    )
+    conn.execute(
+        "INSERT INTO tenants (id, status, created_at) VALUES (?, ?, ?)",
+        ("tenant-inactive", "suspended", "2026-01-01T00:00:00Z"),
+    )
     # Insert migration record
-    conn.execute("INSERT INTO schema_migrations (version, checksum, applied_at) VALUES (?, ?, ?)",
-                 (1, "test-checksum", "2026-01-01T00:00:00Z"))
+    conn.execute(
+        "INSERT INTO schema_migrations (version, checksum, applied_at) VALUES (?, ?, ?)",
+        (1, "test-checksum", "2026-01-01T00:00:00Z"),
+    )
     conn.commit()
     conn.close()
     return db_path
@@ -418,8 +428,14 @@ class TestManifestValidation:
     def test_approved_tenant_specific_validates(self, tmp_path: Path) -> None:
         """Approved tenant-specific assignment validates."""
         assignments = [
-            {"document_id": "KB-001", "ownership_type": "tenant_specific", "tenant_ids": ["tenant-a"],
-             "approval_status": "approved", "approved_by": "operator", "approved_at": "2026-01-01T00:00:00Z"},
+            {
+                "document_id": "KB-001",
+                "ownership_type": "tenant_specific",
+                "tenant_ids": ["tenant-a"],
+                "approval_status": "approved",
+                "approved_by": "operator",
+                "approved_at": "2026-01-01T00:00:00Z",
+            },
         ]
         kb_root = _create_test_kb(tmp_path)
         manifest_path = _create_manifest_with_assignments(tmp_path, assignments)
@@ -446,8 +462,12 @@ class TestManifestValidation:
     def test_pending_approval_cannot_be_indexed(self, tmp_path: Path) -> None:
         """Pending approval documents are not reindex eligible."""
         assignments = [
-            {"document_id": "KB-001", "ownership_type": "tenant_specific", "tenant_ids": ["tenant-a"],
-             "approval_status": "pending"},
+            {
+                "document_id": "KB-001",
+                "ownership_type": "tenant_specific",
+                "tenant_ids": ["tenant-a"],
+                "approval_status": "pending",
+            },
         ]
         kb_root = _create_test_kb(tmp_path)
         manifest_path = _create_manifest_with_assignments(tmp_path, assignments)
@@ -461,8 +481,14 @@ class TestManifestValidation:
     def test_unknown_tenant_fails(self, tmp_path: Path) -> None:
         """Unknown tenant ID fails validation."""
         assignments = [
-            {"document_id": "KB-001", "ownership_type": "tenant_specific", "tenant_ids": ["unknown-tenant"],
-             "approval_status": "approved", "approved_by": "operator", "approved_at": "2026-01-01T00:00:00Z"},
+            {
+                "document_id": "KB-001",
+                "ownership_type": "tenant_specific",
+                "tenant_ids": ["unknown-tenant"],
+                "approval_status": "approved",
+                "approved_by": "operator",
+                "approved_at": "2026-01-01T00:00:00Z",
+            },
         ]
         kb_root = _create_test_kb(tmp_path)
         manifest_path = _create_manifest_with_assignments(tmp_path, assignments)
@@ -475,8 +501,14 @@ class TestManifestValidation:
     def test_inactive_tenant_fails(self, tmp_path: Path) -> None:
         """Inactive tenant fails validation."""
         assignments = [
-            {"document_id": "KB-001", "ownership_type": "tenant_specific", "tenant_ids": ["tenant-inactive"],
-             "approval_status": "approved", "approved_by": "operator", "approved_at": "2026-01-01T00:00:00Z"},
+            {
+                "document_id": "KB-001",
+                "ownership_type": "tenant_specific",
+                "tenant_ids": ["tenant-inactive"],
+                "approval_status": "approved",
+                "approved_by": "operator",
+                "approved_at": "2026-01-01T00:00:00Z",
+            },
         ]
         kb_root = _create_test_kb(tmp_path)
         manifest_path = _create_manifest_with_assignments(tmp_path, assignments)
@@ -489,8 +521,14 @@ class TestManifestValidation:
     def test_missing_authorization_reference_fails(self, tmp_path: Path) -> None:
         """Explicitly shared without authorization reference fails."""
         assignments = [
-            {"document_id": "KB-001", "ownership_type": "explicitly_shared", "tenant_ids": ["tenant-a", "tenant-b"],
-             "approval_status": "approved", "approved_by": "operator", "approved_at": "2026-01-01T00:00:00Z"},
+            {
+                "document_id": "KB-001",
+                "ownership_type": "explicitly_shared",
+                "tenant_ids": ["tenant-a", "tenant-b"],
+                "approval_status": "approved",
+                "approved_by": "operator",
+                "approved_at": "2026-01-01T00:00:00Z",
+            },
         ]
         kb_root = _create_test_kb(tmp_path)
         manifest_path = _create_manifest_with_assignments(tmp_path, assignments)
@@ -503,8 +541,13 @@ class TestManifestValidation:
     def test_shared_document_without_approval_fails(self, tmp_path: Path) -> None:
         """Shared document with pending approval fails."""
         assignments = [
-            {"document_id": "KB-001", "ownership_type": "explicitly_shared", "tenant_ids": ["tenant-a", "tenant-b"],
-             "approval_status": "pending", "authorization_reference": "ref-123"},
+            {
+                "document_id": "KB-001",
+                "ownership_type": "explicitly_shared",
+                "tenant_ids": ["tenant-a", "tenant-b"],
+                "approval_status": "pending",
+                "authorization_reference": "ref-123",
+            },
         ]
         kb_root = _create_test_kb(tmp_path)
         manifest_path = _create_manifest_with_assignments(tmp_path, assignments)
@@ -521,18 +564,20 @@ class TestManifestValidation:
         # Create manifest with correct hash
         entries = []
         for doc in docs:
-            entries.append(ManifestEntry(
-                document_id=doc.document_id,
-                source_path=doc.source_path,
-                source_sha256=doc.source_sha256,
-                ownership_type="unassigned",
-                tenant_ids=[],
-                approval_status="pending",
-                approved_by=None,
-                approved_at=None,
-                authorization_reference=None,
-                review_notes="",
-            ))
+            entries.append(
+                ManifestEntry(
+                    document_id=doc.document_id,
+                    source_path=doc.source_path,
+                    source_sha256=doc.source_sha256,
+                    ownership_type="unassigned",
+                    tenant_ids=[],
+                    approval_status="pending",
+                    approved_by=None,
+                    approved_at=None,
+                    authorization_reference=None,
+                    review_notes="",
+                )
+            )
 
         manifest = OwnershipManifest(
             manifest_version=MANIFEST_VERSION,
@@ -546,7 +591,9 @@ class TestManifestValidation:
             json.dump(asdict(manifest), f, indent=2)
 
         # Now modify a source document
-        (kb_root / "KB-001-test-document.md").write_text("---\nid: KB-001\ntitle: Modified\n---\n\nModified content")
+        (kb_root / "KB-001-test-document.md").write_text(
+            "---\nid: KB-001\ntitle: Modified\n---\n\nModified content"
+        )
 
         result = validate_manifest(manifest_path, kb_root)
         assert not result.valid
@@ -559,10 +606,26 @@ class TestManifestValidation:
 
         entries = []
         for doc in docs[:2]:
-            entries.append(ManifestEntry(
-                document_id=doc.document_id,
-                source_path=doc.source_path,
-                source_sha256=doc.source_sha256,
+            entries.append(
+                ManifestEntry(
+                    document_id=doc.document_id,
+                    source_path=doc.source_path,
+                    source_sha256=doc.source_sha256,
+                    ownership_type="unassigned",
+                    tenant_ids=[],
+                    approval_status="pending",
+                    approved_by=None,
+                    approved_at=None,
+                    authorization_reference=None,
+                    review_notes="",
+                )
+            )
+        # Duplicate KB-001
+        entries.append(
+            ManifestEntry(
+                document_id="KB-001",
+                source_path="KB-001-test-document.md",
+                source_sha256="different",
                 ownership_type="unassigned",
                 tenant_ids=[],
                 approval_status="pending",
@@ -570,20 +633,8 @@ class TestManifestValidation:
                 approved_at=None,
                 authorization_reference=None,
                 review_notes="",
-            ))
-        # Duplicate KB-001
-        entries.append(ManifestEntry(
-            document_id="KB-001",
-            source_path="KB-001-test-document.md",
-            source_sha256="different",
-            ownership_type="unassigned",
-            tenant_ids=[],
-            approval_status="pending",
-            approved_by=None,
-            approved_at=None,
-            authorization_reference=None,
-            review_notes="",
-        ))
+            )
+        )
 
         manifest = OwnershipManifest(
             manifest_version=MANIFEST_VERSION,
@@ -603,8 +654,14 @@ class TestManifestValidation:
     def test_duplicate_tenant_ids_fail(self, tmp_path: Path) -> None:
         """Duplicate tenant IDs in entry fail."""
         assignments = [
-            {"document_id": "KB-001", "ownership_type": "tenant_specific", "tenant_ids": ["tenant-a", "tenant-a"],
-             "approval_status": "approved", "approved_by": "operator", "approved_at": "2026-01-01T00:00:00Z"},
+            {
+                "document_id": "KB-001",
+                "ownership_type": "tenant_specific",
+                "tenant_ids": ["tenant-a", "tenant-a"],
+                "approval_status": "approved",
+                "approved_by": "operator",
+                "approved_at": "2026-01-01T00:00:00Z",
+            },
         ]
         kb_root = _create_test_kb(tmp_path)
         manifest_path = _create_manifest_with_assignments(tmp_path, assignments)
@@ -617,8 +674,14 @@ class TestManifestValidation:
     def test_invalid_tenant_ids_fail(self, tmp_path: Path) -> None:
         """Invalid tenant ID format fails."""
         assignments = [
-            {"document_id": "KB-001", "ownership_type": "tenant_specific", "tenant_ids": ["invalid@tenant"],
-             "approval_status": "approved", "approved_by": "operator", "approved_at": "2026-01-01T00:00:00Z"},
+            {
+                "document_id": "KB-001",
+                "ownership_type": "tenant_specific",
+                "tenant_ids": ["invalid@tenant"],
+                "approval_status": "approved",
+                "approved_by": "operator",
+                "approved_at": "2026-01-01T00:00:00Z",
+            },
         ]
         kb_root = _create_test_kb(tmp_path)
         manifest_path = _create_manifest_with_assignments(tmp_path, assignments)
@@ -633,18 +696,20 @@ class TestManifestValidation:
         kb_root = _create_test_kb(tmp_path)
         docs = inventory_source_documents(kb_root)
 
-        entries = [ManifestEntry(
-            document_id=docs[0].document_id,
-            source_path=docs[0].source_path,
-            source_sha256=docs[0].source_sha256,
-            ownership_type="invalid_type",
-            tenant_ids=[],
-            approval_status="pending",
-            approved_by=None,
-            approved_at=None,
-            authorization_reference=None,
-            review_notes="",
-        )]
+        entries = [
+            ManifestEntry(
+                document_id=docs[0].document_id,
+                source_path=docs[0].source_path,
+                source_sha256=docs[0].source_sha256,
+                ownership_type="invalid_type",
+                tenant_ids=[],
+                approval_status="pending",
+                approved_by=None,
+                approved_at=None,
+                authorization_reference=None,
+                review_notes="",
+            )
+        ]
 
         manifest = OwnershipManifest(
             manifest_version=MANIFEST_VERSION,
@@ -686,18 +751,20 @@ class TestManifestValidation:
         kb_root = _create_test_kb(tmp_path)
         docs = inventory_source_documents(kb_root)
 
-        entries = [ManifestEntry(
-            document_id=docs[0].document_id,
-            source_path="../../../etc/passwd",
-            source_sha256=docs[0].source_sha256,
-            ownership_type="unassigned",
-            tenant_ids=[],
-            approval_status="pending",
-            approved_by=None,
-            approved_at=None,
-            authorization_reference=None,
-            review_notes="",
-        )]
+        entries = [
+            ManifestEntry(
+                document_id=docs[0].document_id,
+                source_path="../../../etc/passwd",
+                source_sha256=docs[0].source_sha256,
+                ownership_type="unassigned",
+                tenant_ids=[],
+                approval_status="pending",
+                approved_by=None,
+                approved_at=None,
+                authorization_reference=None,
+                review_notes="",
+            )
+        ]
 
         manifest = OwnershipManifest(
             manifest_version=MANIFEST_VERSION,
@@ -723,7 +790,7 @@ class TestManifestValidation:
         (outside / "secret.txt").write_text("secret")
         (kb_root / "link.md").symlink_to(outside / "secret.txt")
 
-        docs = inventory_source_documents(kb_root)
+        inventory_source_documents(kb_root)
         # The symlink will be followed and hash computed, but source_path will be link.md
         # This is acceptable - the hash matches the target content
         # But if manifest references the outside path directly, it fails
@@ -733,18 +800,20 @@ class TestManifestValidation:
         kb_root = _create_test_kb(tmp_path)
         docs = inventory_source_documents(kb_root)
 
-        entries = [ManifestEntry(
-            document_id=docs[0].document_id,
-            source_path=str(tmp_path / "outside" / "secret.txt"),
-            source_sha256=docs[0].source_sha256,
-            ownership_type="unassigned",
-            tenant_ids=[],
-            approval_status="pending",
-            approved_by=None,
-            approved_at=None,
-            authorization_reference=None,
-            review_notes="",
-        )]
+        entries = [
+            ManifestEntry(
+                document_id=docs[0].document_id,
+                source_path=str(tmp_path / "outside" / "secret.txt"),
+                source_sha256=docs[0].source_sha256,
+                ownership_type="unassigned",
+                tenant_ids=[],
+                approval_status="pending",
+                approved_by=None,
+                approved_at=None,
+                authorization_reference=None,
+                review_notes="",
+            )
+        ]
 
         manifest = OwnershipManifest(
             manifest_version=MANIFEST_VERSION,
@@ -773,18 +842,20 @@ class TestManifestValidation:
         docs = inventory_source_documents(kb_root)
 
         # Create manifest with invalid field
-        entries = [ManifestEntry(
-            document_id=docs[0].document_id,
-            source_path=docs[0].source_path,
-            source_sha256=docs[0].source_sha256,
-            ownership_type="unassigned",
-            tenant_ids=[],
-            approval_status="pending",
-            approved_by=None,
-            approved_at=None,
-            authorization_reference=None,
-            review_notes="",
-        )]
+        entries = [
+            ManifestEntry(
+                document_id=docs[0].document_id,
+                source_path=docs[0].source_path,
+                source_sha256=docs[0].source_sha256,
+                ownership_type="unassigned",
+                tenant_ids=[],
+                approval_status="pending",
+                approved_by=None,
+                approved_at=None,
+                authorization_reference=None,
+                review_notes="",
+            )
+        ]
 
         manifest = OwnershipManifest(
             manifest_version=MANIFEST_VERSION,
@@ -825,10 +896,20 @@ class TestReindexEligibility:
     def test_eligibility_returns_only_approved(self, tmp_path: Path) -> None:
         """Eligibility returns only explicitly approved assignments."""
         assignments = [
-            {"document_id": "KB-001", "ownership_type": "tenant_specific", "tenant_ids": ["tenant-a"],
-             "approval_status": "approved", "approved_by": "op", "approved_at": "2026-01-01T00:00:00Z"},
-            {"document_id": "KB-002", "ownership_type": "tenant_specific", "tenant_ids": ["tenant-b"],
-             "approval_status": "pending"},
+            {
+                "document_id": "KB-001",
+                "ownership_type": "tenant_specific",
+                "tenant_ids": ["tenant-a"],
+                "approval_status": "approved",
+                "approved_by": "op",
+                "approved_at": "2026-01-01T00:00:00Z",
+            },
+            {
+                "document_id": "KB-002",
+                "ownership_type": "tenant_specific",
+                "tenant_ids": ["tenant-b"],
+                "approval_status": "pending",
+            },
         ]
         kb_root = _create_test_kb(tmp_path)
         manifest_path = _create_manifest_with_assignments(tmp_path, assignments)
@@ -843,9 +924,15 @@ class TestReindexEligibility:
     def test_shared_approved_generates_distinct_per_tenant(self, tmp_path: Path) -> None:
         """Shared approved documents generate distinct per-tenant eligibility records."""
         assignments = [
-            {"document_id": "KB-001", "ownership_type": "explicitly_shared", "tenant_ids": ["tenant-a", "tenant-b"],
-             "approval_status": "approved", "approved_by": "op", "approved_at": "2026-01-01T00:00:00Z",
-             "authorization_reference": "ref-123"},
+            {
+                "document_id": "KB-001",
+                "ownership_type": "explicitly_shared",
+                "tenant_ids": ["tenant-a", "tenant-b"],
+                "approval_status": "approved",
+                "approved_by": "op",
+                "approved_at": "2026-01-01T00:00:00Z",
+                "authorization_reference": "ref-123",
+            },
         ]
         kb_root = _create_test_kb(tmp_path)
         manifest_path = _create_manifest_with_assignments(tmp_path, assignments)
@@ -872,8 +959,12 @@ class TestReindexEligibility:
     def test_pending_not_eligible(self, tmp_path: Path) -> None:
         """Pending approval documents are not eligible."""
         assignments = [
-            {"document_id": "KB-001", "ownership_type": "tenant_specific", "tenant_ids": ["tenant-a"],
-             "approval_status": "pending"},
+            {
+                "document_id": "KB-001",
+                "ownership_type": "tenant_specific",
+                "tenant_ids": ["tenant-a"],
+                "approval_status": "pending",
+            },
         ]
         kb_root = _create_test_kb(tmp_path)
         manifest_path = _create_manifest_with_assignments(tmp_path, assignments)
@@ -885,8 +976,14 @@ class TestReindexEligibility:
     def test_invalid_tenant_not_eligible(self, tmp_path: Path) -> None:
         """Invalid tenant makes assignment ineligible."""
         assignments = [
-            {"document_id": "KB-001", "ownership_type": "tenant_specific", "tenant_ids": ["invalid@tenant"],
-             "approval_status": "approved", "approved_by": "op", "approved_at": "2026-01-01T00:00:00Z"},
+            {
+                "document_id": "KB-001",
+                "ownership_type": "tenant_specific",
+                "tenant_ids": ["invalid@tenant"],
+                "approval_status": "approved",
+                "approved_by": "op",
+                "approved_at": "2026-01-01T00:00:00Z",
+            },
         ]
         kb_root = _create_test_kb(tmp_path)
         manifest_path = _create_manifest_with_assignments(tmp_path, assignments)
@@ -899,8 +996,14 @@ class TestReindexEligibility:
     def test_inactive_tenant_not_eligible(self, tmp_path: Path) -> None:
         """Inactive tenant makes assignment ineligible."""
         assignments = [
-            {"document_id": "KB-001", "ownership_type": "tenant_specific", "tenant_ids": ["tenant-inactive"],
-             "approval_status": "approved", "approved_by": "op", "approved_at": "2026-01-01T00:00:00Z"},
+            {
+                "document_id": "KB-001",
+                "ownership_type": "tenant_specific",
+                "tenant_ids": ["tenant-inactive"],
+                "approval_status": "approved",
+                "approved_by": "op",
+                "approved_at": "2026-01-01T00:00:00Z",
+            },
         ]
         kb_root = _create_test_kb(tmp_path)
         manifest_path = _create_manifest_with_assignments(tmp_path, assignments)
@@ -923,10 +1026,10 @@ class TestSecurityRestrictions:
         """No ChromaDB write occurs during manifest operations."""
         kb_root = _create_test_kb(tmp_path)
         docs = inventory_source_documents(kb_root)
-        manifest = generate_manifest(docs)
+        generate_manifest(docs)
 
         # Verify no chromadb directory was created
-        chroma_dir = REPO_ROOT / "chroma"
+        REPO_ROOT / "chroma"
         # Should not have been created by our operations
 
     def test_production_retrieval_gate_disabled(self, tmp_path: Path) -> None:

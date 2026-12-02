@@ -12,64 +12,53 @@ Full synthetic workflow using isolated temporary storage:
 NO persistent production data is accessed.
 """
 
+# ruff: noqa: E402
+
 from __future__ import annotations
 
 import json
-import shutil
 import sqlite3
-import tempfile
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
 
 import chromadb
 import numpy as np
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-import sys
+
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from scripts.quarantine_legacy import (
-    run_inventory,
-    run_quarantine_copy,
-    run_source_purge,
-    run_rollback,
-    verify_security_restrictions,
-    InventoryReport,
-    QuarantineResult,
-    PurgeResult,
-)
+from backend.app.embeddings import EXPECTED_DIMENSION
+from backend.app.incidents.database import ApplicationDatabase
+from backend.app.retrieval_scope import PRODUCTION_ISOLATION_GATE
+from backend.app.storage.migrations import run_migration
+from backend.app.tenant_namespace import local_id_of
+from backend.app.vectorstore import ChromaVectorStore
 from scripts.prepare_legacy_manifest import (
     MANIFEST_VERSION,
-    SourceDocument,
     ManifestEntry,
     OwnershipManifest,
-    inventory_source_documents,
-    generate_manifest,
-    validate_manifest,
-    get_reindex_eligibility,
-    _compute_sha256,
     asdict,
+    inventory_source_documents,
+)
+from scripts.quarantine_legacy import (
+    InventoryReport,
+    QuarantineResult,
+    run_inventory,
+    run_quarantine_copy,
+    run_rollback,
+    run_source_purge,
+    verify_security_restrictions,
 )
 from scripts.reindex_legacy_knowledge import (
     NO_APPROVED_DOCUMENTS,
+    _validate_database_migration,
     run_dry_run,
     run_execute,
-    _verify_production_isolation,
-    _verify_tenant_retrieval_disabled,
-    _validate_database_migration,
 )
-from backend.app.indexing import index_knowledge_base
-from backend.app.indexing.tenant_preflight import IndexingTenantError, verify_indexing_target
-from backend.app.vectorstore import ChromaVectorStore
-from backend.app.embeddings import EXPECTED_DIMENSION
-from backend.app.retrieval_scope import PRODUCTION_ISOLATION_GATE
-from backend.app.incidents.database import ApplicationDatabase
-from backend.app.storage.migrations import run_migration
-from backend.app.tenant_namespace import NAMESPACE_SEPARATOR, namespace_id, local_id_of
-from tests.ai_fakes import StubEmbeddingModel
 
 pytestmark = pytest.mark.filterwarnings("ignore::DeprecationWarning")
 
@@ -86,12 +75,16 @@ def _create_test_db(tmp_path: Path) -> Path:
     run_migration(db_path)
     conn = sqlite3.connect(str(db_path))
     conn.execute("PRAGMA foreign_keys = ON")
-    conn.execute("INSERT INTO tenants (id, status, created_at) VALUES (?, ?, ?)",
-                 (TENANT_A, "active", NOW))
-    conn.execute("INSERT INTO tenants (id, status, created_at) VALUES (?, ?, ?)",
-                 (TENANT_B, "active", NOW))
-    conn.execute("INSERT INTO tenants (id, status, created_at) VALUES (?, ?, ?)",
-                 (TENANT_INACTIVE, "suspended", NOW))
+    conn.execute(
+        "INSERT INTO tenants (id, status, created_at) VALUES (?, ?, ?)", (TENANT_A, "active", NOW)
+    )
+    conn.execute(
+        "INSERT INTO tenants (id, status, created_at) VALUES (?, ?, ?)", (TENANT_B, "active", NOW)
+    )
+    conn.execute(
+        "INSERT INTO tenants (id, status, created_at) VALUES (?, ?, ?)",
+        (TENANT_INACTIVE, "suspended", NOW),
+    )
     conn.commit()
     conn.close()
     return db_path
@@ -182,36 +175,38 @@ def _create_chroma_with_legacy(tmp_path: Path) -> Path:
     for i in range(50):  # 50 legacy token chunks
         doc_idx = i % 3
         chunk_idx = i // 3
-        doc_id = f"KB-{doc_idx+1:03d}"
+        doc_id = f"KB-{doc_idx + 1:03d}"
         chunk_id = f"{doc_id}::chunk::{chunk_idx:04d}"
         token_id = f"{chunk_id}::tok::{i % 2:04d}"
 
         legacy_ids.append(token_id)
         legacy_docs.append(f"Legacy content for {token_id}")
-        legacy_metas.append({
-            "source_path": f"{doc_id}-test-document.md",
-            "source_parent_chunk_id": chunk_id,
-            "source_doc_id": doc_id,
-            "source_token_chunk_id": token_id,
-            "doc_id": doc_id,
-            "parent_chunk_id": chunk_id,
-            "token_chunk_id": token_id,
-            "parent_chunk_index": chunk_idx,
-            "token_count": 100,
-            "token_overlap": 32,
-            "max_tokens": 240,
-            "tokenizer_name": "sentence-transformers/all-MiniLM-L6-v2",
-            "tokenizer_revision": "1110a243fdf4706b3f48f1d95db1a4f5529b4d41",
-            "category": "test",
-            "component": "Test",
-            "severity": "high",
-            "tags": '["test"]',
-            "source_type": "synthetic",
-            "applies_to": "Test >= 1.0",
-            "last_updated": "2026-01-01",
-            "related_documents": '[]',
-            "title": f"Test Document {doc_idx+1}",
-        })
+        legacy_metas.append(
+            {
+                "source_path": f"{doc_id}-test-document.md",
+                "source_parent_chunk_id": chunk_id,
+                "source_doc_id": doc_id,
+                "source_token_chunk_id": token_id,
+                "doc_id": doc_id,
+                "parent_chunk_id": chunk_id,
+                "token_chunk_id": token_id,
+                "parent_chunk_index": chunk_idx,
+                "token_count": 100,
+                "token_overlap": 32,
+                "max_tokens": 240,
+                "tokenizer_name": "sentence-transformers/all-MiniLM-L6-v2",
+                "tokenizer_revision": "1110a243fdf4706b3f48f1d95db1a4f5529b4d41",
+                "category": "test",
+                "component": "Test",
+                "severity": "high",
+                "tags": '["test"]',
+                "source_type": "synthetic",
+                "applies_to": "Test >= 1.0",
+                "last_updated": "2026-01-01",
+                "related_documents": "[]",
+                "title": f"Test Document {doc_idx + 1}",
+            }
+        )
         # Deterministic fake embedding
         vec = rng.standard_normal(EXPECTED_DIMENSION).astype(np.float32)
         vec = vec / np.linalg.norm(vec)
@@ -235,46 +230,52 @@ def _create_approved_manifest(tmp_path: Path, kb_root: Path) -> Path:
     for doc in docs:
         if doc.document_id == "KB-001":
             # Approved for Tenant A
-            entries.append(ManifestEntry(
-                document_id=doc.document_id,
-                source_path=doc.source_path,
-                source_sha256=doc.source_sha256,
-                ownership_type="tenant_specific",
-                tenant_ids=[TENANT_A],
-                approval_status="approved",
-                approved_by="test-operator",
-                approved_at=NOW,
-                authorization_reference="AUTH-001",
-                review_notes="Approved for Tenant A",
-            ))
+            entries.append(
+                ManifestEntry(
+                    document_id=doc.document_id,
+                    source_path=doc.source_path,
+                    source_sha256=doc.source_sha256,
+                    ownership_type="tenant_specific",
+                    tenant_ids=[TENANT_A],
+                    approval_status="approved",
+                    approved_by="test-operator",
+                    approved_at=NOW,
+                    authorization_reference="AUTH-001",
+                    review_notes="Approved for Tenant A",
+                )
+            )
         elif doc.document_id == "KB-002":
             # Explicitly shared between Tenant A and B
-            entries.append(ManifestEntry(
-                document_id=doc.document_id,
-                source_path=doc.source_path,
-                source_sha256=doc.source_sha256,
-                ownership_type="explicitly_shared",
-                tenant_ids=[TENANT_A, TENANT_B],
-                approval_status="approved",
-                approved_by="test-operator",
-                approved_at=NOW,
-                authorization_reference="AUTH-002",
-                review_notes="Shared between A and B",
-            ))
+            entries.append(
+                ManifestEntry(
+                    document_id=doc.document_id,
+                    source_path=doc.source_path,
+                    source_sha256=doc.source_sha256,
+                    ownership_type="explicitly_shared",
+                    tenant_ids=[TENANT_A, TENANT_B],
+                    approval_status="approved",
+                    approved_by="test-operator",
+                    approved_at=NOW,
+                    authorization_reference="AUTH-002",
+                    review_notes="Shared between A and B",
+                )
+            )
         else:
             # KB-003 remains unassigned
-            entries.append(ManifestEntry(
-                document_id=doc.document_id,
-                source_path=doc.source_path,
-                source_sha256=doc.source_sha256,
-                ownership_type="unassigned",
-                tenant_ids=[],
-                approval_status="pending",
-                approved_by=None,
-                approved_at=None,
-                authorization_reference=None,
-                review_notes="Awaiting human review.",
-            ))
+            entries.append(
+                ManifestEntry(
+                    document_id=doc.document_id,
+                    source_path=doc.source_path,
+                    source_sha256=doc.source_sha256,
+                    ownership_type="unassigned",
+                    tenant_ids=[],
+                    approval_status="pending",
+                    approved_by=None,
+                    approved_at=None,
+                    authorization_reference=None,
+                    review_notes="Awaiting human review.",
+                )
+            )
 
     manifest = OwnershipManifest(
         manifest_version=MANIFEST_VERSION,
@@ -368,31 +369,35 @@ class TestSandboxIntegrationRehearsal:
         entries = []
         for doc in docs:
             if doc.document_id == "KB-001":
-                entries.append(ManifestEntry(
-                    document_id=doc.document_id,
-                    source_path=doc.source_path,
-                    source_sha256=doc.source_sha256,
-                    ownership_type="tenant_specific",
-                    tenant_ids=[TENANT_A],
-                    approval_status="approved",
-                    approved_by="test",
-                    approved_at=NOW,
-                    authorization_reference=None,
-                    review_notes="",
-                ))
+                entries.append(
+                    ManifestEntry(
+                        document_id=doc.document_id,
+                        source_path=doc.source_path,
+                        source_sha256=doc.source_sha256,
+                        ownership_type="tenant_specific",
+                        tenant_ids=[TENANT_A],
+                        approval_status="approved",
+                        approved_by="test",
+                        approved_at=NOW,
+                        authorization_reference=None,
+                        review_notes="",
+                    )
+                )
             else:
-                entries.append(ManifestEntry(
-                    document_id=doc.document_id,
-                    source_path=doc.source_path,
-                    source_sha256=doc.source_sha256,
-                    ownership_type="unassigned",
-                    tenant_ids=[],
-                    approval_status="pending",
-                    approved_by=None,
-                    approved_at=None,
-                    authorization_reference=None,
-                    review_notes="",
-                ))
+                entries.append(
+                    ManifestEntry(
+                        document_id=doc.document_id,
+                        source_path=doc.source_path,
+                        source_sha256=doc.source_sha256,
+                        ownership_type="unassigned",
+                        tenant_ids=[],
+                        approval_status="pending",
+                        approved_by=None,
+                        approved_at=None,
+                        authorization_reference=None,
+                        review_notes="",
+                    )
+                )
 
         manifest = OwnershipManifest(
             manifest_version=MANIFEST_VERSION,
@@ -425,31 +430,35 @@ class TestSandboxIntegrationRehearsal:
         entries = []
         for doc in docs:
             if doc.document_id == "KB-002":
-                entries.append(ManifestEntry(
-                    document_id=doc.document_id,
-                    source_path=doc.source_path,
-                    source_sha256=doc.source_sha256,
-                    ownership_type="explicitly_shared",
-                    tenant_ids=[TENANT_A, TENANT_B],
-                    approval_status="approved",
-                    approved_by="test",
-                    approved_at=NOW,
-                    authorization_reference="AUTH-002",
-                    review_notes="",
-                ))
+                entries.append(
+                    ManifestEntry(
+                        document_id=doc.document_id,
+                        source_path=doc.source_path,
+                        source_sha256=doc.source_sha256,
+                        ownership_type="explicitly_shared",
+                        tenant_ids=[TENANT_A, TENANT_B],
+                        approval_status="approved",
+                        approved_by="test",
+                        approved_at=NOW,
+                        authorization_reference="AUTH-002",
+                        review_notes="",
+                    )
+                )
             else:
-                entries.append(ManifestEntry(
-                    document_id=doc.document_id,
-                    source_path=doc.source_path,
-                    source_sha256=doc.source_sha256,
-                    ownership_type="unassigned",
-                    tenant_ids=[],
-                    approval_status="pending",
-                    approved_by=None,
-                    approved_at=None,
-                    authorization_reference=None,
-                    review_notes="",
-                ))
+                entries.append(
+                    ManifestEntry(
+                        document_id=doc.document_id,
+                        source_path=doc.source_path,
+                        source_sha256=doc.source_sha256,
+                        ownership_type="unassigned",
+                        tenant_ids=[],
+                        approval_status="pending",
+                        approved_by=None,
+                        approved_at=None,
+                        authorization_reference=None,
+                        review_notes="",
+                    )
+                )
 
         manifest = OwnershipManifest(
             manifest_version=MANIFEST_VERSION,
@@ -467,7 +476,9 @@ class TestSandboxIntegrationRehearsal:
         assert report.failed_assignments == 0
 
         # Verify both tenants have separate namespaced records
-        store = ChromaVectorStore(persist_directory=chroma_path, expected_dimension=EXPECTED_DIMENSION)
+        store = ChromaVectorStore(
+            persist_directory=chroma_path, expected_dimension=EXPECTED_DIMENSION
+        )
         try:
             records_a = store.get_tenant(TENANT_A, include=[])
             records_b = store.get_tenant(TENANT_B, include=[])
@@ -527,18 +538,20 @@ class TestSandboxIntegrationRehearsal:
         ]
         for doc in docs:
             if doc.document_id not in ("KB-001", "KB-002"):
-                entries.append(ManifestEntry(
-                    document_id=doc.document_id,
-                    source_path=doc.source_path,
-                    source_sha256=doc.source_sha256,
-                    ownership_type="unassigned",
-                    tenant_ids=[],
-                    approval_status="pending",
-                    approved_by=None,
-                    approved_at=None,
-                    authorization_reference=None,
-                    review_notes="",
-                ))
+                entries.append(
+                    ManifestEntry(
+                        document_id=doc.document_id,
+                        source_path=doc.source_path,
+                        source_sha256=doc.source_sha256,
+                        ownership_type="unassigned",
+                        tenant_ids=[],
+                        approval_status="pending",
+                        approved_by=None,
+                        approved_at=None,
+                        authorization_reference=None,
+                        review_notes="",
+                    )
+                )
 
         manifest = OwnershipManifest(
             manifest_version=MANIFEST_VERSION,
@@ -555,7 +568,9 @@ class TestSandboxIntegrationRehearsal:
         assert report.successful_assignments == 2
 
         # Verify isolation
-        store = ChromaVectorStore(persist_directory=chroma_path, expected_dimension=EXPECTED_DIMENSION)
+        store = ChromaVectorStore(
+            persist_directory=chroma_path, expected_dimension=EXPECTED_DIMENSION
+        )
         try:
             records_a = store.get_tenant(TENANT_A, include=["metadatas", "documents"])
             records_b = store.get_tenant(TENANT_B, include=["metadatas", "documents"])
@@ -613,31 +628,35 @@ class TestSandboxIntegrationRehearsal:
         entries = []
         for doc in docs:
             if doc.document_id == "KB-001":
-                entries.append(ManifestEntry(
-                    document_id=doc.document_id,
-                    source_path=doc.source_path,
-                    source_sha256=doc.source_sha256,
-                    ownership_type="tenant_specific",
-                    tenant_ids=[TENANT_A],
-                    approval_status="approved",
-                    approved_by="test",
-                    approved_at=NOW,
-                    authorization_reference=None,
-                    review_notes="",
-                ))
+                entries.append(
+                    ManifestEntry(
+                        document_id=doc.document_id,
+                        source_path=doc.source_path,
+                        source_sha256=doc.source_sha256,
+                        ownership_type="tenant_specific",
+                        tenant_ids=[TENANT_A],
+                        approval_status="approved",
+                        approved_by="test",
+                        approved_at=NOW,
+                        authorization_reference=None,
+                        review_notes="",
+                    )
+                )
             else:
-                entries.append(ManifestEntry(
-                    document_id=doc.document_id,
-                    source_path=doc.source_path,
-                    source_sha256=doc.source_sha256,
-                    ownership_type="unassigned",
-                    tenant_ids=[],
-                    approval_status="pending",
-                    approved_by=None,
-                    approved_at=None,
-                    authorization_reference=None,
-                    review_notes="",
-                ))
+                entries.append(
+                    ManifestEntry(
+                        document_id=doc.document_id,
+                        source_path=doc.source_path,
+                        source_sha256=doc.source_sha256,
+                        ownership_type="unassigned",
+                        tenant_ids=[],
+                        approval_status="pending",
+                        approved_by=None,
+                        approved_at=None,
+                        authorization_reference=None,
+                        review_notes="",
+                    )
+                )
 
         manifest = OwnershipManifest(
             manifest_version=MANIFEST_VERSION,
@@ -659,7 +678,9 @@ class TestSandboxIntegrationRehearsal:
         assert report2.successful_assignments == 1
 
         # Verify record count didn't double
-        store = ChromaVectorStore(persist_directory=chroma_path, expected_dimension=EXPECTED_DIMENSION)
+        store = ChromaVectorStore(
+            persist_directory=chroma_path, expected_dimension=EXPECTED_DIMENSION
+        )
         try:
             records = store.get_tenant(TENANT_A, include=[])
             ids = records.get("ids") or []
@@ -710,25 +731,33 @@ class TestSandboxIntegrationRehearsal:
         client = chromadb.PersistentClient(path=str(chroma_path))
         source_collection = client.get_collection("opspilot_embeddings")
         quarantine_collection = client.get_collection("opspilot_embeddings_quarantine")
-        
+
         source_all = source_collection.get(include=["documents", "metadatas", "embeddings"])
         q_all = quarantine_collection.get(include=["documents", "metadatas", "embeddings"])
-        
+
         source_ids = source_all.get("ids", [])
         q_ids = q_all.get("ids", [])
-        
+
         assert sorted(source_ids) == sorted(q_ids)
-        
-        source_has_emb = "embeddings" in source_all and source_all["embeddings"] is not None and len(source_all["embeddings"]) > 0
-        q_has_emb = "embeddings" in q_all and q_all["embeddings"] is not None and len(q_all["embeddings"]) > 0
-        
+
+        source_has_emb = (
+            "embeddings" in source_all
+            and source_all["embeddings"] is not None
+            and len(source_all["embeddings"]) > 0
+        )
+        q_has_emb = (
+            "embeddings" in q_all
+            and q_all["embeddings"] is not None
+            and len(q_all["embeddings"]) > 0
+        )
+
         for rid in source_ids:
             s_idx = source_ids.index(rid)
             q_idx = q_ids.index(rid)
-            
+
             assert source_all["documents"][s_idx] == q_all["documents"][q_idx]
             assert source_all["metadatas"][s_idx] == q_all["metadatas"][q_idx]
-            
+
             if source_has_emb and q_has_emb:
                 s_emb = source_all["embeddings"][s_idx]
                 q_emb = q_all["embeddings"][q_idx]
@@ -748,31 +777,35 @@ class TestSandboxIntegrationRehearsal:
         entries = []
         for doc in docs:
             if doc.document_id == "KB-001":
-                entries.append(ManifestEntry(
-                    document_id=doc.document_id,
-                    source_path=doc.source_path,
-                    source_sha256=doc.source_sha256,
-                    ownership_type="tenant_specific",
-                    tenant_ids=[TENANT_A],
-                    approval_status="approved",
-                    approved_by="test",
-                    approved_at=NOW,
-                    authorization_reference=None,
-                    review_notes="",
-                ))
+                entries.append(
+                    ManifestEntry(
+                        document_id=doc.document_id,
+                        source_path=doc.source_path,
+                        source_sha256=doc.source_sha256,
+                        ownership_type="tenant_specific",
+                        tenant_ids=[TENANT_A],
+                        approval_status="approved",
+                        approved_by="test",
+                        approved_at=NOW,
+                        authorization_reference=None,
+                        review_notes="",
+                    )
+                )
             else:
-                entries.append(ManifestEntry(
-                    document_id=doc.document_id,
-                    source_path=doc.source_path,
-                    source_sha256=doc.source_sha256,
-                    ownership_type="unassigned",
-                    tenant_ids=[],
-                    approval_status="pending",
-                    approved_by=None,
-                    approved_at=None,
-                    authorization_reference=None,
-                    review_notes="",
-                ))
+                entries.append(
+                    ManifestEntry(
+                        document_id=doc.document_id,
+                        source_path=doc.source_path,
+                        source_sha256=doc.source_sha256,
+                        ownership_type="unassigned",
+                        tenant_ids=[],
+                        approval_status="pending",
+                        approved_by=None,
+                        approved_at=None,
+                        authorization_reference=None,
+                        review_notes="",
+                    )
+                )
 
         manifest = OwnershipManifest(
             manifest_version=MANIFEST_VERSION,
@@ -809,31 +842,35 @@ class TestSandboxIntegrationRehearsal:
         entries = []
         for doc in docs:
             if doc.document_id == "KB-001":
-                entries.append(ManifestEntry(
-                    document_id=doc.document_id,
-                    source_path=doc.source_path,
-                    source_sha256=doc.source_sha256,
-                    ownership_type="tenant_specific",
-                    tenant_ids=[TENANT_INACTIVE],
-                    approval_status="approved",
-                    approved_by="test",
-                    approved_at=NOW,
-                    authorization_reference=None,
-                    review_notes="",
-                ))
+                entries.append(
+                    ManifestEntry(
+                        document_id=doc.document_id,
+                        source_path=doc.source_path,
+                        source_sha256=doc.source_sha256,
+                        ownership_type="tenant_specific",
+                        tenant_ids=[TENANT_INACTIVE],
+                        approval_status="approved",
+                        approved_by="test",
+                        approved_at=NOW,
+                        authorization_reference=None,
+                        review_notes="",
+                    )
+                )
             else:
-                entries.append(ManifestEntry(
-                    document_id=doc.document_id,
-                    source_path=doc.source_path,
-                    source_sha256=doc.source_sha256,
-                    ownership_type="unassigned",
-                    tenant_ids=[],
-                    approval_status="pending",
-                    approved_by=None,
-                    approved_at=None,
-                    authorization_reference=None,
-                    review_notes="",
-                ))
+                entries.append(
+                    ManifestEntry(
+                        document_id=doc.document_id,
+                        source_path=doc.source_path,
+                        source_sha256=doc.source_sha256,
+                        ownership_type="unassigned",
+                        tenant_ids=[],
+                        approval_status="pending",
+                        approved_by=None,
+                        approved_at=None,
+                        authorization_reference=None,
+                        review_notes="",
+                    )
+                )
 
         manifest = OwnershipManifest(
             manifest_version=MANIFEST_VERSION,
@@ -867,31 +904,35 @@ class TestSandboxIntegrationRehearsal:
         entries = []
         for doc in docs:
             if doc.document_id == "KB-001":
-                entries.append(ManifestEntry(
-                    document_id=doc.document_id,
-                    source_path=doc.source_path,
-                    source_sha256=doc.source_sha256,
-                    ownership_type="tenant_specific",
-                    tenant_ids=[TENANT_A],
-                    approval_status="approved",
-                    approved_by="test",
-                    approved_at=NOW,
-                    authorization_reference=None,
-                    review_notes="",
-                ))
+                entries.append(
+                    ManifestEntry(
+                        document_id=doc.document_id,
+                        source_path=doc.source_path,
+                        source_sha256=doc.source_sha256,
+                        ownership_type="tenant_specific",
+                        tenant_ids=[TENANT_A],
+                        approval_status="approved",
+                        approved_by="test",
+                        approved_at=NOW,
+                        authorization_reference=None,
+                        review_notes="",
+                    )
+                )
             else:
-                entries.append(ManifestEntry(
-                    document_id=doc.document_id,
-                    source_path=doc.source_path,
-                    source_sha256=doc.source_sha256,
-                    ownership_type="unassigned",
-                    tenant_ids=[],
-                    approval_status="pending",
-                    approved_by=None,
-                    approved_at=None,
-                    authorization_reference=None,
-                    review_notes="",
-                ))
+                entries.append(
+                    ManifestEntry(
+                        document_id=doc.document_id,
+                        source_path=doc.source_path,
+                        source_sha256=doc.source_sha256,
+                        ownership_type="unassigned",
+                        tenant_ids=[],
+                        approval_status="pending",
+                        approved_by=None,
+                        approved_at=None,
+                        authorization_reference=None,
+                        review_notes="",
+                    )
+                )
 
         manifest = OwnershipManifest(
             manifest_version=MANIFEST_VERSION,
@@ -919,31 +960,35 @@ class TestSandboxIntegrationRehearsal:
         entries = []
         for doc in docs:
             if doc.document_id == "KB-001":
-                entries.append(ManifestEntry(
-                    document_id=doc.document_id,
-                    source_path=doc.source_path,
-                    source_sha256=doc.source_sha256,
-                    ownership_type="tenant_specific",
-                    tenant_ids=[TENANT_A],
-                    approval_status="approved",
-                    approved_by="test",
-                    approved_at=NOW,
-                    authorization_reference=None,
-                    review_notes="",
-                ))
+                entries.append(
+                    ManifestEntry(
+                        document_id=doc.document_id,
+                        source_path=doc.source_path,
+                        source_sha256=doc.source_sha256,
+                        ownership_type="tenant_specific",
+                        tenant_ids=[TENANT_A],
+                        approval_status="approved",
+                        approved_by="test",
+                        approved_at=NOW,
+                        authorization_reference=None,
+                        review_notes="",
+                    )
+                )
             else:
-                entries.append(ManifestEntry(
-                    document_id=doc.document_id,
-                    source_path=doc.source_path,
-                    source_sha256=doc.source_sha256,
-                    ownership_type="unassigned",
-                    tenant_ids=[],
-                    approval_status="pending",
-                    approved_by=None,
-                    approved_at=None,
-                    authorization_reference=None,
-                    review_notes="",
-                ))
+                entries.append(
+                    ManifestEntry(
+                        document_id=doc.document_id,
+                        source_path=doc.source_path,
+                        source_sha256=doc.source_sha256,
+                        ownership_type="unassigned",
+                        tenant_ids=[],
+                        approval_status="pending",
+                        approved_by=None,
+                        approved_at=None,
+                        authorization_reference=None,
+                        review_notes="",
+                    )
+                )
 
         manifest = OwnershipManifest(
             manifest_version=MANIFEST_VERSION,
@@ -956,12 +1001,14 @@ class TestSandboxIntegrationRehearsal:
         with open(manifest_path, "w") as f:
             json.dump(asdict(manifest), f, indent=2)
 
-        report = run_execute(manifest_path, kb_root, db_path, chroma_path)
+        run_execute(manifest_path, kb_root, db_path, chroma_path)
         # Verify actual production isolation gate state
         from backend.app.retrieval_scope import PRODUCTION_ISOLATION_GATE
+
         assert PRODUCTION_ISOLATION_GATE.enabled is False
         # Verify tenant retrieval is disabled
         import sqlite3
+
         conn = sqlite3.connect(str(db_path))
         conn.row_factory = sqlite3.Row
         rows = conn.execute(
@@ -1007,18 +1054,20 @@ class TestSandboxIntegrationRehearsal:
         ]
         for doc in docs:
             if doc.document_id not in ("KB-001", "KB-002"):
-                entries.append(ManifestEntry(
-                    document_id=doc.document_id,
-                    source_path=doc.source_path,
-                    source_sha256=doc.source_sha256,
-                    ownership_type="unassigned",
-                    tenant_ids=[],
-                    approval_status="pending",
-                    approved_by=None,
-                    approved_at=None,
-                    authorization_reference=None,
-                    review_notes="",
-                ))
+                entries.append(
+                    ManifestEntry(
+                        document_id=doc.document_id,
+                        source_path=doc.source_path,
+                        source_sha256=doc.source_sha256,
+                        ownership_type="unassigned",
+                        tenant_ids=[],
+                        approval_status="pending",
+                        approved_by=None,
+                        approved_at=None,
+                        authorization_reference=None,
+                        review_notes="",
+                    )
+                )
 
         manifest = OwnershipManifest(
             manifest_version=MANIFEST_VERSION,
@@ -1035,7 +1084,9 @@ class TestSandboxIntegrationRehearsal:
         assert report.successful_assignments == 2
 
         # Verify tenant isolation in ChromaDB
-        store = ChromaVectorStore(persist_directory=chroma_path, expected_dimension=EXPECTED_DIMENSION)
+        store = ChromaVectorStore(
+            persist_directory=chroma_path, expected_dimension=EXPECTED_DIMENSION
+        )
         try:
             # Get all records for each tenant
             records_a = store.get_tenant(TENANT_A, include=["metadatas"])
@@ -1082,21 +1133,23 @@ class TestSandboxIntegrationRehearsal:
         collection.add(
             ids=[conflict_id],
             documents=["Pre-existing conflict content"],
-            metadatas=[{
-                "tenant_id": TENANT_A,
-                "doc_id": conflict_id,
-                "source_doc_id": "KB-001",
-                "source_path": "KB-001-test-document.md",
-                "title": "Test Document 1",
-                "category": "api-framework",
-                "component": "Test Component",
-                "severity": "high",
-                "tags": '["test", "api"]',
-                "source_type": "synthetic",
-                "applies_to": "Test >= 1.0",
-                "last_updated": "2026-01-01",
-                "related_documents": '["KB-002"]',
-            }],
+            metadatas=[
+                {
+                    "tenant_id": TENANT_A,
+                    "doc_id": conflict_id,
+                    "source_doc_id": "KB-001",
+                    "source_path": "KB-001-test-document.md",
+                    "title": "Test Document 1",
+                    "category": "api-framework",
+                    "component": "Test Component",
+                    "severity": "high",
+                    "tags": '["test", "api"]',
+                    "source_type": "synthetic",
+                    "applies_to": "Test >= 1.0",
+                    "last_updated": "2026-01-01",
+                    "related_documents": '["KB-002"]',
+                }
+            ],
             embeddings=[vec.tolist()],
         )
 
@@ -1105,31 +1158,35 @@ class TestSandboxIntegrationRehearsal:
         entries = []
         for doc in docs:
             if doc.document_id == "KB-001":
-                entries.append(ManifestEntry(
-                    document_id=doc.document_id,
-                    source_path=doc.source_path,
-                    source_sha256=doc.source_sha256,
-                    ownership_type="tenant_specific",
-                    tenant_ids=[TENANT_A],
-                    approval_status="approved",
-                    approved_by="test",
-                    approved_at=NOW,
-                    authorization_reference=None,
-                    review_notes="",
-                ))
+                entries.append(
+                    ManifestEntry(
+                        document_id=doc.document_id,
+                        source_path=doc.source_path,
+                        source_sha256=doc.source_sha256,
+                        ownership_type="tenant_specific",
+                        tenant_ids=[TENANT_A],
+                        approval_status="approved",
+                        approved_by="test",
+                        approved_at=NOW,
+                        authorization_reference=None,
+                        review_notes="",
+                    )
+                )
             else:
-                entries.append(ManifestEntry(
-                    document_id=doc.document_id,
-                    source_path=doc.source_path,
-                    source_sha256=doc.source_sha256,
-                    ownership_type="unassigned",
-                    tenant_ids=[],
-                    approval_status="pending",
-                    approved_by=None,
-                    approved_at=None,
-                    authorization_reference=None,
-                    review_notes="",
-                ))
+                entries.append(
+                    ManifestEntry(
+                        document_id=doc.document_id,
+                        source_path=doc.source_path,
+                        source_sha256=doc.source_sha256,
+                        ownership_type="unassigned",
+                        tenant_ids=[],
+                        approval_status="pending",
+                        approved_by=None,
+                        approved_at=None,
+                        authorization_reference=None,
+                        review_notes="",
+                    )
+                )
 
         manifest = OwnershipManifest(
             manifest_version=MANIFEST_VERSION,
@@ -1160,18 +1217,20 @@ class TestSecurityVerification:
         # Even if frontmatter had tenant_id, manifest wins
         entries = []
         for doc in docs:
-            entries.append(ManifestEntry(
-                document_id=doc.document_id,
-                source_path=doc.source_path,
-                source_sha256=doc.source_sha256,
-                ownership_type="tenant_specific",
-                tenant_ids=[TENANT_A],
-                approval_status="approved",
-                approved_by="test",
-                approved_at=NOW,
-                authorization_reference=None,
-                review_notes="",
-            ))
+            entries.append(
+                ManifestEntry(
+                    document_id=doc.document_id,
+                    source_path=doc.source_path,
+                    source_sha256=doc.source_sha256,
+                    ownership_type="tenant_specific",
+                    tenant_ids=[TENANT_A],
+                    approval_status="approved",
+                    approved_by="test",
+                    approved_at=NOW,
+                    authorization_reference=None,
+                    review_notes="",
+                )
+            )
 
         manifest = OwnershipManifest(
             manifest_version=MANIFEST_VERSION,
@@ -1198,18 +1257,20 @@ class TestSecurityVerification:
         docs = inventory_source_documents(kb_root)
         entries = []
         for doc in docs:
-            entries.append(ManifestEntry(
-                document_id=doc.document_id,
-                source_path=doc.source_path,
-                source_sha256=doc.source_sha256,
-                ownership_type="unassigned",
-                tenant_ids=[],
-                approval_status="pending",
-                approved_by=None,
-                approved_at=None,
-                authorization_reference=None,
-                review_notes="",
-            ))
+            entries.append(
+                ManifestEntry(
+                    document_id=doc.document_id,
+                    source_path=doc.source_path,
+                    source_sha256=doc.source_sha256,
+                    ownership_type="unassigned",
+                    tenant_ids=[],
+                    approval_status="pending",
+                    approved_by=None,
+                    approved_at=None,
+                    authorization_reference=None,
+                    review_notes="",
+                )
+            )
 
         manifest = OwnershipManifest(
             manifest_version=MANIFEST_VERSION,

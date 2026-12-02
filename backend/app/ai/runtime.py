@@ -302,7 +302,7 @@ def assemble_ai_runtime(
         # Per-tenant retrieval settings service.
         settings_service = get_tenant_retrieval_settings_service()
 
-        # Per-tenant readiness gate combining global kill-switch + tenant lifecycle + indexed records + persistent setting.
+        # Combine the global kill-switch, tenant lifecycle, index, and setting.
         readiness_gate = TenantReadinessGate(
             registry=tenant_registry,
             store=store,
@@ -395,9 +395,7 @@ def assemble_ai_runtime(
         embedding_model_id=MODEL_ID,
         embedding_revision=MODEL_REVISION,
         provider_model=str(getattr(provider, "model", "")),
-        provider_name=str(
-            getattr(provider, "provider_name", type(provider).__name__)
-        ),
+        provider_name=str(getattr(provider, "provider_name", type(provider).__name__)),
         tenant_registry=tenant_registry,
         isolation_gate=PRODUCTION_ISOLATION_GATE,
         readiness_gate=readiness_gate,

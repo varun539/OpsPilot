@@ -14,16 +14,16 @@ from conftest import provision_tenant_database
 
 from backend.app.agent import OpsPilotAgent
 from backend.app.agent.checkpointer import SQLiteCheckpointer
-from backend.app.agent.thread_ownership import InMemoryThreadOwnershipResolver
 from backend.app.agent.models import InvestigationPlan
+from backend.app.agent.thread_ownership import InMemoryThreadOwnershipResolver
 from backend.app.auth.models import TenantContext
 from backend.app.incidents import IncidentService
 from backend.app.incidents.exceptions import InvalidStateTransitionError
 from backend.app.orchestration.schemas import InvestigationStartRequest
 from backend.app.orchestration.service import InvestigationOrchestrationService
+from backend.app.rag.models import InvestigationReport, RAGResponse
 
 TENANT = TenantContext(tenant_id="test-tenant-01", actor_subject="test-operator")
-from backend.app.rag.models import InvestigationReport, RAGResponse
 
 
 def _agent_with_resolver(checkpointer, thread_id: str) -> OpsPilotAgent:
@@ -113,15 +113,15 @@ def test_approval_cannot_be_repeated_after_completion(
         rag_service=StaticRAG(),
     )
     try:
-        incident = service.create_incident(
-            title="repeat approval", tenant=tenant_context
-        )
+        incident = service.create_incident(title="repeat approval", tenant=tenant_context)
         started = orchestration.start_investigation(
             incident.id,
             InvestigationStartRequest(logs="ERROR boom"),
             tenant=tenant_context,
         )
-        thread_id = service.get_investigation(started.investigation_id, tenant=tenant_context).thread_id
+        thread_id = service.get_investigation(
+            started.investigation_id, tenant=tenant_context
+        ).thread_id
         assert started.workflow_status == "awaiting_approval"
 
         completed = orchestration.approve_investigation(
@@ -131,7 +131,10 @@ def test_approval_cannot_be_repeated_after_completion(
             tenant=tenant_context,
         )
         assert completed.workflow_status == "completed"
-        assert service.get_investigation(started.investigation_id, tenant=tenant_context).thread_id == thread_id
+        assert (
+            service.get_investigation(started.investigation_id, tenant=tenant_context).thread_id
+            == thread_id
+        )
 
         with pytest.raises(InvalidStateTransitionError):
             orchestration.approve_investigation(

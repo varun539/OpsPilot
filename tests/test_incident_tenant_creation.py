@@ -30,7 +30,6 @@ from backend.app.incidents.exceptions import (
 )
 from backend.app.incidents.persistence import (
     ensure_tenant_schema_ready,
-    require_tenant_id,
 )
 from backend.app.incidents.repository import IncidentRepository
 from backend.app.incidents.service import IncidentService

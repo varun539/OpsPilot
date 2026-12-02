@@ -14,17 +14,17 @@ from typing import Any
 import numpy as np
 
 from backend.app.auth.models import TenantContext
-from backend.app.vectorstore import ChromaVectorStore
-
-from .models import SearchResult
-from .semantic_search import collect_filters, metadata_matches
 from backend.app.retrieval_scope import (
     PRODUCTION_ISOLATION_GATE,
     RetrievalIsolationGate,
     require_metadata_owner,
     require_tenant_scope,
 )
-from backend.app.tenant_registry import TenantRegistry, TenantReadinessGate, require_active_tenant
+from backend.app.tenant_registry import TenantReadinessGate, TenantRegistry, require_active_tenant
+from backend.app.vectorstore import ChromaVectorStore
+
+from .models import SearchResult
+from .semantic_search import collect_filters, metadata_matches
 
 # A conservative tokenizer: keep alphanumerics and underscores together so
 # identifiers such as ``connection_pool``, ``asyncpg`` and ``JWT`` survive.

@@ -1,6 +1,5 @@
 import os
 import tempfile
-from pathlib import Path
 
 import pytest
 from conftest import TEST_TENANT_ID, provision_tenant_database

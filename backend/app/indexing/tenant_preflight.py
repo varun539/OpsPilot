@@ -21,10 +21,10 @@ from pathlib import Path
 
 from backend.app.auth.tenant import is_valid_tenant_id
 from backend.app.incidents.database import ApplicationDatabase
-from backend.app.tenant_registry import ACTIVE_TENANT_STATUS
 from backend.app.incidents.exceptions import DatabaseWriteError, TenantSchemaNotReadyError
 from backend.app.incidents.persistence import ensure_tenant_schema_ready
 from backend.app.storage import migrations
+from backend.app.tenant_registry import ACTIVE_TENANT_STATUS
 
 #: Fixed, sanitized messages. They never echo the tenant ID, a path or SQL.
 _DATABASE_REQUIRED = "database path is required"

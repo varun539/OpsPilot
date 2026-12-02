@@ -30,7 +30,12 @@ from typing import Any
 from backend.app.auth.models import TenantContext
 from backend.app.auth.tenant import is_valid_tenant_id
 from backend.app.incidents.exceptions import TenantBoundaryError
-from backend.app.retrieval_scope import TENANT_RETRIEVAL_NOT_READY, RetrievalIsolationGate, PRODUCTION_ISOLATION_GATE, require_tenant_scope
+from backend.app.retrieval_scope import (
+    PRODUCTION_ISOLATION_GATE,
+    TENANT_RETRIEVAL_NOT_READY,
+    RetrievalIsolationGate,
+    require_tenant_scope,
+)
 from backend.app.storage.settings import get_storage_settings
 
 #: The only tenant status permitted to index or retrieve knowledge.

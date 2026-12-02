@@ -6,7 +6,6 @@ installed SqliteSaver. No production databases are accessed.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import sqlite3
 import tempfile
@@ -20,34 +19,28 @@ from langgraph.checkpoint.sqlite import SqliteSaver
 
 from scripts.checkpoint_migration import (
     CHECKPOINT_TABLE_COLUMNS,
+    WRITES_TABLE_COLUMNS,
     ConflictError,
     IntegrityError,
     MigrationError,
-    MigrationManifest,
-    OwnershipClassification,
-    QuarantineRecord,
     SchemaError,
-    TenantMigrationPlan,
-    WRITES_TABLE_COLUMNS,
     compute_file_hash,
     compute_rows_hash,
     execute_migration,
     get_all_checkpoint_threads,
     inspect_checkpoint_schema,
     open_readonly_db,
-    open_readwrite_db,
     resolve_ownership,
     rollback_migration,
     run_inventory,
     validate_checkpoint_schema,
     verify_resume_compatibility,
 )
-from tests.conftest import provision_tenant_database
-
 
 # =============================================================================
 # Fixtures
 # =============================================================================
+
 
 @pytest.fixture
 def shared_checkpoint_db(tmp_path: Path) -> Path:
@@ -183,7 +176,7 @@ def shared_checkpoint_db(tmp_path: Path) -> Path:
 def app_db_with_investigations(tmp_path: Path, shared_checkpoint_db: Path) -> Path:
     """Create an application database with investigations matching the checkpoint threads."""
     db_path = tmp_path / "app.sqlite"
-    
+
     # Create database with full schema including tenant_id columns
     conn = sqlite3.connect(str(db_path))
     try:
@@ -239,7 +232,7 @@ def app_db_with_investigations(tmp_path: Path, shared_checkpoint_db: Path) -> Pa
             CREATE UNIQUE INDEX IF NOT EXISTS idx_investigations_thread_id 
             ON investigations(thread_id) WHERE thread_id IS NOT NULL;
         """)
-        
+
         # Add tenants
         now = datetime.now(timezone.utc).isoformat()
         conn.execute(
@@ -254,7 +247,7 @@ def app_db_with_investigations(tmp_path: Path, shared_checkpoint_db: Path) -> Pa
             "INSERT INTO tenants (id, status, created_at) VALUES (?, ?, ?)",
             ("tenant-c", "inactive", now),
         )
-        
+
         # Create incidents and investigations for tenant-a threads
         for i in range(3):
             thread_id = f"tenant-a-thread-{i}"
@@ -263,13 +256,28 @@ def app_db_with_investigations(tmp_path: Path, shared_checkpoint_db: Path) -> Pa
             inv_num = f"INV-A-{i:03d}"
 
             conn.execute(
-                """INSERT INTO incidents (id, incident_number, title, description, severity, priority, status, created_at, updated_at, tenant_id)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (inc_id, f"INC-A-{i:03d}", f"Incident A-{i}", "desc", "high", "p1", "open", now, now, "tenant-a"),
+                """INSERT INTO incidents (
+                    id, incident_number, title, description, severity, priority, status,
+                    created_at, updated_at, tenant_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    inc_id,
+                    f"INC-A-{i:03d}",
+                    f"Incident A-{i}",
+                    "desc",
+                    "high",
+                    "p1",
+                    "open",
+                    now,
+                    now,
+                    "tenant-a",
+                ),
             )
             conn.execute(
-                """INSERT INTO investigations (id, incident_id, investigation_number, status, thread_id, started_at, created_at, updated_at, tenant_id)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                """INSERT INTO investigations (
+                    id, incident_id, investigation_number, status, thread_id, started_at,
+                    created_at, updated_at, tenant_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (inv_id, inc_id, inv_num, "started", thread_id, now, now, now, "tenant-a"),
             )
 
@@ -281,13 +289,28 @@ def app_db_with_investigations(tmp_path: Path, shared_checkpoint_db: Path) -> Pa
             inv_num = f"INV-B-{i:03d}"
 
             conn.execute(
-                """INSERT INTO incidents (id, incident_number, title, description, severity, priority, status, created_at, updated_at, tenant_id)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (inc_id, f"INC-B-{i:03d}", f"Incident B-{i}", "desc", "high", "p1", "open", now, now, "tenant-b"),
+                """INSERT INTO incidents (
+                    id, incident_number, title, description, severity, priority, status,
+                    created_at, updated_at, tenant_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    inc_id,
+                    f"INC-B-{i:03d}",
+                    f"Incident B-{i}",
+                    "desc",
+                    "high",
+                    "p1",
+                    "open",
+                    now,
+                    now,
+                    "tenant-b",
+                ),
             )
             conn.execute(
-                """INSERT INTO investigations (id, incident_id, investigation_number, status, thread_id, started_at, created_at, updated_at, tenant_id)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                """INSERT INTO investigations (
+                    id, incident_id, investigation_number, status, thread_id, started_at,
+                    created_at, updated_at, tenant_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (inv_id, inc_id, inv_num, "started", thread_id, now, now, now, "tenant-b"),
             )
 
@@ -297,13 +320,17 @@ def app_db_with_investigations(tmp_path: Path, shared_checkpoint_db: Path) -> Pa
         inv_id = str(uuid.uuid4())
 
         conn.execute(
-            """INSERT INTO incidents (id, incident_number, title, description, severity, priority, status, created_at, updated_at, tenant_id)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            """INSERT INTO incidents (
+                id, incident_number, title, description, severity, priority, status,
+                created_at, updated_at, tenant_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (inc_id, "INC-C-001", "Incident C", "desc", "high", "p1", "open", now, now, "tenant-c"),
         )
         conn.execute(
-            """INSERT INTO investigations (id, incident_id, investigation_number, status, thread_id, started_at, created_at, updated_at, tenant_id)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            """INSERT INTO investigations (
+                id, incident_id, investigation_number, status, thread_id, started_at,
+                created_at, updated_at, tenant_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (inv_id, inc_id, "INV-C-001", "started", thread_id, now, now, now, "tenant-c"),
         )
 
@@ -317,18 +344,35 @@ def app_db_with_investigations(tmp_path: Path, shared_checkpoint_db: Path) -> Pa
         inv_id_2 = str(uuid.uuid4())
 
         conn.execute(
-            """INSERT INTO incidents (id, incident_number, title, description, severity, priority, status, created_at, updated_at, tenant_id)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (inc_id, "INC-AMB-001", "Ambiguous", "desc", "high", "p1", "open", now, now, "tenant-a"),
+            """INSERT INTO incidents (
+                id, incident_number, title, description, severity, priority, status,
+                created_at, updated_at, tenant_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                inc_id,
+                "INC-AMB-001",
+                "Ambiguous",
+                "desc",
+                "high",
+                "p1",
+                "open",
+                now,
+                now,
+                "tenant-a",
+            ),
         )
         conn.execute(
-            """INSERT INTO investigations (id, incident_id, investigation_number, status, thread_id, started_at, created_at, updated_at, tenant_id)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            """INSERT INTO investigations (
+                id, incident_id, investigation_number, status, thread_id, started_at,
+                created_at, updated_at, tenant_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (inv_id_1, inc_id, "INV-AMB-001", "started", thread_id, now, now, now, "tenant-a"),
         )
         conn.execute(
-            """INSERT INTO investigations (id, incident_id, investigation_number, status, thread_id, started_at, created_at, updated_at, tenant_id)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            """INSERT INTO investigations (
+                id, incident_id, investigation_number, status, thread_id, started_at,
+                created_at, updated_at, tenant_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (inv_id_2, inc_id, "INV-AMB-002", "started", thread_id, now, now, now, "tenant-b"),
         )
 
@@ -343,7 +387,7 @@ def app_db_with_investigations(tmp_path: Path, shared_checkpoint_db: Path) -> Pa
 def tenant_registry_db(tmp_path: Path) -> Path:
     """Create a tenant registry database with active tenants."""
     db_path = tmp_path / "registry.sqlite"
-    
+
     conn = sqlite3.connect(str(db_path))
     try:
         conn.execute("PRAGMA foreign_keys = ON")
@@ -354,7 +398,7 @@ def tenant_registry_db(tmp_path: Path) -> Path:
                 created_at TEXT NOT NULL
             );
         """)
-        
+
         now = datetime.now(timezone.utc).isoformat()
         conn.execute(
             "INSERT INTO tenants (id, status, created_at) VALUES (?, ?, ?)",
@@ -385,6 +429,7 @@ def checkpoint_dir(tmp_path: Path) -> Path:
 # Schema Inspection Tests
 # =============================================================================
 
+
 def test_inspect_checkpoint_schema(shared_checkpoint_db: Path) -> None:
     """Test that schema inspection works correctly."""
     conn = open_readonly_db(shared_checkpoint_db)
@@ -393,7 +438,9 @@ def test_inspect_checkpoint_schema(shared_checkpoint_db: Path) -> None:
 
         assert "checkpoints" in schema["tables"]
         assert "writes" in schema["tables"]
-        assert set(CHECKPOINT_TABLE_COLUMNS.keys()).issubset(set(schema["checkpoints_columns"].keys()))
+        assert set(CHECKPOINT_TABLE_COLUMNS.keys()).issubset(
+            set(schema["checkpoints_columns"].keys())
+        )
         assert set(WRITES_TABLE_COLUMNS.keys()).issubset(set(schema["writes_columns"].keys()))
     finally:
         conn.close()
@@ -481,6 +528,7 @@ def test_validate_checkpoint_schema_fails_on_column_mismatch(tmp_path: Path) -> 
 # Thread Discovery Tests
 # =============================================================================
 
+
 def test_get_all_checkpoint_threads(shared_checkpoint_db: Path) -> None:
     """Test that all checkpoint threads are discovered."""
     conn = open_readonly_db(shared_checkpoint_db)
@@ -492,8 +540,11 @@ def test_get_all_checkpoint_threads(shared_checkpoint_db: Path) -> None:
 
         thread_ids = {t.thread_id for t in threads}
         expected = {
-            "tenant-a-thread-0", "tenant-a-thread-1", "tenant-a-thread-2",
-            "tenant-b-thread-0", "tenant-b-thread-1",
+            "tenant-a-thread-0",
+            "tenant-a-thread-1",
+            "tenant-a-thread-2",
+            "tenant-b-thread-0",
+            "tenant-b-thread-1",
             "orphaned-thread",
             "tenant-c-thread",
             "ambiguous-thread",
@@ -513,6 +564,7 @@ def test_get_all_checkpoint_threads(shared_checkpoint_db: Path) -> None:
 # Ownership Resolution Tests
 # =============================================================================
 
+
 def test_resolve_ownership_verified(
     shared_checkpoint_db: Path,
     app_db_with_investigations: Path,
@@ -524,8 +576,11 @@ def test_resolve_ownership_verified(
 
     try:
         thread_ids = [
-            "tenant-a-thread-0", "tenant-a-thread-1", "tenant-a-thread-2",
-            "tenant-b-thread-0", "tenant-b-thread-1",
+            "tenant-a-thread-0",
+            "tenant-a-thread-1",
+            "tenant-a-thread-2",
+            "tenant-b-thread-0",
+            "tenant-b-thread-1",
         ]
         classifications = resolve_ownership(app_conn, thread_ids, registry_conn)
 
@@ -652,6 +707,7 @@ def test_resolve_ownership_unrecognized_schema(tmp_path: Path) -> None:
 # Inventory Tests
 # =============================================================================
 
+
 def test_run_inventory(
     shared_checkpoint_db: Path,
     app_db_with_investigations: Path,
@@ -703,6 +759,7 @@ def test_run_inventory(
 # =============================================================================
 # Migration Execution Tests
 # =============================================================================
+
 
 def test_execute_migration_verified_only(
     shared_checkpoint_db: Path,
@@ -911,7 +968,7 @@ def test_execute_migration_source_unchanged(
     """Test that source database is never modified."""
     source_hash_before = compute_file_hash(shared_checkpoint_db)
 
-    manifest = execute_migration(
+    execute_migration(
         shared_checkpoint_db,
         app_db_with_investigations,
         checkpoint_dir,
@@ -1017,6 +1074,7 @@ def test_execute_migration_integrity_verification(
 # Quarantine Tests
 # =============================================================================
 
+
 def test_quarantine_preserves_complete_data(
     shared_checkpoint_db: Path,
     app_db_with_investigations: Path,
@@ -1024,7 +1082,7 @@ def test_quarantine_preserves_complete_data(
     tenant_registry_db: Path,
 ) -> None:
     """Test that quarantined records preserve complete checkpoint data."""
-    manifest = execute_migration(
+    execute_migration(
         shared_checkpoint_db,
         app_db_with_investigations,
         checkpoint_dir,
@@ -1109,6 +1167,7 @@ def test_quarantine_not_accessible_via_tenant_graph(
 # =============================================================================
 # Manifest and Rollback Tests
 # =============================================================================
+
 
 def test_migration_manifest_created(
     shared_checkpoint_db: Path,
@@ -1217,7 +1276,7 @@ def test_rollback_does_not_remove_unrelated_databases(
     tenant_registry_db: Path,
 ) -> None:
     """Test that rollback doesn't remove databases from other operations."""
-    manifest = execute_migration(
+    execute_migration(
         shared_checkpoint_db,
         app_db_with_investigations,
         checkpoint_dir,
@@ -1242,6 +1301,7 @@ def test_rollback_does_not_remove_unrelated_databases(
 # =============================================================================
 # Resume Compatibility Tests
 # =============================================================================
+
 
 def test_verify_resume_compatibility(
     shared_checkpoint_db: Path,
@@ -1324,11 +1384,9 @@ def test_cross_tenant_resume_rejected_before_saver_access(
     """Test that cross-tenant resume is rejected before saver access."""
     from backend.app.agent.tenant_checkpoints import TenantCheckpointerManager
     from backend.app.agent.tenant_graph import TenantGraphManager
-    from backend.app.agent.thread_ownership import SqlThreadOwnershipResolver
     from backend.app.auth.models import TenantContext
-    from backend.app.incidents.database import ApplicationDatabase
 
-    manifest = execute_migration(
+    execute_migration(
         shared_checkpoint_db,
         app_db_with_investigations,
         checkpoint_dir,
@@ -1362,13 +1420,14 @@ def test_cross_tenant_resume_rejected_before_saver_access(
 # Inactive Tenant Historical Data Preservation Tests
 # =============================================================================
 
+
 def test_inactive_tenant_historical_data_preserved_but_inaccessible(
     shared_checkpoint_db: Path,
     app_db_with_investigations: Path,
     checkpoint_dir: Path,
     tenant_registry_db: Path,
 ) -> None:
-    """Test that inactive tenant's historical checkpoints are preserved under its own DB but inaccessible at runtime.
+    """Test that inactive tenant checkpoints are preserved but inaccessible.
 
     Migration: tenant-c (inactive) has its thread migrated to its own isolated
     tenant checkpoint database (not quarantined).
@@ -1427,7 +1486,7 @@ def test_inactive_tenant_resume_rejected_before_saver_access(
     from backend.app.auth.models import TenantContext
     from backend.app.tenant_registry import TenantRegistry
 
-    manifest = execute_migration(
+    execute_migration(
         shared_checkpoint_db,
         app_db_with_investigations,
         checkpoint_dir,
@@ -1475,7 +1534,7 @@ def test_quarantine_database_verified_on_idempotent_retry(
         checkpoint_dir,
         tenant_registry_db,
     )
-    
+
     quarantined_1 = {q["thread_id"]: q["checkpoint_count"] for q in manifest1.quarantined_threads}
     assert "orphaned-thread" in quarantined_1
     assert quarantined_1["orphaned-thread"] == 1
@@ -1483,7 +1542,7 @@ def test_quarantine_database_verified_on_idempotent_retry(
     assert quarantined_1["ambiguous-thread"] == 1
     # tenant-c is NOT quarantined (it's inactive but preserved)
     assert "tenant-c-thread" not in quarantined_1
-    
+
     # Verify quarantine database has correct count
     quarantine_files = list(checkpoint_dir.glob("quarantine_*.sqlite"))
     quarantine_db = quarantine_files[0]
@@ -1498,7 +1557,7 @@ def test_quarantine_database_verified_on_idempotent_retry(
         assert row[0] == 1
     finally:
         conn.close()
-    
+
     # Second migration with same inputs (idempotent retry) - should succeed
     manifest2 = execute_migration(
         shared_checkpoint_db,
@@ -1506,11 +1565,11 @@ def test_quarantine_database_verified_on_idempotent_retry(
         checkpoint_dir,
         tenant_registry_db,
     )
-    
+
     quarantined_2 = {q["thread_id"]: q["checkpoint_count"] for q in manifest2.quarantined_threads}
     assert "orphaned-thread" in quarantined_2
     assert quarantined_2["orphaned-thread"] == 1
-    
+
     # Verify quarantine database still has correct count
     conn = sqlite3.connect(str(quarantine_db))
     try:
@@ -1528,6 +1587,7 @@ def test_quarantine_database_verified_on_idempotent_retry(
 # =============================================================================
 # Schema Hash/Integrity Tests
 # =============================================================================
+
 
 def test_compute_rows_hash_deterministic() -> None:
     """Test that row hash computation is deterministic."""
@@ -1549,6 +1609,7 @@ def test_compute_rows_hash_deterministic() -> None:
 def test_compute_file_hash() -> None:
     """Test file hash computation."""
     import tempfile
+
     with tempfile.NamedTemporaryFile(delete=False) as f:
         f.write(b"test content")
         temp_path = Path(f.name)
@@ -1566,6 +1627,7 @@ def test_compute_file_hash() -> None:
 # CLI Integration Tests
 # =============================================================================
 
+
 def test_cli_inventory_mode(
     shared_checkpoint_db: Path,
     app_db_with_investigations: Path,
@@ -1576,14 +1638,24 @@ def test_cli_inventory_mode(
     import subprocess
     import sys
 
-    result = subprocess.run([
-        sys.executable, "scripts/checkpoint_migration.py",
-        "--source-db", str(shared_checkpoint_db),
-        "--app-db", str(app_db_with_investigations),
-        "--checkpoint-dir", str(checkpoint_dir),
-        "--tenant-registry-db", str(tenant_registry_db),
-        "--json",
-    ], capture_output=True, text=True, cwd=Path.cwd())
+    result = subprocess.run(
+        [
+            sys.executable,
+            "scripts/checkpoint_migration.py",
+            "--source-db",
+            str(shared_checkpoint_db),
+            "--app-db",
+            str(app_db_with_investigations),
+            "--checkpoint-dir",
+            str(checkpoint_dir),
+            "--tenant-registry-db",
+            str(tenant_registry_db),
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        cwd=Path.cwd(),
+    )
 
     assert result.returncode == 0
     inventory = json.loads(result.stdout)
@@ -1601,15 +1673,25 @@ def test_cli_execute_mode(
     import subprocess
     import sys
 
-    result = subprocess.run([
-        sys.executable, "scripts/checkpoint_migration.py",
-        "--source-db", str(shared_checkpoint_db),
-        "--app-db", str(app_db_with_investigations),
-        "--checkpoint-dir", str(checkpoint_dir),
-        "--tenant-registry-db", str(tenant_registry_db),
-        "--execute",
-        "--json",
-    ], capture_output=True, text=True, cwd=Path.cwd())
+    result = subprocess.run(
+        [
+            sys.executable,
+            "scripts/checkpoint_migration.py",
+            "--source-db",
+            str(shared_checkpoint_db),
+            "--app-db",
+            str(app_db_with_investigations),
+            "--checkpoint-dir",
+            str(checkpoint_dir),
+            "--tenant-registry-db",
+            str(tenant_registry_db),
+            "--execute",
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        cwd=Path.cwd(),
+    )
 
     assert result.returncode == 0
     manifest = json.loads(result.stdout)
@@ -1628,30 +1710,48 @@ def test_cli_verify_mode(
     import sys
 
     # First execute migration
-    result = subprocess.run([
-        sys.executable, "scripts/checkpoint_migration.py",
-        "--source-db", str(shared_checkpoint_db),
-        "--app-db", str(app_db_with_investigations),
-        "--checkpoint-dir", str(checkpoint_dir),
-        "--tenant-registry-db", str(tenant_registry_db),
-        "--execute",
-        "--json",
-    ], capture_output=True, text=True, cwd=Path.cwd())
+    result = subprocess.run(
+        [
+            sys.executable,
+            "scripts/checkpoint_migration.py",
+            "--source-db",
+            str(shared_checkpoint_db),
+            "--app-db",
+            str(app_db_with_investigations),
+            "--checkpoint-dir",
+            str(checkpoint_dir),
+            "--tenant-registry-db",
+            str(tenant_registry_db),
+            "--execute",
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        cwd=Path.cwd(),
+    )
 
     assert result.returncode == 0
-    manifest = json.loads(result.stdout)
+    json.loads(result.stdout)
 
     # Find manifest file
     manifest_files = list(checkpoint_dir.glob("migration_manifest_*.json"))
     assert len(manifest_files) == 1
 
     # Verify
-    result = subprocess.run([
-        sys.executable, "scripts/checkpoint_migration.py",
-        "--verify", str(manifest_files[0]),
-        "--checkpoint-dir", str(checkpoint_dir),
-        "--json",
-    ], capture_output=True, text=True, cwd=Path.cwd())
+    result = subprocess.run(
+        [
+            sys.executable,
+            "scripts/checkpoint_migration.py",
+            "--verify",
+            str(manifest_files[0]),
+            "--checkpoint-dir",
+            str(checkpoint_dir),
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        cwd=Path.cwd(),
+    )
 
     assert result.returncode == 0
     verify_result = json.loads(result.stdout)
@@ -1670,15 +1770,25 @@ def test_cli_rollback_mode(
     import sys
 
     # First execute migration
-    result = subprocess.run([
-        sys.executable, "scripts/checkpoint_migration.py",
-        "--source-db", str(shared_checkpoint_db),
-        "--app-db", str(app_db_with_investigations),
-        "--checkpoint-dir", str(checkpoint_dir),
-        "--tenant-registry-db", str(tenant_registry_db),
-        "--execute",
-        "--json",
-    ], capture_output=True, text=True, cwd=Path.cwd())
+    result = subprocess.run(
+        [
+            sys.executable,
+            "scripts/checkpoint_migration.py",
+            "--source-db",
+            str(shared_checkpoint_db),
+            "--app-db",
+            str(app_db_with_investigations),
+            "--checkpoint-dir",
+            str(checkpoint_dir),
+            "--tenant-registry-db",
+            str(tenant_registry_db),
+            "--execute",
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        cwd=Path.cwd(),
+    )
 
     assert result.returncode == 0
 
@@ -1687,12 +1797,20 @@ def test_cli_rollback_mode(
     assert len(manifest_files) == 1
 
     # Rollback
-    result = subprocess.run([
-        sys.executable, "scripts/checkpoint_migration.py",
-        "--rollback", str(manifest_files[0]),
-        "--checkpoint-dir", str(checkpoint_dir),
-        "--json",
-    ], capture_output=True, text=True, cwd=Path.cwd())
+    result = subprocess.run(
+        [
+            sys.executable,
+            "scripts/checkpoint_migration.py",
+            "--rollback",
+            str(manifest_files[0]),
+            "--checkpoint-dir",
+            str(checkpoint_dir),
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        cwd=Path.cwd(),
+    )
 
     assert result.returncode == 0
     rollback_result = json.loads(result.stdout)
@@ -1710,12 +1828,21 @@ def test_cli_missing_source_db_fails() -> None:
 
     with tempfile.TemporaryDirectory() as tmp:
         checkpoint_dir = Path(tmp) / "checkpoints"
-        result = subprocess.run([
-            sys.executable, "scripts/checkpoint_migration.py",
-            "--source-db", "/nonexistent.sqlite",
-            "--app-db", "/nonexistent.sqlite",
-            "--checkpoint-dir", str(checkpoint_dir),
-        ], capture_output=True, text=True, cwd=Path.cwd())
+        result = subprocess.run(
+            [
+                sys.executable,
+                "scripts/checkpoint_migration.py",
+                "--source-db",
+                "/nonexistent.sqlite",
+                "--app-db",
+                "/nonexistent.sqlite",
+                "--checkpoint-dir",
+                str(checkpoint_dir),
+            ],
+            capture_output=True,
+            text=True,
+            cwd=Path.cwd(),
+        )
 
     assert result.returncode != 0
     assert "not found" in result.stderr.lower()
@@ -1724,6 +1851,7 @@ def test_cli_missing_source_db_fails() -> None:
 # =============================================================================
 # Production Path Never Selected Tests
 # =============================================================================
+
 
 def test_production_path_never_selected_implicitly(
     shared_checkpoint_db: Path,
@@ -1777,6 +1905,7 @@ def test_no_persistent_production_database_accessed(
 # =============================================================================
 # Additional Edge Cases
 # =============================================================================
+
 
 def test_migration_with_no_verified_threads_fails(tmp_path: Path) -> None:
     """Test migration behavior when no threads are verified."""
@@ -2028,25 +2157,40 @@ def test_migration_with_namespaces(tmp_path: Path) -> None:
             CREATE UNIQUE INDEX IF NOT EXISTS idx_investigations_thread_id 
             ON investigations(thread_id) WHERE thread_id IS NOT NULL;
         """)
-        
+
         now = datetime.now(timezone.utc).isoformat()
         conn.execute(
             "INSERT INTO tenants (id, status, created_at) VALUES (?, ?, ?)",
             ("tenant-a", "active", now),
         )
-        
+
         for ns in ["", "ns1", "ns2"]:
             thread_id = f"thread-{ns}"
             inc_id = str(uuid.uuid4())
             inv_id = str(uuid.uuid4())
             conn.execute(
-                """INSERT INTO incidents (id, incident_number, title, description, severity, priority, status, created_at, updated_at, tenant_id)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (inc_id, f"INC-{ns}", f"Incident {ns}", "desc", "high", "p1", "open", now, now, "tenant-a"),
+                """INSERT INTO incidents (
+                    id, incident_number, title, description, severity, priority, status,
+                    created_at, updated_at, tenant_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    inc_id,
+                    f"INC-{ns}",
+                    f"Incident {ns}",
+                    "desc",
+                    "high",
+                    "p1",
+                    "open",
+                    now,
+                    now,
+                    "tenant-a",
+                ),
             )
             conn.execute(
-                """INSERT INTO investigations (id, incident_id, investigation_number, status, thread_id, started_at, created_at, updated_at, tenant_id)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                """INSERT INTO investigations (
+                    id, incident_id, investigation_number, status, thread_id, started_at,
+                    created_at, updated_at, tenant_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (inv_id, inc_id, f"INV-{ns}", "started", thread_id, now, now, now, "tenant-a"),
             )
         conn.commit()
@@ -2121,10 +2265,16 @@ def test_migration_with_writes(tmp_path: Path) -> None:
     # Manually insert writes
     conn = sqlite3.connect(str(shared_db))
     try:
-        conn.execute("""
-            INSERT INTO writes (thread_id, checkpoint_ns, checkpoint_id, task_id, task_path, idx, channel, type, value)
+        conn.execute(
+            """
+            INSERT INTO writes (
+                thread_id, checkpoint_ns, checkpoint_id, task_id, task_path, idx,
+                channel, type, value
+            )
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """, (thread_id, "", "some-checkpoint-id", "task1", "", 0, "channel1", "msgpack", b"test"))
+        """,
+            (thread_id, "", "some-checkpoint-id", "task1", "", 0, "channel1", "msgpack", b"test"),
+        )
         conn.commit()
     finally:
         conn.close()
@@ -2189,13 +2339,17 @@ def test_migration_with_writes(tmp_path: Path) -> None:
         inc_id = str(uuid.uuid4())
         inv_id = str(uuid.uuid4())
         conn.execute(
-            """INSERT INTO incidents (id, incident_number, title, description, severity, priority, status, created_at, updated_at, tenant_id)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            """INSERT INTO incidents (
+                id, incident_number, title, description, severity, priority, status,
+                created_at, updated_at, tenant_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (inc_id, "INC-001", "Incident", "desc", "high", "p1", "open", now, now, "tenant-a"),
         )
         conn.execute(
-            """INSERT INTO investigations (id, incident_id, investigation_number, status, thread_id, started_at, created_at, updated_at, tenant_id)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            """INSERT INTO investigations (
+                id, incident_id, investigation_number, status, thread_id, started_at,
+                created_at, updated_at, tenant_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (inv_id, inc_id, "INV-001", "started", thread_id, now, now, now, "tenant-a"),
         )
         conn.commit()
@@ -2241,6 +2395,7 @@ def test_migration_with_writes(tmp_path: Path) -> None:
 # Gap B — Complete Migration Operation Identity
 # =============================================================================
 
+
 def _make_simple_shared_db(db_path: Path, thread_id: str, tenant_channel_value: str) -> None:
     """Create a minimal shared checkpoint database with one thread."""
     with SqliteSaver.from_conn_string(str(db_path)) as saver:
@@ -2253,15 +2408,23 @@ def _make_simple_shared_db(db_path: Path, thread_id: str, tenant_channel_value: 
             versions_seen={},
         )
         metadata = CheckpointMetadata(
-            source="test", step=1, parents={}, thread_id=thread_id, namespace="",
+            source="test",
+            step=1,
+            parents={},
+            thread_id=thread_id,
+            namespace="",
         )
         saver.put(
             {"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}},
-            checkpoint, metadata, {},
+            checkpoint,
+            metadata,
+            {},
         )
 
 
-def _make_simple_app_db(db_path: Path, thread_id: str, tenant_id: str, status: str = "active") -> None:
+def _make_simple_app_db(
+    db_path: Path, thread_id: str, tenant_id: str, status: str = "active"
+) -> None:
     """Create a minimal app database with one tenant and one investigation."""
     conn = sqlite3.connect(str(db_path))
     try:
@@ -2299,11 +2462,17 @@ def _make_simple_app_db(db_path: Path, thread_id: str, tenant_id: str, status: s
         inc_id = str(uuid.uuid4())
         inv_id = str(uuid.uuid4())
         conn.execute(
-            "INSERT INTO incidents (id, incident_number, title, description, severity, priority, status, created_at, updated_at, tenant_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO incidents "
+            "(id, incident_number, title, description, severity, priority, status, "
+            "created_at, updated_at, tenant_id) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (inc_id, "INC-001", "Incident", "desc", "high", "p1", "open", now, now, tenant_id),
         )
         conn.execute(
-            "INSERT INTO investigations (id, incident_id, investigation_number, status, thread_id, started_at, created_at, updated_at, tenant_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO investigations "
+            "(id, incident_id, investigation_number, status, thread_id, started_at, "
+            "created_at, updated_at, tenant_id) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (inv_id, inc_id, "INV-001", "started", thread_id, now, now, now, tenant_id),
         )
         conn.commit()
@@ -2364,13 +2533,15 @@ def test_gap_b_same_source_changed_content_conflict(
     _make_simple_app_db(app_db, "thread-1", "tenant-a", "active")
     _make_simple_registry(registry_db, "tenant-a", "active")
 
-    manifest1 = execute_migration(shared_db, app_db, ckpt_dir, registry_db)
+    execute_migration(shared_db, app_db, ckpt_dir, registry_db)
 
     # Mutate source content (add a row)
     conn = sqlite3.connect(str(shared_db))
     try:
         conn.execute(
-            "INSERT INTO writes (thread_id, checkpoint_ns, checkpoint_id, task_id, task_path, idx, channel, type, value) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO writes "
+            "(thread_id, checkpoint_ns, checkpoint_id, task_id, task_path, idx, "
+            "channel, type, value) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             ("thread-1", "", "some-id", "task1", "", 0, "ch", "t", b"x"),
         )
         conn.commit()
@@ -2400,7 +2571,7 @@ def test_gap_b_same_source_changed_ownership_mapping_fail_closed(
     _make_simple_app_db(app_db, "thread-1", "tenant-a", "active")
     _make_simple_registry(registry_db, "tenant-a", "active")
 
-    manifest1 = execute_migration(shared_db, app_db, ckpt_dir, registry_db)
+    execute_migration(shared_db, app_db, ckpt_dir, registry_db)
 
     # Change the app DB: add a new unrelated tenant (changes app_hash/ownership
     # fingerprint) without touching existing investigation or tenant plans.
@@ -2412,9 +2583,22 @@ def test_gap_b_same_source_changed_ownership_mapping_fail_closed(
             ("tenant-extra", "active", now),
         )
         conn.execute(
-            """INSERT INTO incidents (id, incident_number, title, description, severity, priority, status, created_at, updated_at, tenant_id)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (str(uuid.uuid4()), "INC-EXTRA", "Extra", "desc", "high", "p1", "open", now, now, "tenant-extra"),
+            """INSERT INTO incidents (
+                id, incident_number, title, description, severity, priority, status,
+                created_at, updated_at, tenant_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                str(uuid.uuid4()),
+                "INC-EXTRA",
+                "Extra",
+                "desc",
+                "high",
+                "p1",
+                "open",
+                now,
+                now,
+                "tenant-extra",
+            ),
         )
         conn.commit()
     finally:
@@ -2463,12 +2647,14 @@ def test_gap_b_existing_manifest_mismatched_source_hash_fail_closed(
     _make_simple_app_db(app_db, "thread-1", "tenant-a", "active")
     _make_simple_registry(registry_db, "tenant-a", "active")
 
-    manifest1 = execute_migration(shared_db, app_db, ckpt_dir, registry_db)
+    execute_migration(shared_db, app_db, ckpt_dir, registry_db)
 
     # Tamper with the source database content (corrupt a row)
     conn = sqlite3.connect(str(shared_db))
     try:
-        conn.execute("UPDATE checkpoints SET checkpoint = ? WHERE thread_id = 'thread-1'", (b"corrupted",))
+        conn.execute(
+            "UPDATE checkpoints SET checkpoint = ? WHERE thread_id = 'thread-1'", (b"corrupted",)
+        )
         conn.commit()
     finally:
         conn.close()
@@ -2490,7 +2676,7 @@ def test_gap_b_existing_manifest_mismatched_app_fingerprint_fail_closed(
     _make_simple_app_db(app_db, "thread-1", "tenant-a", "active")
     _make_simple_registry(registry_db, "tenant-a", "active")
 
-    manifest1 = execute_migration(shared_db, app_db, ckpt_dir, registry_db)
+    execute_migration(shared_db, app_db, ckpt_dir, registry_db)
 
     # Tamper with app DB: add a new tenant row (changes app hash)
     conn = sqlite3.connect(str(app_db))
@@ -2520,15 +2706,25 @@ def test_gap_b_existing_quarantine_corrupted_integrity_failure(
     # Shared DB with an orphaned thread (no investigation record)
     with SqliteSaver.from_conn_string(str(shared_db)) as saver:
         checkpoint = Checkpoint(
-            v=1, ts=datetime.now(timezone.utc).isoformat(), id=str(uuid.uuid4()),
-            channel_values={"orphaned": True}, channel_versions={}, versions_seen={},
+            v=1,
+            ts=datetime.now(timezone.utc).isoformat(),
+            id=str(uuid.uuid4()),
+            channel_values={"orphaned": True},
+            channel_versions={},
+            versions_seen={},
         )
         metadata = CheckpointMetadata(
-            source="test", step=1, parents={}, thread_id="orphaned-1", namespace="",
+            source="test",
+            step=1,
+            parents={},
+            thread_id="orphaned-1",
+            namespace="",
         )
         saver.put(
             {"configurable": {"thread_id": "orphaned-1", "checkpoint_ns": ""}},
-            checkpoint, metadata, {},
+            checkpoint,
+            metadata,
+            {},
         )
 
     # App DB with tenant-a active but NO investigation for orphaned-1 -> quarantined
@@ -2536,12 +2732,56 @@ def test_gap_b_existing_quarantine_corrupted_integrity_failure(
     try:
         conn.execute("PRAGMA foreign_keys = ON")
         conn.executescript("""
-            CREATE TABLE IF NOT EXISTS tenants (id TEXT PRIMARY KEY, status TEXT NOT NULL, created_at TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS incidents (id TEXT PRIMARY KEY, incident_number TEXT NOT NULL UNIQUE, title TEXT NOT NULL, description TEXT, severity TEXT NOT NULL, priority TEXT NOT NULL, status TEXT NOT NULL, source TEXT, environment TEXT, service_name TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, resolved_at TEXT, tenant_id TEXT NOT NULL, FOREIGN KEY (tenant_id) REFERENCES tenants(id));
-            CREATE TABLE IF NOT EXISTS investigations (id TEXT PRIMARY KEY, incident_id TEXT NOT NULL, investigation_number TEXT NOT NULL UNIQUE, status TEXT NOT NULL, summary TEXT, suspected_root_cause TEXT, report TEXT, thread_id TEXT, workflow_status TEXT, last_error TEXT, planner_used INTEGER, planner_status TEXT, planner_error TEXT, started_at TEXT NOT NULL, completed_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, tenant_id TEXT NOT NULL, FOREIGN KEY (incident_id) REFERENCES incidents(id) ON DELETE RESTRICT, FOREIGN KEY (tenant_id) REFERENCES tenants(id));
+            CREATE TABLE IF NOT EXISTS tenants (
+                id TEXT PRIMARY KEY,
+                status TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS incidents (
+                id TEXT PRIMARY KEY,
+                incident_number TEXT NOT NULL UNIQUE,
+                title TEXT NOT NULL,
+                description TEXT,
+                severity TEXT NOT NULL,
+                priority TEXT NOT NULL,
+                status TEXT NOT NULL,
+                source TEXT,
+                environment TEXT,
+                service_name TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                resolved_at TEXT,
+                tenant_id TEXT NOT NULL,
+                FOREIGN KEY (tenant_id) REFERENCES tenants(id)
+            );
+            CREATE TABLE IF NOT EXISTS investigations (
+                id TEXT PRIMARY KEY,
+                incident_id TEXT NOT NULL,
+                investigation_number TEXT NOT NULL UNIQUE,
+                status TEXT NOT NULL,
+                summary TEXT,
+                suspected_root_cause TEXT,
+                report TEXT,
+                thread_id TEXT,
+                workflow_status TEXT,
+                last_error TEXT,
+                planner_used INTEGER,
+                planner_status TEXT,
+                planner_error TEXT,
+                started_at TEXT NOT NULL,
+                completed_at TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                tenant_id TEXT NOT NULL,
+                FOREIGN KEY (incident_id) REFERENCES incidents(id) ON DELETE RESTRICT,
+                FOREIGN KEY (tenant_id) REFERENCES tenants(id)
+            );
         """)
         now = datetime.now(timezone.utc).isoformat()
-        conn.execute("INSERT INTO tenants (id, status, created_at) VALUES (?, ?, ?)", ("tenant-a", "active", now))
+        conn.execute(
+            "INSERT INTO tenants (id, status, created_at) VALUES (?, ?, ?)",
+            ("tenant-a", "active", now),
+        )
         conn.commit()
     finally:
         conn.close()
@@ -2557,7 +2797,9 @@ def test_gap_b_existing_quarantine_corrupted_integrity_failure(
     qdb = quarantine_files[0]
     conn = sqlite3.connect(str(qdb))
     try:
-        conn.execute("UPDATE quarantine_threads SET checkpoint_count = 999 WHERE thread_id = 'orphaned-1'")
+        conn.execute(
+            "UPDATE quarantine_threads SET checkpoint_count = 999 WHERE thread_id = 'orphaned-1'"
+        )
         conn.commit()
     finally:
         conn.close()
@@ -2587,7 +2829,7 @@ def test_gap_b_existing_unrelated_target_database_preserved(
     unrelated_manifest = unrelated_db.with_suffix(".manifest.json")
     unrelated_manifest.write_text(json.dumps({"operation_id": "other-operation"}))
 
-    manifest = execute_migration(shared_db, app_db, ckpt_dir, registry_db)
+    execute_migration(shared_db, app_db, ckpt_dir, registry_db)
 
     # Unrelated database must still exist
     assert unrelated_db.exists()
@@ -2598,6 +2840,7 @@ def test_gap_b_existing_unrelated_target_database_preserved(
 # =============================================================================
 # Gap E — Rollback Safety
 # =============================================================================
+
 
 def test_gap_e_normal_rollback(
     shared_checkpoint_db: Path,
@@ -2656,7 +2899,9 @@ def test_gap_e_modified_tenant_target_after_migration(
     target_db = Path(target_plan["target_path"])
     conn = sqlite3.connect(str(target_db))
     try:
-        conn.execute("UPDATE checkpoints SET checkpoint = ? WHERE thread_id = 'thread-1'", (b"tampered",))
+        conn.execute(
+            "UPDATE checkpoints SET checkpoint = ? WHERE thread_id = 'thread-1'", (b"tampered",)
+        )
         conn.commit()
     finally:
         conn.close()
@@ -2760,6 +3005,7 @@ def test_gap_e_missing_or_malformed_manifest(
 def test_gap_e_symlink_path_traversal_rejected(tmp_path: Path) -> None:
     """Symlink/path traversal attempt where supported: rejected."""
     import os
+
     if os.name != "posix":
         pytest.skip("symlink test requires POSIX")
 
@@ -2801,7 +3047,7 @@ def test_gap_e_unrelated_database_in_checkpoint_directory(
     _make_simple_app_db(app_db, "thread-1", "tenant-a", "active")
     _make_simple_registry(registry_db, "tenant-a", "active")
 
-    manifest = execute_migration(shared_db, app_db, ckpt_dir, registry_db)
+    execute_migration(shared_db, app_db, ckpt_dir, registry_db)
 
     # Create an unrelated database in the checkpoint directory
     unrelated_db = ckpt_dir / "unrelated.sqlite"
@@ -2877,15 +3123,25 @@ def test_gap_e_quarantine_database_modified_after_migration(
     # Create shared DB with an orphaned thread (will be quarantined)
     with SqliteSaver.from_conn_string(str(shared_db)) as saver:
         checkpoint = Checkpoint(
-            v=1, ts=datetime.now(timezone.utc).isoformat(), id=str(uuid.uuid4()),
-            channel_values={"orphaned": True}, channel_versions={}, versions_seen={},
+            v=1,
+            ts=datetime.now(timezone.utc).isoformat(),
+            id=str(uuid.uuid4()),
+            channel_values={"orphaned": True},
+            channel_versions={},
+            versions_seen={},
         )
         metadata = CheckpointMetadata(
-            source="test", step=1, parents={}, thread_id="orphaned-1", namespace="",
+            source="test",
+            step=1,
+            parents={},
+            thread_id="orphaned-1",
+            namespace="",
         )
         saver.put(
             {"configurable": {"thread_id": "orphaned-1", "checkpoint_ns": ""}},
-            checkpoint, metadata, {},
+            checkpoint,
+            metadata,
+            {},
         )
 
     # App DB with no investigation for orphaned-1 -> it will be orphaned
@@ -2893,12 +3149,56 @@ def test_gap_e_quarantine_database_modified_after_migration(
     try:
         conn.execute("PRAGMA foreign_keys = ON")
         conn.executescript("""
-            CREATE TABLE IF NOT EXISTS tenants (id TEXT PRIMARY KEY, status TEXT NOT NULL, created_at TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS incidents (id TEXT PRIMARY KEY, incident_number TEXT NOT NULL UNIQUE, title TEXT NOT NULL, description TEXT, severity TEXT NOT NULL, priority TEXT NOT NULL, status TEXT NOT NULL, source TEXT, environment TEXT, service_name TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, resolved_at TEXT, tenant_id TEXT NOT NULL, FOREIGN KEY (tenant_id) REFERENCES tenants(id));
-            CREATE TABLE IF NOT EXISTS investigations (id TEXT PRIMARY KEY, incident_id TEXT NOT NULL, investigation_number TEXT NOT NULL UNIQUE, status TEXT NOT NULL, summary TEXT, suspected_root_cause TEXT, report TEXT, thread_id TEXT, workflow_status TEXT, last_error TEXT, planner_used INTEGER, planner_status TEXT, planner_error TEXT, started_at TEXT NOT NULL, completed_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, tenant_id TEXT NOT NULL, FOREIGN KEY (incident_id) REFERENCES incidents(id) ON DELETE RESTRICT, FOREIGN KEY (tenant_id) REFERENCES tenants(id));
+            CREATE TABLE IF NOT EXISTS tenants (
+                id TEXT PRIMARY KEY,
+                status TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS incidents (
+                id TEXT PRIMARY KEY,
+                incident_number TEXT NOT NULL UNIQUE,
+                title TEXT NOT NULL,
+                description TEXT,
+                severity TEXT NOT NULL,
+                priority TEXT NOT NULL,
+                status TEXT NOT NULL,
+                source TEXT,
+                environment TEXT,
+                service_name TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                resolved_at TEXT,
+                tenant_id TEXT NOT NULL,
+                FOREIGN KEY (tenant_id) REFERENCES tenants(id)
+            );
+            CREATE TABLE IF NOT EXISTS investigations (
+                id TEXT PRIMARY KEY,
+                incident_id TEXT NOT NULL,
+                investigation_number TEXT NOT NULL UNIQUE,
+                status TEXT NOT NULL,
+                summary TEXT,
+                suspected_root_cause TEXT,
+                report TEXT,
+                thread_id TEXT,
+                workflow_status TEXT,
+                last_error TEXT,
+                planner_used INTEGER,
+                planner_status TEXT,
+                planner_error TEXT,
+                started_at TEXT NOT NULL,
+                completed_at TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                tenant_id TEXT NOT NULL,
+                FOREIGN KEY (incident_id) REFERENCES incidents(id) ON DELETE RESTRICT,
+                FOREIGN KEY (tenant_id) REFERENCES tenants(id)
+            );
         """)
         now = datetime.now(timezone.utc).isoformat()
-        conn.execute("INSERT INTO tenants (id, status, created_at) VALUES (?, ?, ?)", ("tenant-a", "active", now))
+        conn.execute(
+            "INSERT INTO tenants (id, status, created_at) VALUES (?, ?, ?)",
+            ("tenant-a", "active", now),
+        )
         conn.commit()
     finally:
         conn.close()
@@ -2914,7 +3214,9 @@ def test_gap_e_quarantine_database_modified_after_migration(
     qdb = quarantine_files[0]
     conn = sqlite3.connect(str(qdb))
     try:
-        conn.execute("UPDATE quarantine_threads SET checkpoint_count = 999 WHERE thread_id = 'orphaned-1'")
+        conn.execute(
+            "UPDATE quarantine_threads SET checkpoint_count = 999 WHERE thread_id = 'orphaned-1'"
+        )
         conn.commit()
     finally:
         conn.close()
@@ -2930,6 +3232,7 @@ def test_gap_e_quarantine_database_modified_after_migration(
 # =============================================================================
 # Registry Fail-Closed Behavior
 # =============================================================================
+
 
 def test_registry_missing_prevents_execution(
     shared_checkpoint_db: Path,

@@ -33,7 +33,6 @@ from backend.app.agent.models import InvestigationPlan
 from backend.app.auth.models import TenantContext
 from backend.app.incidents import IncidentService
 from backend.app.incidents.database import ApplicationDatabase
-from backend.app.storage.migrations import run_migration
 from backend.app.llm.base import LLMResult, LLMUsage
 from backend.app.llm.exceptions import (
     LLMRefusalError,
@@ -48,6 +47,7 @@ from backend.app.rag.models import (
     RAGResponse,
     RetrievedEvidence,
 )
+from backend.app.storage.migrations import run_migration
 
 from .config import EvaluationSettings, get_evaluation_settings
 from .metrics import average
@@ -363,9 +363,7 @@ def _provision_evaluation_database(db_path: str, tenant: TenantContext) -> None:
         connection.close()
 
 
-def _run_scenario(
-    scenario: Scenario, runtime: Any, settings: EvaluationSettings
-) -> CaseResult:
+def _run_scenario(scenario: Scenario, runtime: Any, settings: EvaluationSettings) -> CaseResult:
     started = time.perf_counter()
     failures: list[str] = []
     directory = Path(tempfile.mkdtemp(prefix="opspilot-rel-eval-"))
@@ -473,18 +471,12 @@ def _run_scenario(
                 duration_ms=(time.perf_counter() - started) * 1000,
             )
 
-        investigation = service.get_investigation(
-            started_response.investigation_id, tenant=tenant
-        )
+        investigation = service.get_investigation(started_response.investigation_id, tenant=tenant)
         thread_id = investigation.thread_id
         state = dict(
-            orchestration.agent.graph.get_state(
-                {"configurable": {"thread_id": thread_id}}
-            ).values
+            orchestration.agent.graph.get_state({"configurable": {"thread_id": thread_id}}).values
         )
-        evidence = service.list_evidence(
-            started_response.investigation_id, tenant=tenant
-        )
+        evidence = service.list_evidence(started_response.investigation_id, tenant=tenant)
         report = investigation.report or {}
         observed_valid = started_response.report_valid
         paused = started_response.workflow_status == scenario.expect_start_status
@@ -495,9 +487,7 @@ def _run_scenario(
                 f"{scenario.expect_start_status!r}"
             )
         if observed_valid != scenario.expect_report_valid:
-            failures.append(
-                f"report_valid {observed_valid} != {scenario.expect_report_valid}"
-            )
+            failures.append(f"report_valid {observed_valid} != {scenario.expect_report_valid}")
         if not scenario.expect_report_valid:
             if report.get("generation_status") != "provider_error":
                 failures.append("failed report was not persisted as provider_error")
@@ -546,8 +536,7 @@ def _run_scenario(
             # invent a resume rather than completing on an empty checkpoint.
             with sqlite3.connect(app_db, timeout=30) as conn:
                 conn.execute(
-                    "UPDATE investigations SET thread_id = NULL "
-                    "WHERE id = ? AND tenant_id = ?",
+                    "UPDATE investigations SET thread_id = NULL WHERE id = ? AND tenant_id = ?",
                     (started_response.investigation_id, tenant.tenant_id),
                 )
 
@@ -567,7 +556,10 @@ def _run_scenario(
             if scenario.fault == "checkpoint":
                 try:
                     orchestration.approve_investigation(
-                        started_response.investigation_id, "approved", reason="benchmark", tenant=tenant
+                        started_response.investigation_id,
+                        "approved",
+                        reason="benchmark",
+                        tenant=tenant,
                     )
                     failures.append("approval succeeded with no checkpoint state")
                 except Exception as exc:  # noqa: BLE001
@@ -607,9 +599,7 @@ def _run_scenario(
                         failures.append("duplicate approval was accepted")
                     except Exception as exc:  # noqa: BLE001
                         if type(exc).__name__ != "InvalidStateTransitionError":
-                            failures.append(
-                                f"duplicate approval raised {type(exc).__name__}"
-                            )
+                            failures.append(f"duplicate approval raised {type(exc).__name__}")
                     approvals = service.list_approvals(
                         investigation_id=started_response.investigation_id,
                         tenant=tenant,
@@ -624,9 +614,7 @@ def _run_scenario(
                     final_status = investigation.workflow_status
 
         if final_status != scenario.expect_final_status:
-            failures.append(
-                f"final workflow {final_status!r} != {scenario.expect_final_status!r}"
-            )
+            failures.append(f"final workflow {final_status!r} != {scenario.expect_final_status!r}")
         if scenario.expect_final_status == "failed":
             if investigation.status != "failed":
                 failures.append("investigation status was not failed")
@@ -706,9 +694,7 @@ def evaluate_reliability(
     owns_runtime = runtime is None
     runtime = runtime or build_retrieval_runtime("offline")
     try:
-        results = [
-            _run_scenario(scenario, runtime, settings) for scenario in scenarios
-        ]
+        results = [_run_scenario(scenario, runtime, settings) for scenario in scenarios]
     finally:
         if owns_runtime:
             runtime.close()
@@ -718,9 +704,7 @@ def evaluate_reliability(
     # expected exception instead of being silently counted as report failures.
     observed = [r for r in results if r.metrics.get("report_valid") is not None]
     failure_rows = [r for r in observed if not r.metrics["report_valid"]]
-    non_llm_rows = [
-        r for r in results if int(r.case_id.split("-")[1]) >= 9
-    ]
+    non_llm_rows = [r for r in results if int(r.case_id.split("-")[1]) >= 9]
     completed_failures = sum(
         1
         for r in failure_rows
@@ -738,12 +722,8 @@ def evaluate_reliability(
         "failed_report_scenarios": len(failure_rows),
         "failed_reports_completed_count": completed_failures,
         "non_llm_fault_scenarios": len(non_llm_rows),
-        "non_llm_fault_pass_rate": average(
-            1.0 if r.passed else 0.0 for r in non_llm_rows
-        ),
-        "false_completion_count": sum(
-            1 for r in results if r.metrics.get("false_completion")
-        ),
+        "non_llm_fault_pass_rate": average(1.0 if r.passed else 0.0 for r in non_llm_rows),
+        "false_completion_count": sum(1 for r in results if r.metrics.get("false_completion")),
         "failed_report_blocking_rate": average(
             1.0
             if r.metrics.get("final_status") != "completed"

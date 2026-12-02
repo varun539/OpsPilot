@@ -22,7 +22,7 @@ from backend.app.auth.models import TenantContext
 from backend.app.auth.tenant import is_valid_tenant_id
 from backend.app.incidents.database import ApplicationDatabase
 from backend.app.incidents.repository import IncidentRepository
-from backend.app.retrieval_scope import MissingTenantContextError, require_tenant_scope
+from backend.app.retrieval_scope import require_tenant_scope
 
 
 class ThreadOwnershipError(Exception):

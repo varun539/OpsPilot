@@ -15,7 +15,6 @@ import time
 import jwt
 import pytest
 from conftest import provision_tenant_database
-from conftest import provision_tenant_database
 from fastapi.testclient import TestClient
 
 from backend.app.auth.config import AuthSettings

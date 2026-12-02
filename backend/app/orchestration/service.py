@@ -11,8 +11,8 @@ from typing import Any
 
 from backend.app.agent import OpsPilotAgent
 from backend.app.agent.models import InvestigationRequest
-from backend.app.agent.tenant_graph import TenantGraphManager
 from backend.app.agent.tenant_checkpoints import TenantCheckpointerManager
+from backend.app.agent.tenant_graph import TenantGraphManager
 from backend.app.agent.thread_ownership import SqlThreadOwnershipResolver
 from backend.app.auth.models import TenantContext
 from backend.app.error_safety import (

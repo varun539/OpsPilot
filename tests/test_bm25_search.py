@@ -4,6 +4,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from conftest import provision_tenant_database
 
 from backend.app.auth.models import TenantContext
 from backend.app.embeddings import EmbeddedChunk
@@ -11,7 +12,6 @@ from backend.app.retrieval import BM25SearchEngine
 from backend.app.retrieval_scope import synthetic_corpus_gate
 from backend.app.tenant_registry import TenantRegistry
 from backend.app.vectorstore import ChromaVectorStore
-from conftest import provision_tenant_database
 
 pytestmark = pytest.mark.filterwarnings
 TENANT = TenantContext("test-tenant-01", "test-operator")

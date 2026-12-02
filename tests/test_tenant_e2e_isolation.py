@@ -9,12 +9,14 @@ All storage is temporary (tmp_path): no persistent ./chroma, no production DB,
 no external LLM calls, production isolation gate remains closed.
 """
 
+# ruff: noqa: E402
+
 from __future__ import annotations
 
 import re
 import sqlite3
+import sys
 import threading
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -29,6 +31,7 @@ from backend.app.agent.models import InvestigationPlan
 from backend.app.auth.config import AuthSettings
 from backend.app.auth.models import TenantContext
 from backend.app.embeddings import EXPECTED_DIMENSION
+from backend.app.incidents.database import ApplicationDatabase
 from backend.app.indexing.indexer import index_knowledge_base
 from backend.app.main import create_app
 from backend.app.rag.generator import RAGService
@@ -42,11 +45,10 @@ from backend.app.storage.migrations import run_migration
 from backend.app.tenant_registry import TenantRegistry
 from backend.app.tenant_retrieval_settings import TenantRetrievalSettingsService
 from backend.app.vectorstore import ChromaVectorStore
-from backend.app.incidents.database import ApplicationDatabase
 from tests.ai_fakes import StubEmbeddingModel
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-import sys
+
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
@@ -232,15 +234,15 @@ def _create_kb_documents(tmp_path: Path, tenant_id: str) -> Path:
         lines.append("")
         lines.append(f"# {doc_data['title']}")
         lines.append(f"This is synthetic document {doc_id} for tenant {tenant_id}.")
-        lines.append(
-            "It contains test content for adversarial isolation testing."
-        )
+        lines.append("It contains test content for adversarial isolation testing.")
         doc_path.write_text("\n".join(lines), encoding="utf-8")
 
     return kb_root
 
 
-def _index_kb(store: ChromaVectorStore, model: StubEmbeddingModel, tenant_id: str, kb_dir: Path) -> None:
+def _index_kb(
+    store: ChromaVectorStore, model: StubEmbeddingModel, tenant_id: str, kb_dir: Path
+) -> None:
     """Index a tenant's knowledge base into a Chroma store."""
     index_knowledge_base(
         tenant_id=tenant_id,
@@ -379,6 +381,7 @@ def two_tenant_env(tmp_path: Path) -> dict[str, Any]:
 # Shared Chroma store helper for direct retrieval isolation tests
 # --------------------------------------------------------------------------- #
 
+
 @pytest.fixture
 def shared_store_env(tmp_path: Path) -> dict[str, Any]:
     """Build one Chroma store indexed with both tenants' knowledge bases.
@@ -430,6 +433,7 @@ def shared_store_env(tmp_path: Path) -> dict[str, Any]:
 # Stage 3 — End-to-end authenticated API workflow
 # --------------------------------------------------------------------------- #
 
+
 class TestEndToEndWorkflow:
     """Each tenant runs a full investigation workflow through real API routes."""
 
@@ -453,7 +457,7 @@ class TestEndToEndWorkflow:
     def test_tenant_a_full_investigation_workflow(self, two_tenant_env: dict[str, Any]) -> None:
         """Tenant A: incident -> investigation -> evidence -> approval -> report -> history."""
         client = two_tenant_env["client_a"]
-        tenant_ctx = two_tenant_env["tenant_a_ctx"]
+        two_tenant_env["tenant_a_ctx"]
 
         incident, investigation = self._start_investigation(client)
         assert investigation["incident_id"] == incident["id"]
@@ -527,6 +531,7 @@ class TestEndToEndWorkflow:
 # Stage 4 — Cross-tenant adversarial tests: Knowledge isolation (1-10)
 # --------------------------------------------------------------------------- #
 
+
 class TestKnowledgeIsolation:
     """Direct engine-level retrieval isolation between two shared-store tenants."""
 
@@ -556,9 +561,7 @@ class TestKnowledgeIsolation:
             assert doc.metadata.get("tenant_id") == TENANT_B
             assert TENANT_A not in doc.metadata.get("source_doc_id", "")
 
-    def test_a_cannot_retrieve_b_exclusive_content(
-        self, shared_store_env: dict[str, Any]
-    ) -> None:
+    def test_a_cannot_retrieve_b_exclusive_content(self, shared_store_env: dict[str, Any]) -> None:
         results = shared_store_env["semantic_a"].search(
             f"Tenant {TENANT_B} Document",
             tenant=shared_store_env["tenant_a_ctx"],
@@ -567,9 +570,7 @@ class TestKnowledgeIsolation:
         for doc in results:
             assert doc.metadata.get("tenant_id") == TENANT_A
 
-    def test_b_cannot_retrieve_a_exclusive_content(
-        self, shared_store_env: dict[str, Any]
-    ) -> None:
+    def test_b_cannot_retrieve_a_exclusive_content(self, shared_store_env: dict[str, Any]) -> None:
         results = shared_store_env["semantic_b"].search(
             f"Tenant {TENANT_A} Document",
             tenant=shared_store_env["tenant_b_ctx"],
@@ -578,9 +579,7 @@ class TestKnowledgeIsolation:
         for doc in results:
             assert doc.metadata.get("tenant_id") == TENANT_B
 
-    def test_bm25_statistics_remain_tenant_local(
-        self, shared_store_env: dict[str, Any]
-    ) -> None:
+    def test_bm25_statistics_remain_tenant_local(self, shared_store_env: dict[str, Any]) -> None:
         results_a = shared_store_env["hybrid_a"].bm25_engine.search(
             "api framework",
             tenant=shared_store_env["tenant_a_ctx"],
@@ -607,9 +606,7 @@ class TestKnowledgeIsolation:
         for doc in results:
             assert doc.metadata.get("tenant_id") == TENANT_A
 
-    def test_legacy_tenantless_records_excluded(
-        self, shared_store_env: dict[str, Any]
-    ) -> None:
+    def test_legacy_tenantless_records_excluded(self, shared_store_env: dict[str, Any]) -> None:
         client = chromadb.PersistentClient(path=str(shared_store_env["chroma_path"]))
         collection = client.get_collection("opspilot_embeddings")
 
@@ -741,6 +738,7 @@ class TestKnowledgeIsolation:
 # Stage 4 — Cross-tenant adversarial tests: API and evidence isolation (11-17)
 # --------------------------------------------------------------------------- #
 
+
 class TestAPIEvidenceIsolation:
     """API-level cross-tenant access must be refused."""
 
@@ -792,7 +790,9 @@ class TestAPIEvidenceIsolation:
         resp_b = client_b.post(f"/api/v1/incidents/{incident_b['id']}/investigations")
         investigation_b = resp_b.json()
 
-        resp_a = client_a.get(f"/api/v1/investigations/{investigation_b['investigation_id']}/evidence")
+        resp_a = client_a.get(
+            f"/api/v1/investigations/{investigation_b['investigation_id']}/evidence"
+        )
         assert resp_a.status_code == 404
 
     def test_tenant_a_cannot_retrieve_tenant_b_approval(
@@ -809,7 +809,9 @@ class TestAPIEvidenceIsolation:
         resp_b = client_b.post(f"/api/v1/incidents/{incident_b['id']}/investigations")
         investigation_b = resp_b.json()
 
-        resp_a = client_a.get(f"/api/v1/investigations/{investigation_b['investigation_id']}/approval")
+        resp_a = client_a.get(
+            f"/api/v1/investigations/{investigation_b['investigation_id']}/approval"
+        )
         assert resp_a.status_code == 404
 
     def test_tenant_a_cannot_retrieve_tenant_b_incident_history(
@@ -821,7 +823,11 @@ class TestAPIEvidenceIsolation:
         for i in range(3):
             client_b.post(
                 "/api/v1/incidents",
-                json={"title": f"B's Incident {i}", "description": f"B incident {i}", "severity": "high"},
+                json={
+                    "title": f"B's Incident {i}",
+                    "description": f"B incident {i}",
+                    "severity": "high",
+                },
             )
 
         resp_a = client_a.get("/api/v1/incidents")
@@ -839,7 +845,11 @@ class TestAPIEvidenceIsolation:
         for i in range(2):
             client_b.post(
                 "/api/v1/incidents",
-                json={"title": f"B's Incident {i}", "description": "B incident", "severity": "high"},
+                json={
+                    "title": f"B's Incident {i}",
+                    "description": "B incident",
+                    "severity": "high",
+                },
             )
 
         resp_a = client_a.get("/api/v1/dashboard/stats")
@@ -873,7 +883,9 @@ class TestAPIEvidenceIsolation:
         _, investigation_b = self._b_investigation(client_b)
         _, investigation_a = self._b_investigation(client_a)
 
-        resp_a = client_a.get(f"/api/v1/investigations/{investigation_a['investigation_id']}/evidence")
+        resp_a = client_a.get(
+            f"/api/v1/investigations/{investigation_a['investigation_id']}/evidence"
+        )
         assert resp_a.status_code == 200
         evidence_a = resp_a.json()
         for item in evidence_a:
@@ -895,7 +907,7 @@ class TestAPIEvidenceIsolation:
         self, two_tenant_env: dict[str, Any]
     ) -> None:
         from backend.app.rag.citation_validator import CitationValidator
-        from backend.app.rag.models import RetrievedEvidence, InvestigationReport
+        from backend.app.rag.models import InvestigationReport, RetrievedEvidence
 
         validator = CitationValidator()
         foreign_evidence = RetrievedEvidence(
@@ -931,8 +943,8 @@ class TestAPIEvidenceIsolation:
     def test_manually_constructed_foreign_retrieved_evidence_rejected(
         self, two_tenant_env: dict[str, Any]
     ) -> None:
-        from backend.app.retrieval_scope import require_result_owner
         from backend.app.rag.models import RetrievedEvidence
+        from backend.app.retrieval_scope import require_result_owner
 
         fake_evidence = RetrievedEvidence(
             chunk_id=f"{TENANT_A}#KB-001::chunk::0000::tok::0000",
@@ -941,14 +953,13 @@ class TestAPIEvidenceIsolation:
         )
 
         with pytest.raises(Exception):
-            require_result_owner(
-                fake_evidence, TenantContext(TENANT_A, TENANT_SUBJECT)
-            )
+            require_result_owner(fake_evidence, TenantContext(TENANT_A, TENANT_SUBJECT))
 
 
 # --------------------------------------------------------------------------- #
 # Stage 4 — Cross-tenant adversarial tests: Agent and checkpoint boundaries (18-26)
 # --------------------------------------------------------------------------- #
+
 
 class TestAgentCheckpointBoundaries:
     """Agent invocation and checkpoint isolation between tenants."""
@@ -959,8 +970,8 @@ class TestAgentCheckpointBoundaries:
         """Concurrent investigations see their own tenant via graph context."""
         from backend.app.agent.context import tenant_from_context
         from backend.app.auth.models import TenantContext
-        from backend.app.incidents.service import IncidentService
         from backend.app.incidents.database import ApplicationDatabase
+        from backend.app.incidents.service import IncidentService
 
         db = ApplicationDatabase(str(two_tenant_env["db_path"]))
         db.initialize()
@@ -968,13 +979,13 @@ class TestAgentCheckpointBoundaries:
 
         ctx_a = TenantContext(TENANT_A, TENANT_SUBJECT)
         ctx_b = TenantContext(TENANT_B, TENANT_SUBJECT)
-        incident_a = incident_service.create_incident(
+        incident_service.create_incident(
             title="A's Incident",
             description="Tenant A incident",
             severity="high",
             tenant=ctx_a,
         )
-        incident_b = incident_service.create_incident(
+        incident_service.create_incident(
             title="B's Incident",
             description="Tenant B incident",
             severity="high",
@@ -1044,7 +1055,7 @@ class TestAgentCheckpointBoundaries:
         client_b = two_tenant_env["client_b"]
 
         _, investigation_b = TestAPIEvidenceIsolation._b_investigation(client_b)
-        thread_b = client_b.get(
+        client_b.get(
             f"/api/v1/investigations/{investigation_b['investigation_id']}"
         ).json()["thread_id"]
 
@@ -1108,12 +1119,11 @@ class TestAgentCheckpointBoundaries:
 # Stage 4 — Cross-tenant adversarial tests: Authentication and RBAC (27-32)
 # --------------------------------------------------------------------------- #
 
+
 class TestAuthenticationRBAC:
     """Authentication failures and role enforcement are fail-closed."""
 
-    def test_missing_tenant_context_fails_closed(
-        self, shared_store_env: dict[str, Any]
-    ) -> None:
+    def test_missing_tenant_context_fails_closed(self, shared_store_env: dict[str, Any]) -> None:
         """Retrieval without a TenantContext raises before any corpus read."""
         with pytest.raises(Exception):
             shared_store_env["hybrid_a"].search(
@@ -1147,11 +1157,9 @@ class TestAuthenticationRBAC:
         )
         assert resp.status_code in (401, 403)
 
-    def test_viewer_cannot_perform_operator_mutations(
-        self, two_tenant_env: dict[str, Any]
-    ) -> None:
+    def test_viewer_cannot_perform_operator_mutations(self, two_tenant_env: dict[str, Any]) -> None:
         """Viewer role cannot create incidents (operator mutation)."""
-        settings = AuthSettings(
+        AuthSettings(
             auth_mode="development",
             dev_auth_enabled=True,
             host="127.0.0.1",
@@ -1222,9 +1230,7 @@ class TestAuthenticationRBAC:
 
         # Inactive tenant: flip A to suspended and confirm retrieval blocked.
         conn = sqlite3.connect(str(shared_store_env["db_path"]))
-        conn.execute(
-            "UPDATE tenants SET status = 'suspended' WHERE id = ?", (TENANT_A,)
-        )
+        conn.execute("UPDATE tenants SET status = 'suspended' WHERE id = ?", (TENANT_A,))
         conn.commit()
         conn.close()
 
@@ -1239,6 +1245,7 @@ class TestAuthenticationRBAC:
 # --------------------------------------------------------------------------- #
 # Stage 4 — Cross-tenant adversarial tests: Retrieval activation controls (33-37)
 # --------------------------------------------------------------------------- #
+
 
 class TestRetrievalActivationControls:
     """Retrieval is gated by production kill switch, tenant setting, and lifecycle."""
@@ -1274,9 +1281,7 @@ class TestRetrievalActivationControls:
         """Suspended tenant cannot retrieve even with retrieval_enabled=1."""
         db_path = shared_store_env["db_path"]
         conn = sqlite3.connect(str(db_path))
-        conn.execute(
-            "UPDATE tenants SET status = 'suspended' WHERE id = ?", (TENANT_A,)
-        )
+        conn.execute("UPDATE tenants SET status = 'suspended' WHERE id = ?", (TENANT_A,))
         conn.commit()
         conn.close()
 
@@ -1320,9 +1325,7 @@ class TestRetrievalActivationControls:
         # Build an engine for the empty tenant over store_a (which has no empty-tenant docs).
         store_a = two_tenant_env["store_a"]
         model = StubEmbeddingModel()
-        hybrid_empty, _, _ = _build_tenant_engine(
-            store_a, model, db_path, "tenant-empty"
-        )
+        hybrid_empty, _, _ = _build_tenant_engine(store_a, model, db_path, "tenant-empty")
 
         results = hybrid_empty.search(
             "test",
@@ -1340,6 +1343,7 @@ class TestRetrievalActivationControls:
 # --------------------------------------------------------------------------- #
 # Stage 5 — Evidence-backed report quality tests
 # --------------------------------------------------------------------------- #
+
 
 class TestEvidenceReportQuality:
     """Reports cite only retrieved, tenant-owned evidence; no fabrication."""
@@ -1365,7 +1369,9 @@ class TestEvidenceReportQuality:
             for chunk_id in re.findall(r"chunk_id: (\S+)", text):
                 assert chunk_id.startswith(f"{TENANT_A}#"), f"foreign chunk cited: {chunk_id}"
 
-    def _start_investigation_from_client(self, client: TestClient) -> tuple[dict[str, Any], dict[str, Any]]:
+    def _start_investigation_from_client(
+        self, client: TestClient
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
         resp = client.post(
             "/api/v1/incidents",
             json={"title": "Report quality incident", "description": "x", "severity": "high"},
@@ -1387,7 +1393,7 @@ class TestEvidenceReportQuality:
         assert resp.status_code == 200
         evidence = resp.json()
         for item in evidence:
-            source = str(item.get("source", ""))
+            str(item.get("source", ""))
             meta = item.get("metadata", {}) or {}
             if meta.get("tenant_id"):
                 assert meta["tenant_id"] == TENANT_A
@@ -1414,9 +1420,7 @@ class TestEvidenceReportQuality:
             for chunk_id in cited:
                 assert chunk_id.startswith(f"{TENANT_A}#")
 
-    def test_no_fabricated_citation_accepted(
-        self, two_tenant_env: dict[str, Any]
-    ) -> None:
+    def test_no_fabricated_citation_accepted(self, two_tenant_env: dict[str, Any]) -> None:
         from backend.app.rag.citation_validator import CitationValidator
 
         validator = CitationValidator()
@@ -1482,9 +1486,7 @@ class TestEvidenceReportQuality:
             for chunk_id in re.findall(r"chunk_id: (\S+)", text):
                 assert chunk_id.startswith(f"{TENANT_A}#"), f"B chunk reached A's LLM: {chunk_id}"
 
-    def test_error_handling_remains_sanitized(
-        self, two_tenant_env: dict[str, Any]
-    ) -> None:
+    def test_error_handling_remains_sanitized(self, two_tenant_env: dict[str, Any]) -> None:
         client_a = two_tenant_env["client_a"]
 
         resp = client_a.get("/api/v1/incidents/non-existent-id")
@@ -1499,6 +1501,7 @@ class TestEvidenceReportQuality:
 # --------------------------------------------------------------------------- #
 # Stage 6 — Frontend/backend integration verification (source + API tested)
 # --------------------------------------------------------------------------- #
+
 
 class TestFrontendIntegration:
     """Frontend-reachable API flows verified via TestClient (no browser)."""
@@ -1638,6 +1641,7 @@ class TestFrontendIntegration:
 # --------------------------------------------------------------------------- #
 # Stage 8 — Production security invariants
 # --------------------------------------------------------------------------- #
+
 
 class TestProductionInvariants:
     """Production security invariants hold throughout this stage."""

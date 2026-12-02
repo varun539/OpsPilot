@@ -65,7 +65,10 @@ def test_exact_repeat_provisioning(tmp_path: Path) -> None:
 
     connection = _connect(db)
     try:
-        assert connection.execute("SELECT COUNT(*) FROM tenants WHERE id = ?", ("acme",)).fetchone()[0] == 1
+        assert (
+            connection.execute("SELECT COUNT(*) FROM tenants WHERE id = ?", ("acme",)).fetchone()[0]
+            == 1
+        )
     finally:
         connection.close()
 
@@ -77,7 +80,12 @@ def test_conflicting_tenant_id(tmp_path: Path) -> None:
 
     connection = _connect(db)
     try:
-        assert connection.execute("SELECT status FROM tenants WHERE id = ?", ("acme",)).fetchone()["status"] == "active"
+        assert (
+            connection.execute("SELECT status FROM tenants WHERE id = ?", ("acme",)).fetchone()[
+                "status"
+            ]
+            == "active"
+        )
     finally:
         connection.close()
 
@@ -88,7 +96,12 @@ def test_invalid_tenant_id(tmp_path: Path) -> None:
 
     connection = _connect(db)
     try:
-        assert connection.execute("SELECT COUNT(*) FROM tenants WHERE id = ?", ("bad/tenant",)).fetchone()[0] == 0
+        assert (
+            connection.execute(
+                "SELECT COUNT(*) FROM tenants WHERE id = ?", ("bad/tenant",)
+            ).fetchone()[0]
+            == 0
+        )
     finally:
         connection.close()
 
@@ -156,9 +169,12 @@ def test_concurrent_provisioning_attempts(tmp_path: Path) -> None:
     assert errors == []
     connection = _connect(db)
     try:
-        assert connection.execute(
-            "SELECT COUNT(*) FROM tenants WHERE id = ?", ("shared-tenant",)
-        ).fetchone()[0] == 1
+        assert (
+            connection.execute(
+                "SELECT COUNT(*) FROM tenants WHERE id = ?", ("shared-tenant",)
+            ).fetchone()[0]
+            == 1
+        )
     finally:
         connection.close()
 
@@ -218,11 +234,12 @@ def test_no_default_database_path_is_silently_selected(
 
 def test_no_tenant_provisioning_through_api_or_mcp(tmp_path: Path) -> None:
     db = provision_tenant_database(tmp_path / "app.sqlite", tenant_id=TEST_TENANT_ID)
-    settings = None
     from backend.app.auth.config import AuthSettings
 
     settings = AuthSettings(
-        auth_mode="development", dev_auth_enabled=True, host="127.0.0.1",
+        auth_mode="development",
+        dev_auth_enabled=True,
+        host="127.0.0.1",
         dev_tenant_id=TEST_TENANT_ID,
     )
     app = create_app(
@@ -230,8 +247,8 @@ def test_no_tenant_provisioning_through_api_or_mcp(tmp_path: Path) -> None:
         checkpoint_db_path=str(tmp_path / "checkpoints.sqlite"),
         auth_settings=settings,
     )
-    with TestClient(app) as client:
-        paths = {route.path for route in app.routes}
+    with TestClient(app):
+        paths = set(app.openapi()["paths"])
         assert not any("provision" in path.lower() for path in paths)
         assert "/api/v1/tenants" not in paths
 

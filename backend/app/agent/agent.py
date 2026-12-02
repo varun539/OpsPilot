@@ -18,7 +18,6 @@ from backend.app.agent.thread_ownership import (
     ThreadAmbiguousError,
     ThreadForeignTenantError,
     ThreadNotFoundError,
-    ThreadOwnershipError,
     ThreadOwnershipResolver,
     _UnconfiguredResolver,
 )

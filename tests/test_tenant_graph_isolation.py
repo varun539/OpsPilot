@@ -13,9 +13,9 @@ from __future__ import annotations
 
 import sqlite3
 import threading
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -30,7 +30,6 @@ from backend.app.agent.thread_ownership import (
 from backend.app.auth.models import TenantContext
 from backend.app.incidents import IncidentService
 from backend.app.incidents.database import ApplicationDatabase
-from backend.app.incidents.models import InvestigationStatus
 from tests.conftest import provision_tenant_database
 
 TENANT_A_ID = "tenant-graph-a"
@@ -327,7 +326,7 @@ def test_tenant_a_investigation_writes_only_to_a_db(tmp_path: Path) -> None:
 def test_tenant_b_investigation_writes_only_to_b_db(tmp_path: Path) -> None:
     agent_a, app_db_a, ckpt_dir_a = _make_sql_agent(tmp_path, TENANT_A_ID, "t-a")
     agent_b, app_db_b, ckpt_dir_b = _make_sql_agent(tmp_path, TENANT_B_ID, "t-b")
-    ctx_a = TenantContext(TENANT_A_ID, TENANT_SUBJECT)
+    TenantContext(TENANT_A_ID, TENANT_SUBJECT)
     ctx_b = TenantContext(TENANT_B_ID, TENANT_SUBJECT)
 
     _seed_investigation(app_db_a, TENANT_A_ID, "t-a")
@@ -425,7 +424,7 @@ def test_foreign_thread_rejected_before_graph_lookup(tmp_path: Path) -> None:
     agent_a, app_db_a, ckpt_dir_a = _make_sql_agent(tmp_path, TENANT_A_ID, "t-a")
     agent_b, app_db_b, ckpt_dir_b = _make_sql_agent(tmp_path, TENANT_B_ID, "t-b")
     ctx_a = TenantContext(TENANT_A_ID, TENANT_SUBJECT)
-    ctx_b = TenantContext(TENANT_B_ID, TENANT_SUBJECT)
+    TenantContext(TENANT_B_ID, TENANT_SUBJECT)
 
     _seed_investigation(app_db_a, TENANT_A_ID, "t-a")
     _seed_investigation(app_db_b, TENANT_B_ID, "t-b")
@@ -443,7 +442,7 @@ def test_foreign_thread_rejected_before_saver_access(tmp_path: Path) -> None:
     agent_a, app_db_a, ckpt_dir_a = _make_sql_agent(tmp_path, TENANT_A_ID, "t-a")
     agent_b, app_db_b, ckpt_dir_b = _make_sql_agent(tmp_path, TENANT_B_ID, "t-b")
     ctx_a = TenantContext(TENANT_A_ID, TENANT_SUBJECT)
-    ctx_b = TenantContext(TENANT_B_ID, TENANT_SUBJECT)
+    TenantContext(TENANT_B_ID, TENANT_SUBJECT)
 
     _seed_investigation(app_db_a, TENANT_A_ID, "t-a")
     _seed_investigation(app_db_b, TENANT_B_ID, "t-b")
@@ -531,7 +530,7 @@ def test_per_tenant_graph_uses_fresh_invocation_local_context(tmp_path: Path) ->
     agent_a, app_db_a, ckpt_dir_a = _make_sql_agent(tmp_path, TENANT_A_ID, "t-a")
     agent_b, app_db_b, ckpt_dir_b = _make_sql_agent(tmp_path, TENANT_B_ID, "t-b")
     ctx_a = TenantContext(TENANT_A_ID, TENANT_SUBJECT)
-    ctx_b = TenantContext(TENANT_B_ID, TENANT_SUBJECT)
+    TenantContext(TENANT_B_ID, TENANT_SUBJECT)
 
     _seed_investigation(app_db_a, TENANT_A_ID, "t-a")
     _seed_investigation(app_db_b, TENANT_B_ID, "t-b")

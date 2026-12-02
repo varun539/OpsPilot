@@ -212,9 +212,7 @@ def _populate(store: ChromaVectorStore, n: int = CHUNKS, dim: int = DIM) -> np.n
 
 @pytest.fixture()
 def corpus(tmp_path: Path):
-    store = ChromaVectorStore(
-        persist_directory=tmp_path / "chroma", expected_dimension=DIM
-    )
+    store = ChromaVectorStore(persist_directory=tmp_path / "chroma", expected_dimension=DIM)
     vectors = _populate(store)
     spy = StoreSpy(store)
     db_path = provision_tenant_database(tmp_path / "app.sqlite", tenant_id=TENANT_A)
@@ -237,7 +235,9 @@ def _semantic(corpus, gate=None) -> SemanticSearchEngine:
 
 def _bm25(corpus, gate=None) -> BM25SearchEngine:
     return BM25SearchEngine(
-        corpus.spy, tenant_registry=corpus.registry, **({} if gate is None else {"isolation_gate": gate})
+        corpus.spy,
+        tenant_registry=corpus.registry,
+        **({} if gate is None else {"isolation_gate": gate}),
     )
 
 
@@ -357,9 +357,7 @@ def test_orchestration_forwards_verified_tenant_to_agent(tmp_path: Path) -> None
     path = provision_tenant_database(tmp_path / "app.sqlite", tenant_id=TENANT_A)
     service = IncidentService(db_path=path)
     stub = _StubAgent()
-    orchestration = InvestigationOrchestrationService(
-        incident_service=service, agent=stub
-    )
+    orchestration = InvestigationOrchestrationService(incident_service=service, agent=stub)
     incident = service.create_incident(title="a outage", tenant=A)
     orchestration.start_investigation(
         incident.id, InvestigationStartRequest(logs="ERROR a"), tenant=A
@@ -372,9 +370,7 @@ def test_orchestration_forwards_verified_tenant_to_agent(tmp_path: Path) -> None
 def test_client_filters_cannot_replace_tenant_context(corpus) -> None:
     engine = _semantic(corpus, gate=synthetic_corpus_gate())
     with pytest.raises(QueryValidationError):
-        engine.search(
-            "pool exhausted", tenant=A, filters={"tenant_id": B.tenant_id}
-        )
+        engine.search("pool exhausted", tenant=A, filters={"tenant_id": B.tenant_id})
     with pytest.raises(QueryValidationError):
         engine.search("pool exhausted", tenant=B, where={"tenant_id": A.tenant_id})
     assert corpus.spy.vector_queries == 0
@@ -447,9 +443,7 @@ def test_arbitrary_kwargs_cannot_overwrite_tenant_scope(corpus) -> None:
 
     # A scope-shaped filter is rejected below and degrades to the existing
     # insufficient-evidence response, never to an expanded query.
-    response = service.investigate(
-        "pool exhausted", tenant=A, filters={"tenant_id": B.tenant_id}
-    )
+    response = service.investigate("pool exhausted", tenant=A, filters={"tenant_id": B.tenant_id})
     assert response.generation_status in {"retrieval_error", "insufficient_evidence"}
     assert response.retrieved_evidence == []
     assert corpus.spy.vector_queries == 0
@@ -489,16 +483,17 @@ def test_hybrid_does_not_retry_without_tenant_scope(tmp_path: Path) -> None:
     bm25 = _RecordingEngine()
     db_path = provision_tenant_database(tmp_path / "app.sqlite", tenant_id=TENANT_A)
     registry = TenantRegistry(db_path)
-    
+
     class _MockStore:
         expected_dimension = 4
+
         def count_tenant(self, tenant_id: str) -> int:
             return 1
-    
+
     store = _MockStore()
     hybrid = HybridSearchEngine(
-        semantic_engine=semantic, 
-        bm25_engine=bm25, 
+        semantic_engine=semantic,
+        bm25_engine=bm25,
         store=store,
         isolation_gate=synthetic_corpus_gate(),
         tenant_registry=registry,
@@ -511,12 +506,13 @@ def test_hybrid_does_not_retry_without_tenant_scope(tmp_path: Path) -> None:
     invalid = _RaisingEngine(QueryValidationError("unsupported filter field"))
     db_path2 = provision_tenant_database(tmp_path / "app2.sqlite", tenant_id=TENANT_A)
     registry2 = TenantRegistry(db_path2)
-    
+
     class _MockStore2:
         expected_dimension = 4
+
         def count_tenant(self, tenant_id: str) -> int:
             return 1
-    
+
     store2 = _MockStore2()
     hybrid = HybridSearchEngine(
         semantic_engine=_RecordingEngine(),
@@ -534,9 +530,7 @@ def test_valid_tenant_receives_explicit_insufficient_evidence(corpus) -> None:
     engine = _hybrid(corpus)
     agent = _agent(engine)
     try:
-        state = agent.investigate(
-            InvestigationRequest(question="pool exhausted"), tenant=A
-        )
+        state = agent.investigate(InvestigationRequest(question="pool exhausted"), tenant=A)
     finally:
         agent.close()
     assert state["retrieval_results"] == []
@@ -560,18 +554,14 @@ def _evidence(tenant_id: str | None) -> dict:
 def test_evidence_without_tenant_ownership_is_rejected(corpus) -> None:
     service = RAGService(_hybrid(corpus), _NeverCalledProvider())
     with pytest.raises(EvidenceTenantError):
-        service.investigate_with_evidence(
-            "pool exhausted", [_evidence(None)], tenant=A
-        )
+        service.investigate_with_evidence("pool exhausted", [_evidence(None)], tenant=A)
     with pytest.raises(TypeError):
         service.investigate_with_evidence("pool exhausted", [_evidence(TENANT_A)])  # type: ignore[call-arg]
 
     # Control: properly owned evidence is accepted and reaches citation
     # validation (the deterministic provider double then fails generation, which
     # is a provider error, not an ownership rejection).
-    response = service.investigate_with_evidence(
-        "pool exhausted", [_evidence(TENANT_A)], tenant=A
-    )
+    response = service.investigate_with_evidence("pool exhausted", [_evidence(TENANT_A)], tenant=A)
     assert len(response.retrieved_evidence) == 1
     assert response.generation_status != "success"
 
@@ -580,9 +570,7 @@ def test_evidence_without_tenant_ownership_is_rejected(corpus) -> None:
 def test_evidence_from_another_tenant_is_rejected(corpus) -> None:
     service = RAGService(_hybrid(corpus), _NeverCalledProvider())
     with pytest.raises(EvidenceTenantError):
-        service.investigate_with_evidence(
-            "pool exhausted", [_evidence(TENANT_B)], tenant=A
-        )
+        service.investigate_with_evidence("pool exhausted", [_evidence(TENANT_B)], tenant=A)
     with pytest.raises(EvidenceTenantError):
         service.investigate_with_evidence(
             "pool exhausted", [_evidence(TENANT_A), _evidence(TENANT_B)], tenant=A

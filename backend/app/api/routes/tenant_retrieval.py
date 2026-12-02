@@ -15,13 +15,12 @@ from backend.app.api.dependencies import require_admin, require_viewer
 from backend.app.api.schemas import RetrievalSettingsResponse, RetrievalSettingsUpdateRequest
 from backend.app.auth.dependencies import get_tenant_context
 from backend.app.auth.models import TenantContext
+from backend.app.incidents.database import app_db_path
 from backend.app.retrieval_scope import PRODUCTION_ISOLATION_GATE
 from backend.app.tenant_registry import (
     TenantRegistry,
-    TenantReadinessGate,
     evaluate_tenant_readiness,
 )
-from backend.app.incidents.database import app_db_path
 from backend.app.tenant_retrieval_settings import get_tenant_retrieval_settings_service
 
 router = APIRouter(tags=["tenant-retrieval"])
@@ -33,7 +32,9 @@ def _get_db_path(request: Request) -> Path:
     if db_path is None:
         db_path = app_db_path()
     if not db_path:
-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Database not configured")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Database not configured"
+        )
     return Path(db_path)
 
 

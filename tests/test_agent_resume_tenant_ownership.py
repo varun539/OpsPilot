@@ -16,11 +16,12 @@ import threading
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
 
-from backend.app.agent import InvestigationRequest, OpsPilotAgent
+from backend.app.agent import OpsPilotAgent
 from backend.app.agent.thread_ownership import (
     InMemoryThreadOwnershipResolver,
     ResolverNotConfiguredError,
@@ -33,8 +34,6 @@ from backend.app.agent.thread_ownership import (
 from backend.app.auth.models import TenantContext
 from backend.app.incidents import IncidentService
 from backend.app.incidents.database import ApplicationDatabase
-from backend.app.incidents.models import InvestigationStatus
-from backend.app.orchestration.schemas import InvestigationStartRequest
 from backend.app.orchestration.service import InvestigationOrchestrationService
 from tests.conftest import provision_tenant_database
 
@@ -87,7 +86,9 @@ class FakeProvider:
 
 def _make_app_db(tmp_path: Path, tenant_ids: list[str]) -> Path:
     """Create a migrated app database seeded with the given tenants."""
-    db_path = provision_tenant_database(tmp_path / "app.sqlite", tenant_id=tenant_ids[0])
+    db_path = provision_tenant_database(
+        tmp_path / f"{tenant_ids[0]}.sqlite", tenant_id=tenant_ids[0]
+    )
     conn = sqlite3.connect(str(db_path))
     try:
         conn.execute("PRAGMA foreign_keys = ON")
@@ -662,7 +663,7 @@ class _AmbiguousResolver:
 def test_duplicate_thread_ownership_fails_closed(tmp_path: Path) -> None:
     """If two investigations share the same thread ID for one tenant, the
     resolver raises ThreadAmbiguousError and no checkpoint is accessed."""
-    db_path = _make_app_db(tmp_path, [TENANT_A_ID])
+    _make_app_db(tmp_path, [TENANT_A_ID])
 
     graph_invoke_calls = 0
     original_invoke = None

@@ -5,6 +5,8 @@ with explicitly provisioned tenants, temporary ChromaDB collections, and
 deterministic fake embeddings. No persistent production data is accessed.
 """
 
+# ruff: noqa: E402
+
 from __future__ import annotations
 
 import json
@@ -12,7 +14,6 @@ import sqlite3
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import chromadb
@@ -23,45 +24,28 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from scripts.reindex_legacy_knowledge import (
-    NO_APPROVED_DOCUMENTS,
-    DryRunPlan,
-    MigrationReport,
-    IndexingAssignmentResult,
-    run_dry_run,
-    run_execute,
-    print_dry_run_plan,
-    print_migration_report,
-    _verify_production_isolation,
-    _verify_tenant_retrieval_disabled,
-    _validate_database_migration,
-    _revalidate_source_hash,
-    _check_existing_conflicts,
-)
+from backend.app.embeddings import EXPECTED_DIMENSION
+from backend.app.incidents.database import ApplicationDatabase
+from backend.app.retrieval_scope import PRODUCTION_ISOLATION_GATE
+from backend.app.storage.migrations import run_migration
+from backend.app.tenant_namespace import local_id_of
+from backend.app.vectorstore import ChromaVectorStore
 from scripts.prepare_legacy_manifest import (
     MANIFEST_VERSION,
-    SourceDocument,
     ManifestEntry,
     OwnershipManifest,
-    inventory_source_documents,
-    generate_manifest,
-    validate_manifest,
-    get_reindex_eligibility,
-    ReindexEligibility,
-    _compute_sha256,
     asdict,
+    inventory_source_documents,
 )
-from backend.app.indexing import index_knowledge_base
-from backend.app.indexing.tenant_preflight import IndexingTenantError, verify_indexing_target
-from backend.app.vectorstore import ChromaVectorStore
-from backend.app.embeddings import EXPECTED_DIMENSION
-from backend.app.retrieval_scope import PRODUCTION_ISOLATION_GATE
-from backend.app.incidents.persistence import ensure_tenant_schema_ready
-from backend.app.incidents.database import ApplicationDatabase
-from backend.app.storage.migrations import run_migration
-from backend.app.storage import migrations
-from backend.app.tenant_namespace import local_id_of
-from tests.ai_fakes import StubEmbeddingModel
+from scripts.reindex_legacy_knowledge import (
+    NO_APPROVED_DOCUMENTS,
+    _revalidate_source_hash,
+    _validate_database_migration,
+    _verify_production_isolation,
+    _verify_tenant_retrieval_disabled,
+    run_dry_run,
+    run_execute,
+)
 
 pytestmark = pytest.mark.filterwarnings("ignore::DeprecationWarning")
 
@@ -83,15 +67,19 @@ def _create_test_db(tmp_path: Path) -> Path:
     # Initialize base schema and apply migrations like the real system does
     ApplicationDatabase(db_path).initialize()
     run_migration(db_path)
-    # Insert additional test tenants (tenant-a, tenant-b are already created by migration with default status)
+    # Add test tenants; migration creates tenant-a and tenant-b by default.
     conn = sqlite3.connect(str(db_path))
     conn.execute("PRAGMA foreign_keys = ON")
-    conn.execute("INSERT INTO tenants (id, status, created_at) VALUES (?, ?, ?)",
-                 (TENANT_A, "active", NOW))
-    conn.execute("INSERT INTO tenants (id, status, created_at) VALUES (?, ?, ?)",
-                 (TENANT_B, "active", NOW))
-    conn.execute("INSERT INTO tenants (id, status, created_at) VALUES (?, ?, ?)",
-                 (TENANT_INACTIVE, "suspended", NOW))
+    conn.execute(
+        "INSERT INTO tenants (id, status, created_at) VALUES (?, ?, ?)", (TENANT_A, "active", NOW)
+    )
+    conn.execute(
+        "INSERT INTO tenants (id, status, created_at) VALUES (?, ?, ?)", (TENANT_B, "active", NOW)
+    )
+    conn.execute(
+        "INSERT INTO tenants (id, status, created_at) VALUES (?, ?, ?)",
+        (TENANT_INACTIVE, "suspended", NOW),
+    )
     conn.commit()
     conn.close()
     return db_path
@@ -203,7 +191,13 @@ def _create_test_kb(tmp_path: Path) -> Path:
 
     for i, doc in enumerate(docs, 1):
         filename = f"KB-{i:03d}-test-document.md"
-        frontmatter = "---\n" + "\n".join(f"{k}: {json.dumps(v) if isinstance(v, list) else v}" for k, v in doc.items()) + "\n---\n"
+        frontmatter = (
+            "---\n"
+            + "\n".join(
+                f"{k}: {json.dumps(v) if isinstance(v, list) else v}" for k, v in doc.items()
+            )
+            + "\n---\n"
+        )
         body = f"\n# {doc['title']}\n\nTest content for {doc['id']}.\n"
         (kb_root / filename).write_text(frontmatter + body, encoding="utf-8")
 
@@ -247,7 +241,9 @@ def _create_manifest(
                 approved_by=None,
                 approved_at=None,
                 authorization_reference=None,
-                review_notes="Awaiting human review. No ownership inferred from source provenance.",
+                review_notes=(
+                    "Awaiting human review. No ownership inferred from source provenance."
+                ),
             )
         entries.append(entry)
 
@@ -298,13 +294,19 @@ def test_verify_tenant_retrieval_disabled_detects_enabled(tmp_path: Path) -> Non
     db_path = _create_test_db(tmp_path)
     conn = sqlite3.connect(str(db_path))
     # Insert row for TENANT_A first (migration doesn't auto-populate)
-    conn.execute("""
+    conn.execute(
+        """
         INSERT INTO tenant_retrieval_settings (tenant_id, retrieval_enabled, updated_at, updated_by)
         VALUES (?, 0, ?, ?)
-    """, (TENANT_A, NOW, "test"))
+    """,
+        (TENANT_A, NOW, "test"),
+    )
     conn.commit()
     # Now enable it
-    conn.execute("UPDATE tenant_retrieval_settings SET retrieval_enabled = 1 WHERE tenant_id = ?", (TENANT_A,))
+    conn.execute(
+        "UPDATE tenant_retrieval_settings SET retrieval_enabled = 1 WHERE tenant_id = ?",
+        (TENANT_A,),
+    )
     conn.commit()
     conn.close()
 
@@ -395,8 +397,12 @@ def test_dry_run_no_approved_assignments(tmp_path: Path) -> None:
 
     # All documents pending
     assignments = [
-        {"document_id": f"KB-{i:03d}", "ownership_type": "tenant_specific", "tenant_ids": [TENANT_A],
-         "approval_status": "pending"}
+        {
+            "document_id": f"KB-{i:03d}",
+            "ownership_type": "tenant_specific",
+            "tenant_ids": [TENANT_A],
+            "approval_status": "pending",
+        }
         for i in range(1, 9)
     ]
     manifest_path = _create_manifest(tmp_path, kb_root, assignments)
@@ -415,10 +421,20 @@ def test_dry_run_pending_approvals_rejected(tmp_path: Path) -> None:
     chroma_path = _create_chroma_dir(tmp_path)
 
     assignments = [
-        {"document_id": "KB-001", "ownership_type": "tenant_specific", "tenant_ids": [TENANT_A],
-         "approval_status": "pending"},
-        {"document_id": "KB-002", "ownership_type": "tenant_specific", "tenant_ids": [TENANT_A],
-         "approval_status": "approved", "approved_by": "test", "approved_at": NOW},
+        {
+            "document_id": "KB-001",
+            "ownership_type": "tenant_specific",
+            "tenant_ids": [TENANT_A],
+            "approval_status": "pending",
+        },
+        {
+            "document_id": "KB-002",
+            "ownership_type": "tenant_specific",
+            "tenant_ids": [TENANT_A],
+            "approval_status": "approved",
+            "approved_by": "test",
+            "approved_at": NOW,
+        },
     ]
     manifest_path = _create_manifest(tmp_path, kb_root, assignments)
 
@@ -443,8 +459,14 @@ def test_dry_run_approved_tenant_specific_accepted(tmp_path: Path) -> None:
     chroma_path = _create_chroma_dir(tmp_path)
 
     assignments = [
-        {"document_id": "KB-001", "ownership_type": "tenant_specific", "tenant_ids": [TENANT_A],
-         "approval_status": "approved", "approved_by": "test", "approved_at": NOW},
+        {
+            "document_id": "KB-001",
+            "ownership_type": "tenant_specific",
+            "tenant_ids": [TENANT_A],
+            "approval_status": "approved",
+            "approved_by": "test",
+            "approved_at": NOW,
+        },
     ]
     manifest_path = _create_manifest(tmp_path, kb_root, assignments)
 
@@ -466,10 +488,15 @@ def test_dry_run_explicitly_shared_produces_separate_per_tenant(tmp_path: Path) 
     chroma_path = _create_chroma_dir(tmp_path)
 
     assignments = [
-        {"document_id": "KB-001", "ownership_type": "explicitly_shared",
-         "tenant_ids": [TENANT_A, TENANT_B],
-         "approval_status": "approved", "approved_by": "test", "approved_at": NOW,
-         "authorization_reference": "ref-123"},
+        {
+            "document_id": "KB-001",
+            "ownership_type": "explicitly_shared",
+            "tenant_ids": [TENANT_A, TENANT_B],
+            "approval_status": "approved",
+            "approved_by": "test",
+            "approved_at": NOW,
+            "authorization_reference": "ref-123",
+        },
     ]
     manifest_path = _create_manifest(tmp_path, kb_root, assignments)
 
@@ -492,8 +519,14 @@ def test_dry_run_unknown_tenant_rejected(tmp_path: Path) -> None:
     chroma_path = _create_chroma_dir(tmp_path)
 
     assignments = [
-        {"document_id": "KB-001", "ownership_type": "tenant_specific", "tenant_ids": ["unknown-tenant"],
-         "approval_status": "approved", "approved_by": "test", "approved_at": NOW},
+        {
+            "document_id": "KB-001",
+            "ownership_type": "tenant_specific",
+            "tenant_ids": ["unknown-tenant"],
+            "approval_status": "approved",
+            "approved_by": "test",
+            "approved_at": NOW,
+        },
     ]
     manifest_path = _create_manifest(tmp_path, kb_root, assignments)
 
@@ -510,8 +543,14 @@ def test_dry_run_inactive_tenant_rejected(tmp_path: Path) -> None:
     chroma_path = _create_chroma_dir(tmp_path)
 
     assignments = [
-        {"document_id": "KB-001", "ownership_type": "tenant_specific", "tenant_ids": [TENANT_INACTIVE],
-         "approval_status": "approved", "approved_by": "test", "approved_at": NOW},
+        {
+            "document_id": "KB-001",
+            "ownership_type": "tenant_specific",
+            "tenant_ids": [TENANT_INACTIVE],
+            "approval_status": "approved",
+            "approved_by": "test",
+            "approved_at": NOW,
+        },
     ]
     manifest_path = _create_manifest(tmp_path, kb_root, assignments)
 
@@ -533,8 +572,14 @@ def test_dry_run_invalid_migration_checksum_rejected(tmp_path: Path) -> None:
     chroma_path = _create_chroma_dir(tmp_path)
 
     assignments = [
-        {"document_id": "KB-001", "ownership_type": "tenant_specific", "tenant_ids": [TENANT_A],
-         "approval_status": "approved", "approved_by": "test", "approved_at": NOW},
+        {
+            "document_id": "KB-001",
+            "ownership_type": "tenant_specific",
+            "tenant_ids": [TENANT_A],
+            "approval_status": "approved",
+            "approved_by": "test",
+            "approved_at": NOW,
+        },
     ]
     manifest_path = _create_manifest(tmp_path, kb_root, assignments)
 
@@ -664,8 +709,14 @@ def test_dry_run_forged_frontmatter_cannot_override_ownership(tmp_path: Path) ->
 
     # Manifest says KB-001 belongs to TENANT_A
     assignments = [
-        {"document_id": "KB-001", "ownership_type": "tenant_specific", "tenant_ids": [TENANT_A],
-         "approval_status": "approved", "approved_by": "test", "approved_at": NOW},
+        {
+            "document_id": "KB-001",
+            "ownership_type": "tenant_specific",
+            "tenant_ids": [TENANT_A],
+            "approval_status": "approved",
+            "approved_by": "test",
+            "approved_at": NOW,
+        },
     ]
     manifest_path = _create_manifest(tmp_path, kb_root, assignments)
 
@@ -683,8 +734,14 @@ def test_dry_run_namespaced_ids_correct_format(tmp_path: Path) -> None:
     chroma_path = _create_chroma_dir(tmp_path)
 
     assignments = [
-        {"document_id": "KB-001", "ownership_type": "tenant_specific", "tenant_ids": [TENANT_A],
-         "approval_status": "approved", "approved_by": "test", "approved_at": NOW},
+        {
+            "document_id": "KB-001",
+            "ownership_type": "tenant_specific",
+            "tenant_ids": [TENANT_A],
+            "approval_status": "approved",
+            "approved_by": "test",
+            "approved_at": NOW,
+        },
     ]
     manifest_path = _create_manifest(tmp_path, kb_root, assignments)
 
@@ -700,8 +757,14 @@ def test_dry_run_source_ids_preserved(tmp_path: Path) -> None:
     chroma_path = _create_chroma_dir(tmp_path)
 
     assignments = [
-        {"document_id": "KB-001", "ownership_type": "tenant_specific", "tenant_ids": [TENANT_A],
-         "approval_status": "approved", "approved_by": "test", "approved_at": NOW},
+        {
+            "document_id": "KB-001",
+            "ownership_type": "tenant_specific",
+            "tenant_ids": [TENANT_A],
+            "approval_status": "approved",
+            "approved_by": "test",
+            "approved_at": NOW,
+        },
     ]
     manifest_path = _create_manifest(tmp_path, kb_root, assignments)
 
@@ -721,7 +784,7 @@ def test_dry_run_tenant_a_and_b_same_kb_id_no_collision(tmp_path: Path) -> None:
     # Bypass _create_manifest which only allows one entry per document
     docs = inventory_source_documents(kb_root)
     kb001_doc = next(d for d in docs if d.document_id == "KB-001")
-    
+
     entries = [
         ManifestEntry(
             document_id="KB-001",
@@ -751,18 +814,22 @@ def test_dry_run_tenant_a_and_b_same_kb_id_no_collision(tmp_path: Path) -> None:
     # Add default entries for other documents
     for doc in docs:
         if doc.document_id != "KB-001":
-            entries.append(ManifestEntry(
-                document_id=doc.document_id,
-                source_path=doc.source_path,
-                source_sha256=doc.source_sha256,
-                ownership_type="unassigned",
-                tenant_ids=[],
-                approval_status="pending",
-                approved_by=None,
-                approved_at=None,
-                authorization_reference=None,
-                review_notes="Awaiting human review. No ownership inferred from source provenance.",
-            ))
+            entries.append(
+                ManifestEntry(
+                    document_id=doc.document_id,
+                    source_path=doc.source_path,
+                    source_sha256=doc.source_sha256,
+                    ownership_type="unassigned",
+                    tenant_ids=[],
+                    approval_status="pending",
+                    approved_by=None,
+                    approved_at=None,
+                    authorization_reference=None,
+                    review_notes=(
+                        "Awaiting human review. No ownership inferred from source provenance."
+                    ),
+                )
+            )
 
     manifest = OwnershipManifest(
         manifest_version=MANIFEST_VERSION,
@@ -790,8 +857,14 @@ def test_dry_run_performs_no_chromadb_writes(tmp_path: Path) -> None:
     chroma_path = _create_chroma_dir(tmp_path)
 
     assignments = [
-        {"document_id": "KB-001", "ownership_type": "tenant_specific", "tenant_ids": [TENANT_A],
-         "approval_status": "approved", "approved_by": "test", "approved_at": NOW},
+        {
+            "document_id": "KB-001",
+            "ownership_type": "tenant_specific",
+            "tenant_ids": [TENANT_A],
+            "approval_status": "approved",
+            "approved_by": "test",
+            "approved_at": NOW,
+        },
     ]
     manifest_path = _create_manifest(tmp_path, kb_root, assignments)
 
@@ -799,7 +872,7 @@ def test_dry_run_performs_no_chromadb_writes(tmp_path: Path) -> None:
     client = chromadb.PersistentClient(path=str(chroma_path))
     collections_before = set(c.name for c in client.list_collections())
 
-    plan = run_dry_run(manifest_path, kb_root, db_path, chroma_path)
+    run_dry_run(manifest_path, kb_root, db_path, chroma_path)
 
     # Count collections after
     collections_after = set(c.name for c in client.list_collections())
@@ -815,8 +888,14 @@ def test_dry_run_production_gate_remains_disabled(tmp_path: Path) -> None:
     chroma_path = _create_chroma_dir(tmp_path)
 
     assignments = [
-        {"document_id": "KB-001", "ownership_type": "tenant_specific", "tenant_ids": [TENANT_A],
-         "approval_status": "approved", "approved_by": "test", "approved_at": NOW},
+        {
+            "document_id": "KB-001",
+            "ownership_type": "tenant_specific",
+            "tenant_ids": [TENANT_A],
+            "approval_status": "approved",
+            "approved_by": "test",
+            "approved_at": NOW,
+        },
     ]
     manifest_path = _create_manifest(tmp_path, kb_root, assignments)
 
@@ -834,8 +913,14 @@ def test_dry_run_tenant_retrieval_settings_remain_disabled(tmp_path: Path) -> No
     chroma_path = _create_chroma_dir(tmp_path)
 
     assignments = [
-        {"document_id": "KB-001", "ownership_type": "tenant_specific", "tenant_ids": [TENANT_A],
-         "approval_status": "approved", "approved_by": "test", "approved_at": NOW},
+        {
+            "document_id": "KB-001",
+            "ownership_type": "tenant_specific",
+            "tenant_ids": [TENANT_A],
+            "approval_status": "approved",
+            "approved_by": "test",
+            "approved_at": NOW,
+        },
     ]
     manifest_path = _create_manifest(tmp_path, kb_root, assignments)
 
@@ -861,12 +946,18 @@ def test_dry_run_legacy_quarantine_untouched(tmp_path: Path) -> None:
     )
 
     assignments = [
-        {"document_id": "KB-001", "ownership_type": "tenant_specific", "tenant_ids": [TENANT_A],
-         "approval_status": "approved", "approved_by": "test", "approved_at": NOW},
+        {
+            "document_id": "KB-001",
+            "ownership_type": "tenant_specific",
+            "tenant_ids": [TENANT_A],
+            "approval_status": "approved",
+            "approved_by": "test",
+            "approved_at": NOW,
+        },
     ]
     manifest_path = _create_manifest(tmp_path, kb_root, assignments)
 
-    plan = run_dry_run(manifest_path, kb_root, db_path, chroma_path)
+    run_dry_run(manifest_path, kb_root, db_path, chroma_path)
 
     # Quarantine collection should still exist
     collections = {c.name for c in client.list_collections()}
@@ -881,8 +972,14 @@ def test_dry_run_mcp_knowledge_search_disabled(tmp_path: Path) -> None:
     chroma_path = _create_chroma_dir(tmp_path)
 
     assignments = [
-        {"document_id": "KB-001", "ownership_type": "tenant_specific", "tenant_ids": [TENANT_A],
-         "approval_status": "approved", "approved_by": "test", "approved_at": NOW},
+        {
+            "document_id": "KB-001",
+            "ownership_type": "tenant_specific",
+            "tenant_ids": [TENANT_A],
+            "approval_status": "approved",
+            "approved_by": "test",
+            "approved_at": NOW,
+        },
     ]
     manifest_path = _create_manifest(tmp_path, kb_root, assignments)
 
@@ -898,8 +995,14 @@ def test_dry_run_json_output(tmp_path: Path) -> None:
     chroma_path = _create_chroma_dir(tmp_path)
 
     assignments = [
-        {"document_id": "KB-001", "ownership_type": "tenant_specific", "tenant_ids": [TENANT_A],
-         "approval_status": "approved", "approved_by": "test", "approved_at": NOW},
+        {
+            "document_id": "KB-001",
+            "ownership_type": "tenant_specific",
+            "tenant_ids": [TENANT_A],
+            "approval_status": "approved",
+            "approved_by": "test",
+            "approved_at": NOW,
+        },
     ]
     manifest_path = _create_manifest(tmp_path, kb_root, assignments)
 
@@ -955,8 +1058,12 @@ def test_execute_pending_approval_rejected(tmp_path: Path) -> None:
     chroma_path = _create_chroma_dir(tmp_path)
 
     assignments = [
-        {"document_id": "KB-001", "ownership_type": "tenant_specific", "tenant_ids": [TENANT_A],
-         "approval_status": "pending"},
+        {
+            "document_id": "KB-001",
+            "ownership_type": "tenant_specific",
+            "tenant_ids": [TENANT_A],
+            "approval_status": "pending",
+        },
     ]
     manifest_path = _create_manifest(tmp_path, kb_root, assignments)
 
@@ -971,8 +1078,14 @@ def test_execute_approved_tenant_specific_accepted(tmp_path: Path) -> None:
     chroma_path = _create_chroma_dir(tmp_path)
 
     assignments = [
-        {"document_id": "KB-001", "ownership_type": "tenant_specific", "tenant_ids": [TENANT_A],
-         "approval_status": "approved", "approved_by": "test", "approved_at": NOW},
+        {
+            "document_id": "KB-001",
+            "ownership_type": "tenant_specific",
+            "tenant_ids": [TENANT_A],
+            "approval_status": "approved",
+            "approved_by": "test",
+            "approved_at": NOW,
+        },
     ]
     manifest_path = _create_manifest(tmp_path, kb_root, assignments)
 
@@ -993,10 +1106,15 @@ def test_execute_explicitly_shared_produces_separate_per_tenant(tmp_path: Path) 
     chroma_path = _create_chroma_dir(tmp_path)
 
     assignments = [
-        {"document_id": "KB-001", "ownership_type": "explicitly_shared",
-         "tenant_ids": [TENANT_A, TENANT_B],
-         "approval_status": "approved", "approved_by": "test", "approved_at": NOW,
-         "authorization_reference": "ref-123"},
+        {
+            "document_id": "KB-001",
+            "ownership_type": "explicitly_shared",
+            "tenant_ids": [TENANT_A, TENANT_B],
+            "approval_status": "approved",
+            "approved_by": "test",
+            "approved_at": NOW,
+            "authorization_reference": "ref-123",
+        },
     ]
     manifest_path = _create_manifest(tmp_path, kb_root, assignments)
 
@@ -1019,8 +1137,14 @@ def test_execute_unknown_tenant_rejected(tmp_path: Path) -> None:
     chroma_path = _create_chroma_dir(tmp_path)
 
     assignments = [
-        {"document_id": "KB-001", "ownership_type": "tenant_specific", "tenant_ids": ["unknown-tenant"],
-         "approval_status": "approved", "approved_by": "test", "approved_at": NOW},
+        {
+            "document_id": "KB-001",
+            "ownership_type": "tenant_specific",
+            "tenant_ids": ["unknown-tenant"],
+            "approval_status": "approved",
+            "approved_by": "test",
+            "approved_at": NOW,
+        },
     ]
     manifest_path = _create_manifest(tmp_path, kb_root, assignments)
 
@@ -1035,8 +1159,14 @@ def test_execute_inactive_tenant_rejected(tmp_path: Path) -> None:
     chroma_path = _create_chroma_dir(tmp_path)
 
     assignments = [
-        {"document_id": "KB-001", "ownership_type": "tenant_specific", "tenant_ids": [TENANT_INACTIVE],
-         "approval_status": "approved", "approved_by": "test", "approved_at": NOW},
+        {
+            "document_id": "KB-001",
+            "ownership_type": "tenant_specific",
+            "tenant_ids": [TENANT_INACTIVE],
+            "approval_status": "approved",
+            "approved_by": "test",
+            "approved_at": NOW,
+        },
     ]
     manifest_path = _create_manifest(tmp_path, kb_root, assignments)
 
@@ -1055,8 +1185,14 @@ def test_execute_invalid_migration_checksum_rejected(tmp_path: Path) -> None:
     chroma_path = _create_chroma_dir(tmp_path)
 
     assignments = [
-        {"document_id": "KB-001", "ownership_type": "tenant_specific", "tenant_ids": [TENANT_A],
-         "approval_status": "approved", "approved_by": "test", "approved_at": NOW},
+        {
+            "document_id": "KB-001",
+            "ownership_type": "tenant_specific",
+            "tenant_ids": [TENANT_A],
+            "approval_status": "approved",
+            "approved_by": "test",
+            "approved_at": NOW,
+        },
     ]
     manifest_path = _create_manifest(tmp_path, kb_root, assignments)
 
@@ -1176,12 +1312,18 @@ def test_execute_namespaced_ids_correct(tmp_path: Path) -> None:
     chroma_path = _create_chroma_dir(tmp_path)
 
     assignments = [
-        {"document_id": "KB-001", "ownership_type": "tenant_specific", "tenant_ids": [TENANT_A],
-         "approval_status": "approved", "approved_by": "test", "approved_at": NOW},
+        {
+            "document_id": "KB-001",
+            "ownership_type": "tenant_specific",
+            "tenant_ids": [TENANT_A],
+            "approval_status": "approved",
+            "approved_by": "test",
+            "approved_at": NOW,
+        },
     ]
     manifest_path = _create_manifest(tmp_path, kb_root, assignments)
 
-    report = run_execute(manifest_path, kb_root, db_path, chroma_path)
+    run_execute(manifest_path, kb_root, db_path, chroma_path)
 
     # Verify via ChromaDB
     store = ChromaVectorStore(persist_directory=chroma_path, expected_dimension=EXPECTED_DIMENSION)
@@ -1202,8 +1344,14 @@ def test_execute_source_ids_preserved(tmp_path: Path) -> None:
     chroma_path = _create_chroma_dir(tmp_path)
 
     assignments = [
-        {"document_id": "KB-001", "ownership_type": "tenant_specific", "tenant_ids": [TENANT_A],
-         "approval_status": "approved", "approved_by": "test", "approved_at": NOW},
+        {
+            "document_id": "KB-001",
+            "ownership_type": "tenant_specific",
+            "tenant_ids": [TENANT_A],
+            "approval_status": "approved",
+            "approved_by": "test",
+            "approved_at": NOW,
+        },
     ]
     manifest_path = _create_manifest(tmp_path, kb_root, assignments)
 
@@ -1224,7 +1372,7 @@ def test_execute_tenant_a_and_b_same_kb_id_no_collision(tmp_path: Path) -> None:
     # Bypass _create_manifest which only allows one entry per document
     docs = inventory_source_documents(kb_root)
     kb001_doc = next(d for d in docs if d.document_id == "KB-001")
-    
+
     entries = [
         ManifestEntry(
             document_id="KB-001",
@@ -1254,18 +1402,22 @@ def test_execute_tenant_a_and_b_same_kb_id_no_collision(tmp_path: Path) -> None:
     # Add default entries for other documents
     for doc in docs:
         if doc.document_id != "KB-001":
-            entries.append(ManifestEntry(
-                document_id=doc.document_id,
-                source_path=doc.source_path,
-                source_sha256=doc.source_sha256,
-                ownership_type="unassigned",
-                tenant_ids=[],
-                approval_status="pending",
-                approved_by=None,
-                approved_at=None,
-                authorization_reference=None,
-                review_notes="Awaiting human review. No ownership inferred from source provenance.",
-            ))
+            entries.append(
+                ManifestEntry(
+                    document_id=doc.document_id,
+                    source_path=doc.source_path,
+                    source_sha256=doc.source_sha256,
+                    ownership_type="unassigned",
+                    tenant_ids=[],
+                    approval_status="pending",
+                    approved_by=None,
+                    approved_at=None,
+                    authorization_reference=None,
+                    review_notes=(
+                        "Awaiting human review. No ownership inferred from source provenance."
+                    ),
+                )
+            )
 
     manifest = OwnershipManifest(
         manifest_version=MANIFEST_VERSION,
@@ -1309,8 +1461,14 @@ def test_execute_repeated_indexing_is_idempotent(tmp_path: Path) -> None:
     chroma_path = _create_chroma_dir(tmp_path)
 
     assignments = [
-        {"document_id": "KB-001", "ownership_type": "tenant_specific", "tenant_ids": [TENANT_A],
-         "approval_status": "approved", "approved_by": "test", "approved_at": NOW},
+        {
+            "document_id": "KB-001",
+            "ownership_type": "tenant_specific",
+            "tenant_ids": [TENANT_A],
+            "approval_status": "approved",
+            "approved_by": "test",
+            "approved_at": NOW,
+        },
     ]
     manifest_path = _create_manifest(tmp_path, kb_root, assignments)
 
@@ -1341,8 +1499,10 @@ def test_execute_conflicting_existing_ids_fail_safely(tmp_path: Path) -> None:
     store = ChromaVectorStore(persist_directory=chroma_path, expected_dimension=EXPECTED_DIMENSION)
     try:
         # Create a fake record that would conflict
-        from backend.app.embeddings import EmbeddedChunk
         import numpy as np
+
+        from backend.app.embeddings import EmbeddedChunk
+
         vec = np.random.default_rng(1).standard_normal(EXPECTED_DIMENSION).astype(np.float32)
         vec = vec / np.linalg.norm(vec)
         embedded = EmbeddedChunk(
@@ -1356,8 +1516,14 @@ def test_execute_conflicting_existing_ids_fail_safely(tmp_path: Path) -> None:
         store.close()
 
     assignments = [
-        {"document_id": "KB-001", "ownership_type": "tenant_specific", "tenant_ids": [TENANT_A],
-         "approval_status": "approved", "approved_by": "test", "approved_at": NOW},
+        {
+            "document_id": "KB-001",
+            "ownership_type": "tenant_specific",
+            "tenant_ids": [TENANT_A],
+            "approval_status": "approved",
+            "approved_by": "test",
+            "approved_at": NOW,
+        },
     ]
     manifest_path = _create_manifest(tmp_path, kb_root, assignments)
 
@@ -1425,15 +1591,19 @@ def test_execute_partial_failure_reported_accurately(tmp_path: Path) -> None:
     parts = original_content.split("---\n", 2)
     if len(parts) >= 3:
         frontmatter = parts[1]
-        new_content = f"---\n{frontmatter}---\n# Modified KB-002\nContent changed after manifest generation."
+        new_content = (
+            f"---\n{frontmatter}---\n# Modified KB-002\nContent changed after manifest generation."
+        )
     else:
-        new_content = original_content + "\n# Modified KB-002\nContent changed after manifest generation."
+        new_content = (
+            original_content + "\n# Modified KB-002\nContent changed after manifest generation."
+        )
     kb002_path.write_text(new_content)
 
     # Manifest validation should detect hash mismatch and raise clear error
     with pytest.raises(RuntimeError, match="Manifest validation failed"):
         run_execute(manifest_path, kb_root, db_path, chroma_path)
-    
+
     # Verify the error mentions hash mismatch
     try:
         run_execute(manifest_path, kb_root, db_path, chroma_path)
@@ -1493,7 +1663,7 @@ def test_execute_retry_does_not_duplicate_records(tmp_path: Path) -> None:
     # Save original KB-002 content
     kb002_path = kb_root / "KB-002-test-document.md"
     original_content = kb002_path.read_text()
-    
+
     # First run - both should succeed
     report1 = run_execute(manifest_path, kb_root, db_path, chroma_path)
     assert report1.successful_assignments == 2
@@ -1503,9 +1673,13 @@ def test_execute_retry_does_not_duplicate_records(tmp_path: Path) -> None:
     parts = original_content.split("---\n", 2)
     if len(parts) >= 3:
         frontmatter = parts[1]
-        new_content = f"---\n{frontmatter}---\n# Modified KB-002\nContent changed after manifest generation."
+        new_content = (
+            f"---\n{frontmatter}---\n# Modified KB-002\nContent changed after manifest generation."
+        )
     else:
-        new_content = original_content + "\n# Modified KB-002\nContent changed after manifest generation."
+        new_content = (
+            original_content + "\n# Modified KB-002\nContent changed after manifest generation."
+        )
     kb002_path.write_text(new_content)
 
     # Second run - should fail manifest validation due to hash mismatch
@@ -1514,7 +1688,7 @@ def test_execute_retry_does_not_duplicate_records(tmp_path: Path) -> None:
 
     # Restore KB-002 original content
     kb002_path.write_text(original_content)
-    
+
     # Third run - should succeed again
     report3 = run_execute(manifest_path, kb_root, db_path, chroma_path)
     assert report3.successful_assignments == 2
@@ -1540,8 +1714,14 @@ def test_execute_post_index_verification_detects_mismatches(tmp_path: Path) -> N
     chroma_path = _create_chroma_dir(tmp_path)
 
     assignments = [
-        {"document_id": "KB-001", "ownership_type": "tenant_specific", "tenant_ids": [TENANT_A],
-         "approval_status": "approved", "approved_by": "test", "approved_at": NOW},
+        {
+            "document_id": "KB-001",
+            "ownership_type": "tenant_specific",
+            "tenant_ids": [TENANT_A],
+            "approval_status": "approved",
+            "approved_by": "test",
+            "approved_at": NOW,
+        },
     ]
     manifest_path = _create_manifest(tmp_path, kb_root, assignments)
 
@@ -1564,8 +1744,14 @@ def test_execute_tenant_retrieval_settings_remain_disabled(tmp_path: Path) -> No
     chroma_path = _create_chroma_dir(tmp_path)
 
     assignments = [
-        {"document_id": "KB-001", "ownership_type": "tenant_specific", "tenant_ids": [TENANT_A],
-         "approval_status": "approved", "approved_by": "test", "approved_at": NOW},
+        {
+            "document_id": "KB-001",
+            "ownership_type": "tenant_specific",
+            "tenant_ids": [TENANT_A],
+            "approval_status": "approved",
+            "approved_by": "test",
+            "approved_at": NOW,
+        },
     ]
     manifest_path = _create_manifest(tmp_path, kb_root, assignments)
 
@@ -1574,7 +1760,9 @@ def test_execute_tenant_retrieval_settings_remain_disabled(tmp_path: Path) -> No
     # Verify settings still disabled
     conn = sqlite3.connect(str(db_path))
     conn.row_factory = sqlite3.Row
-    row = conn.execute("SELECT retrieval_enabled FROM tenant_retrieval_settings WHERE tenant_id = ?", (TENANT_A,)).fetchone()
+    row = conn.execute(
+        "SELECT retrieval_enabled FROM tenant_retrieval_settings WHERE tenant_id = ?", (TENANT_A,)
+    ).fetchone()
     conn.close()
     # Settings row may not exist (defaults to disabled) or be disabled
     assert row is None or row["retrieval_enabled"] == 0
@@ -1587,8 +1775,14 @@ def test_execute_production_isolation_gate_remains_closed(tmp_path: Path) -> Non
     chroma_path = _create_chroma_dir(tmp_path)
 
     assignments = [
-        {"document_id": "KB-001", "ownership_type": "tenant_specific", "tenant_ids": [TENANT_A],
-         "approval_status": "approved", "approved_by": "test", "approved_at": NOW},
+        {
+            "document_id": "KB-001",
+            "ownership_type": "tenant_specific",
+            "tenant_ids": [TENANT_A],
+            "approval_status": "approved",
+            "approved_by": "test",
+            "approved_at": NOW,
+        },
     ]
     manifest_path = _create_manifest(tmp_path, kb_root, assignments)
 
@@ -1611,7 +1805,6 @@ def test_execute_legacy_quarantine_remains_untouched(tmp_path: Path) -> None:
         embedding_function=None,
         metadata={"hnsw:space": "cosine"},
     )
-    import numpy as np
     vec = np.random.default_rng(1).standard_normal(EXPECTED_DIMENSION).astype(np.float32)
     vec = vec / np.linalg.norm(vec)
     q_collection.upsert(
@@ -1622,8 +1815,14 @@ def test_execute_legacy_quarantine_remains_untouched(tmp_path: Path) -> None:
     )
 
     assignments = [
-        {"document_id": "KB-001", "ownership_type": "tenant_specific", "tenant_ids": [TENANT_A],
-         "approval_status": "approved", "approved_by": "test", "approved_at": NOW},
+        {
+            "document_id": "KB-001",
+            "ownership_type": "tenant_specific",
+            "tenant_ids": [TENANT_A],
+            "approval_status": "approved",
+            "approved_by": "test",
+            "approved_at": NOW,
+        },
     ]
     manifest_path = _create_manifest(tmp_path, kb_root, assignments)
 
@@ -1643,8 +1842,14 @@ def test_execute_mcp_knowledge_search_remains_disabled(tmp_path: Path) -> None:
     chroma_path = _create_chroma_dir(tmp_path)
 
     assignments = [
-        {"document_id": "KB-001", "ownership_type": "tenant_specific", "tenant_ids": [TENANT_A],
-         "approval_status": "approved", "approved_by": "test", "approved_at": NOW},
+        {
+            "document_id": "KB-001",
+            "ownership_type": "tenant_specific",
+            "tenant_ids": [TENANT_A],
+            "approval_status": "approved",
+            "approved_by": "test",
+            "approved_at": NOW,
+        },
     ]
     manifest_path = _create_manifest(tmp_path, kb_root, assignments)
 
@@ -1660,8 +1865,14 @@ def test_execute_json_output(tmp_path: Path) -> None:
     chroma_path = _create_chroma_dir(tmp_path)
 
     assignments = [
-        {"document_id": "KB-001", "ownership_type": "tenant_specific", "tenant_ids": [TENANT_A],
-         "approval_status": "approved", "approved_by": "test", "approved_at": NOW},
+        {
+            "document_id": "KB-001",
+            "ownership_type": "tenant_specific",
+            "tenant_ids": [TENANT_A],
+            "approval_status": "approved",
+            "approved_by": "test",
+            "approved_at": NOW,
+        },
     ]
     manifest_path = _create_manifest(tmp_path, kb_root, assignments)
 
@@ -1691,10 +1902,14 @@ def test_cli_dry_run(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None
     try:
         sys.argv = [
             "reindex_legacy_knowledge.py",
-            "--manifest", str(manifest_path),
-            "--knowledge-base", str(kb_root),
-            "--db-path", str(db_path),
-            "--chroma-path", str(chroma_path),
+            "--manifest",
+            str(manifest_path),
+            "--knowledge-base",
+            str(kb_root),
+            "--db-path",
+            str(db_path),
+            "--chroma-path",
+            str(chroma_path),
         ]
         exit_code = main()
         output = capsys.readouterr().out
@@ -1718,10 +1933,14 @@ def test_cli_execute_fails_without_approved(tmp_path: Path) -> None:
     try:
         sys.argv = [
             "reindex_legacy_knowledge.py",
-            "--manifest", str(manifest_path),
-            "--knowledge-base", str(kb_root),
-            "--db-path", str(db_path),
-            "--chroma-path", str(chroma_path),
+            "--manifest",
+            str(manifest_path),
+            "--knowledge-base",
+            str(kb_root),
+            "--db-path",
+            str(db_path),
+            "--chroma-path",
+            str(chroma_path),
             "--execute",
         ]
         exit_code = main()

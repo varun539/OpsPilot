@@ -49,7 +49,6 @@ from backend.app.retrieval_scope import (
 from backend.app.tenant_registry import (
     TENANT_KNOWLEDGE_EMPTY,
     TENANT_RETRIEVAL_NOT_READY,
-    TenantLifecycleError,
     TenantReadinessGate,
     TenantRegistry,
     evaluate_tenant_readiness,
@@ -88,9 +87,7 @@ def _provision_db(
     try:
         for tenant_id in sorted(present):
             status = statuses.get(tenant_id, "active")
-            row = connection.execute(
-                "SELECT 1 FROM tenants WHERE id = ?", (tenant_id,)
-            ).fetchone()
+            row = connection.execute("SELECT 1 FROM tenants WHERE id = ?", (tenant_id,)).fetchone()
             if row is None:
                 connection.execute(
                     "INSERT INTO tenants (id, status, created_at) VALUES (?, ?, ?)",
@@ -104,7 +101,9 @@ def _provision_db(
             if enable_retrieval:
                 connection.execute(
                     """
-                    INSERT INTO tenant_retrieval_settings (tenant_id, retrieval_enabled, updated_at, updated_by)
+                    INSERT INTO tenant_retrieval_settings (
+                        tenant_id, retrieval_enabled, updated_at, updated_by
+                    )
                     VALUES (?, ?, ?, ?)
                     ON CONFLICT(tenant_id) DO UPDATE SET
                         retrieval_enabled = excluded.retrieval_enabled,
@@ -390,7 +389,9 @@ class _MismatchedStore:
 def test_missing_or_mismatched_ownership_raises(tmp_path: Path) -> None:
     store = _MismatchedStore()
     registry = TenantRegistry(_provision_db(tmp_path, statuses={TENANT_A_ID: "active"}))
-    settings_service = get_tenant_retrieval_settings_service(_provision_db(tmp_path, statuses={TENANT_A_ID: "active"}))
+    settings_service = get_tenant_retrieval_settings_service(
+        _provision_db(tmp_path, statuses={TENANT_A_ID: "active"})
+    )
     engine = SemanticSearchEngine(
         store=store,
         model=_MockModel(np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)),
@@ -440,12 +441,8 @@ def test_bm25_statistics_are_tenant_local(corpus) -> None:
     index_b = engine._indexes[TENANT_B_ID]
 
     # Document frequencies come from each tenant's three documents only.
-    assert index_a.idf["database"] == pytest.approx(
-        np.log(1.0 + (3 - 1 + 0.5) / (1 + 0.5))
-    )
-    assert index_b.idf["database"] == pytest.approx(
-        np.log(1.0 + (3 - 1 + 0.5) / (1 + 0.5))
-    )
+    assert index_a.idf["database"] == pytest.approx(np.log(1.0 + (3 - 1 + 0.5) / (1 + 0.5)))
+    assert index_b.idf["database"] == pytest.approx(np.log(1.0 + (3 - 1 + 0.5) / (1 + 0.5)))
     # A tenant-exclusive term never enters the other tenant's vocabulary.
     assert "billing" not in index_a.idf
     assert "cache" not in index_b.idf
@@ -545,9 +542,7 @@ class _RecordingReranker:
         self.owners: set[str] = set()
 
     def rerank(self, query, candidates):
-        self.owners.update(
-            str(getattr(c, "metadata", {}).get("tenant_id")) for c in candidates
-        )
+        self.owners.update(str(getattr(c, "metadata", {}).get("tenant_id")) for c in candidates)
         return list(candidates)
 
 
@@ -577,11 +572,14 @@ def test_hybrid_backend_boundary_error_propagates(tmp_path: Path) -> None:
 
     class _MockStore:
         expected_dimension = 4
+
         def count_tenant(self, tenant_id: str) -> int:
             return 1
 
     registry = TenantRegistry(_provision_db(tmp_path, statuses={TENANT_A_ID: "active"}))
-    settings_service = get_tenant_retrieval_settings_service(_provision_db(tmp_path, statuses={TENANT_A_ID: "active"}))
+    settings_service = get_tenant_retrieval_settings_service(
+        _provision_db(tmp_path, statuses={TENANT_A_ID: "active"})
+    )
     store = _MockStore()
     hybrid = HybridSearchEngine(
         semantic_engine=_ForeignEngine(),
@@ -698,7 +696,11 @@ def test_legacy_only_tenant_has_no_usable_knowledge(corpus) -> None:
     engine = _hybrid(corpus)
     assert engine.search("legacy tenantless pool", tenant=C, top_k=5) == []
     readiness = evaluate_tenant_readiness(
-        C, registry=corpus.registry, store=corpus.store, gate_open=True, settings_service=corpus.settings_service
+        C,
+        registry=corpus.registry,
+        store=corpus.store,
+        gate_open=True,
+        settings_service=corpus.settings_service,
     )
     assert readiness.ready is False
     assert readiness.reason == TENANT_KNOWLEDGE_EMPTY
@@ -709,9 +711,7 @@ def test_legacy_only_tenant_has_no_usable_knowledge(corpus) -> None:
 # 23-26. Lifecycle and readiness
 # --------------------------------------------------------------------------- #
 def test_inactive_tenant_cannot_retrieve(corpus) -> None:
-    suspended = TenantRegistry(
-        _provision_db(corpus.tmp_path, statuses={TENANT_A_ID: "suspended"})
-    )
+    suspended = TenantRegistry(_provision_db(corpus.tmp_path, statuses={TENANT_A_ID: "suspended"}))
     semantic = _semantic(corpus, registry=suspended)
     bm25 = _bm25(corpus, registry=suspended)
     hybrid = _hybrid(corpus, registry=suspended)
@@ -721,9 +721,7 @@ def test_inactive_tenant_cannot_retrieve(corpus) -> None:
 
 
 def test_unknown_tenant_status_fails_closed(corpus) -> None:
-    unknown = TenantRegistry(
-        _provision_db(corpus.tmp_path, statuses={TENANT_B_ID: "quarantined"})
-    )
+    unknown = TenantRegistry(_provision_db(corpus.tmp_path, statuses={TENANT_B_ID: "quarantined"}))
     assert _semantic(corpus, registry=unknown).search("pool", tenant=B) == []
 
 
@@ -737,7 +735,11 @@ def test_active_tenant_retrieves_its_verified_records(corpus) -> None:
 
 def test_per_tenant_readiness_is_accurate(corpus) -> None:
     ready = evaluate_tenant_readiness(
-        A, registry=corpus.registry, store=corpus.store, gate_open=True, settings_service=corpus.settings_service
+        A,
+        registry=corpus.registry,
+        store=corpus.store,
+        gate_open=True,
+        settings_service=corpus.settings_service,
     )
     assert ready.ready is True
     assert ready.active is True
@@ -846,7 +848,10 @@ def test_query_paths_never_invoke_unfiltered_reads(corpus) -> None:
         settings_service=corpus.settings_service,
     )
     bm25 = BM25SearchEngine(
-        store=guarded, isolation_gate=gate, tenant_registry=corpus.registry, settings_service=corpus.settings_service
+        store=guarded,
+        isolation_gate=gate,
+        tenant_registry=corpus.registry,
+        settings_service=corpus.settings_service,
     )
     hybrid = HybridSearchEngine(
         semantic_engine=semantic,

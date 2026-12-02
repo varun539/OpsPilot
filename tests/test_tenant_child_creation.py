@@ -107,9 +107,7 @@ def _incident(service: IncidentService, tenant: TenantContext) -> object:
     return service.create_incident(title="checkout latency", tenant=tenant)
 
 
-def _investigation(
-    service: IncidentService, incident: object, tenant: TenantContext
-) -> object:
+def _investigation(service: IncidentService, incident: object, tenant: TenantContext) -> object:
     return service.create_investigation(incident_id=incident.id, tenant=tenant)
 
 
@@ -124,9 +122,7 @@ def test_ticket_create_persists_verified_tenant(
     service = _service(migrated_app_db)
     incident = _incident(service, tenant_context)
 
-    ticket = service.create_ticket(
-        incident_id=incident.id, title="triage", tenant=tenant_context
-    )
+    ticket = service.create_ticket(incident_id=incident.id, title="triage", tenant=tenant_context)
 
     assert ticket.tenant_id == TEST_TENANT_ID
     assert "tenant_id" not in ticket.model_dump()
@@ -153,7 +149,7 @@ def test_evidence_create_persists_verified_tenant(
     incident = _incident(service, tenant_context)
     investigation = _investigation(service, incident, tenant_context)
 
-    evidence = service.store_evidence(
+    service.store_evidence(
         investigation.id,
         "log",
         source="app.log",
@@ -262,9 +258,7 @@ def test_service_child_writes_require_tenant_context(
     before = _counts(migrated_app_db)
 
     with pytest.raises(MissingTenantContextError):
-        service.create_ticket(
-            {"incident_id": incident.id, "title": "x"}, tenant=None
-        )
+        service.create_ticket({"incident_id": incident.id, "title": "x"}, tenant=None)
     with pytest.raises(MissingTenantContextError):
         service.create_investigation({"incident_id": incident.id}, tenant=None)
     with pytest.raises(MissingTenantContextError):
@@ -359,9 +353,7 @@ def test_foreign_tenant_investigation_evidence_is_not_found(
     before = _counts(migrated_app_db)
 
     with pytest.raises(InvestigationNotFoundError):
-        service.store_evidence(
-            investigation.id, "log", tenant=_context(OTHER_TENANT_ID)
-        )
+        service.store_evidence(investigation.id, "log", tenant=_context(OTHER_TENANT_ID))
     assert _counts(migrated_app_db) == before
 
 
@@ -374,9 +366,7 @@ def test_foreign_tenant_approval_decision_is_not_found(
     approval = service.create_approval(incident_id=incident.id, tenant=tenant_context)
 
     with pytest.raises(ApprovalNotFoundError):
-        service.record_approval(
-            approval.id, "approved", tenant=_context(OTHER_TENANT_ID)
-        )
+        service.record_approval(approval.id, "approved", tenant=_context(OTHER_TENANT_ID))
     assert service.get_approval(approval.id, tenant=tenant_context).status == "pending"
 
 
@@ -415,9 +405,7 @@ def test_foreign_tenant_investigation_is_not_found(
     service = _service(migrated_app_db)
     incident = _incident(service, tenant_context)
     foreign_incident = _incident(service, _context(OTHER_TENANT_ID))
-    foreign_investigation = _investigation(
-        service, foreign_incident, _context(OTHER_TENANT_ID)
-    )
+    foreign_investigation = _investigation(service, foreign_incident, _context(OTHER_TENANT_ID))
     before = _counts(migrated_app_db)
 
     payload: dict[str, object] = {
@@ -492,10 +480,7 @@ def test_scoped_incident_update_ignores_foreign_tenant(
         )
         is None
     )
-    assert (
-        service.get_incident(incident.id, tenant=tenant_context).title
-        == "checkout latency"
-    )
+    assert service.get_incident(incident.id, tenant=tenant_context).title == "checkout latency"
 
 
 # ---------------------------------------------------------------------------
@@ -520,18 +505,14 @@ def test_scoped_incident_update_ignores_foreign_tenant(
         ("some unexpected integrity failure", DatabaseWriteError),
     ],
 )
-def test_integrity_error_classification(
-    message: str, expected: type[Exception]
-) -> None:
+def test_integrity_error_classification(message: str, expected: type[Exception]) -> None:
     with pytest.raises(expected):
         translate_integrity_error(sqlite3.IntegrityError(message), "test")
 
 
 def test_generic_foreign_key_is_not_reported_as_unknown_tenant() -> None:
     with pytest.raises(DatabaseWriteError) as excinfo:
-        translate_integrity_error(
-            sqlite3.IntegrityError("FOREIGN KEY constraint failed"), "test"
-        )
+        translate_integrity_error(sqlite3.IntegrityError("FOREIGN KEY constraint failed"), "test")
     assert not isinstance(excinfo.value, UnknownTenantError)
 
 
@@ -634,9 +615,7 @@ def test_mcp_create_ticket_fails_closed(
     incident = _incident(service, tenant_context)
 
     async def main() -> None:
-        deps = create_dependencies(
-            db_path=str(migrated_app_db), incident_service=service
-        )
+        deps = create_dependencies(db_path=str(migrated_app_db), incident_service=service)
         server = create_server(deps)
         with mock.patch.object(
             service,
@@ -652,9 +631,7 @@ def test_mcp_create_ticket_fails_closed(
                         {"incident_id": incident.id, "title": "mcp"},
                     )
                     assert created.is_error is True
-                    rendered = " ".join(
-                        getattr(part, "text", "") for part in created.content
-                    )
+                    rendered = " ".join(getattr(part, "text", "") for part in created.content)
                     assert "Traceback" not in rendered
                     assert "sqlite" not in rendered.lower()
                     assert TEST_TENANT_ID not in rendered
@@ -690,25 +667,21 @@ def test_orchestration_approval_cannot_switch_tenants(
         {"workflow_status": "awaiting_approval"},
         tenant=tenant_context,
     )
-    orchestration = InvestigationOrchestrationService(
-        incident_service=service, in_memory=True
-    )
+    orchestration = InvestigationOrchestrationService(incident_service=service, in_memory=True)
     try:
         with pytest.raises(InvestigationNotFoundError):
             orchestration.approve_investigation(
                 investigation.id, "approved", tenant=_context(OTHER_TENANT_ID)
             )
-        assert service.get_investigation(investigation.id, tenant=tenant_context).workflow_status == (
-            "awaiting_approval"
-        )
+        assert service.get_investigation(
+            investigation.id, tenant=tenant_context
+        ).workflow_status == ("awaiting_approval")
 
         with pytest.raises(MissingTenantContextError):
-            orchestration.approve_investigation(
-                investigation.id, "approved", tenant=None
-            )
-        assert service.get_investigation(investigation.id, tenant=tenant_context).workflow_status == (
-            "awaiting_approval"
-        )
+            orchestration.approve_investigation(investigation.id, "approved", tenant=None)
+        assert service.get_investigation(
+            investigation.id, tenant=tenant_context
+        ).workflow_status == ("awaiting_approval")
     finally:
         orchestration.close()
 
@@ -718,18 +691,14 @@ def test_orchestration_without_tenant_cannot_start_investigation(
 ) -> None:
     service = _service(migrated_app_db)
     incident = _incident(service, tenant_context)
-    orchestration = InvestigationOrchestrationService(
-        incident_service=service, in_memory=True
-    )
+    orchestration = InvestigationOrchestrationService(incident_service=service, in_memory=True)
     try:
         with pytest.raises(TypeError):
             orchestration.start_investigation(  # type: ignore[call-arg]
                 incident.id, InvestigationStartRequest()
             )
         with pytest.raises(MissingTenantContextError):
-            orchestration.start_investigation(
-                incident.id, InvestigationStartRequest(), tenant=None
-            )
+            orchestration.start_investigation(incident.id, InvestigationStartRequest(), tenant=None)
     finally:
         orchestration.close()
     assert _counts(migrated_app_db)["investigations"] == 0

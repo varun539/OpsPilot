@@ -156,7 +156,9 @@ def test_fresh_empty_database_gets_schema_without_tenant(tmp_path):
             assert "tenant_id" in {
                 row["name"] for row in connection.execute(f"PRAGMA table_info({table})")
             }
-        recorded = connection.execute("SELECT version, checksum FROM schema_migrations ORDER BY version").fetchall()
+        recorded = connection.execute(
+            "SELECT version, checksum FROM schema_migrations ORDER BY version"
+        ).fetchall()
         assert len(recorded) == 2  # v1 and v2
         assert recorded[0]["version"] == 1
         assert recorded[0]["checksum"] == migrations.MIGRATIONS[1].checksum
@@ -344,11 +346,11 @@ def test_fault_injection_rolls_back_ddl_and_dml(tmp_path, monkeypatch):
     backups = list(tmp_path.glob("*.pre-migration-v2-*"))
     assert len(backups) == 1
     assert integrity_check(backups[0]) == "ok"
-    
+
     # Also verify v2 backup exists (or at least the migration was attempted)
     # The fault is injected in v1 backfill, so v2 shouldn't run
     # But if v1 already applied, v2 backup would be separate
-    v2_backups = list(tmp_path.glob("*.pre-migration-v2-*"))
+    list(tmp_path.glob("*.pre-migration-v2-*"))
     # v2 backup may or may not exist depending on when fault occurs
 
 

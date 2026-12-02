@@ -11,13 +11,13 @@ import pytest
 from conftest import TEST_TENANT_ID, TEST_TENANT_SUBJECT, provision_tenant_database
 
 from backend.app.agent.models import InvestigationPlan
-from backend.app.auth.models import TenantContext
 from backend.app.agent.planner import (
     PLANNER_STATUS_FALLBACK,
     PLANNER_STATUS_USED,
     classify_planner_error,
     planner_status,
 )
+from backend.app.auth.models import TenantContext
 from backend.app.incidents import IncidentService
 from backend.app.incidents.database import ApplicationDatabase
 from backend.app.llm.base import LLMResult, LLMUsage

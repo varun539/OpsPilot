@@ -231,9 +231,7 @@ def test_rag_service_provider_error_is_not_valid(make) -> None:
         report_error=LLMResponseError("Gemini API request failed (status 503)")
     )
     rag = RAGService(retrieval_engine=FakeRetrieval(), llm_provider=failing)
-    service, orchestration = make(
-        ScriptedProvider(), retrieval=FakeRetrieval(), rag_service=rag
-    )
+    service, orchestration = make(ScriptedProvider(), retrieval=FakeRetrieval(), rag_service=rag)
     _, started = _start(service, orchestration)
 
     assert failing.calls == ["InvestigationReport"]
@@ -265,8 +263,7 @@ def test_approval_after_failed_generation_is_not_completion(make) -> None:
     assert service.list_resolutions(incident.id, tenant=TENANT) == []
 
     event_types = [
-        event.event_type
-        for event in service.list_incident_events(incident.id, tenant=TENANT)
+        event.event_type for event in service.list_incident_events(incident.id, tenant=TENANT)
     ]
     assert "investigation_failed" in event_types
     assert "investigation_completed" not in event_types
@@ -291,10 +288,7 @@ def test_planner_and_report_failure_preserves_evidence(make) -> None:
     assert response.workflow_status == "failed"
     assert service.get_investigation(started.investigation_id, tenant=TENANT).status == "failed"
     # Diagnostics remain available for follow-up work.
-    assert (
-        len(service.list_evidence(started.investigation_id, tenant=TENANT))
-        == len(evidence)
-    )
+    assert len(service.list_evidence(started.investigation_id, tenant=TENANT)) == len(evidence)
 
 
 # 6. Malformed structured output is a provider error, not an empty report.
@@ -305,9 +299,12 @@ def test_invalid_model_response_is_provider_error(make) -> None:
 
     assert started.report_valid is False
     assert started.report_status == "provider_error"
-    assert orchestration.approve_investigation(
-        started.investigation_id, "approved", tenant=TENANT
-    ).workflow_status == "failed"
+    assert (
+        orchestration.approve_investigation(
+            started.investigation_id, "approved", tenant=TENANT
+        ).workflow_status
+        == "failed"
+    )
 
 
 # 7. Empty provider output is rejected.
@@ -346,9 +343,12 @@ def test_synthesis_exception_is_not_valid(make) -> None:
     assert started.report_status == "provider_error"
     report = service.get_investigation(started.investigation_id, tenant=TENANT).report
     assert "super-secret-value" not in str(report)
-    assert orchestration.approve_investigation(
-        started.investigation_id, "approved", tenant=TENANT
-    ).workflow_status == "failed"
+    assert (
+        orchestration.approve_investigation(
+            started.investigation_id, "approved", tenant=TENANT
+        ).workflow_status
+        == "failed"
+    )
 
 
 # 10. Invented citations cannot be approved into a completed investigation.
@@ -393,11 +393,12 @@ def test_recovery_from_checkpoint_with_failed_report(make, tmp_path) -> None:
         )
         assert response.workflow_status == "failed"
         assert response.report_valid is False
-        assert restored_service.get_investigation(started.investigation_id, tenant=TENANT).status == "failed"
         assert (
-            restored.get_investigation(
-                started.investigation_id, tenant=TENANT
-            ).thread_id
+            restored_service.get_investigation(started.investigation_id, tenant=TENANT).status
+            == "failed"
+        )
+        assert (
+            restored.get_investigation(started.investigation_id, tenant=TENANT).thread_id
             == thread_id
         )
     finally:

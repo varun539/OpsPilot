@@ -19,7 +19,8 @@ from pathlib import Path
 from typing import NamedTuple
 
 from backend.app.auth.tenant import is_valid_tenant_id
-# SCHEMA is defined inline to avoid circular import with incidents.database -> incidents.persistence -> migrations
+
+# Keep the schema inline to avoid a migrations/persistence import cycle.
 SCHEMA = """
 PRAGMA foreign_keys = ON;
 
@@ -133,19 +134,14 @@ CREATE TABLE IF NOT EXISTS incident_events (
 );
 CREATE INDEX IF NOT EXISTS idx_incident_events_incident_id ON incident_events(incident_id);
 """
-from backend.app.storage.backup import create_pre_migration_backup
-from backend.app.storage.migration_constants import (
+from backend.app.storage.backup import create_pre_migration_backup  # noqa: E402
+from backend.app.storage.migration_constants import (  # noqa: E402
     CONFLICT_PRIMARY_KEY_MESSAGE,
     CONFLICT_UNIQUE_MESSAGE,
-    MIGRATION_VERSION,
     MIGRATION_NAME,
-    SCHEMA_MIGRATIONS_TABLE,
+    MIGRATION_VERSION,
 )
-from backend.app.storage.settings import StorageSettings, get_storage_settings
-
-MIGRATION_VERSION = 2
-MIGRATION_NAME = "tenant_ownership_v1"
-SCHEMA_MIGRATIONS_TABLE = "schema_migrations"
+from backend.app.storage.settings import StorageSettings, get_storage_settings  # noqa: E402
 
 HISTORICAL_INVESTIGATION_COLUMNS = {
     "thread_id": "TEXT",
@@ -213,10 +209,6 @@ PARTIAL_UNIQUE_INDEXES = set(PARTIAL_UNIQUE_INDEX_SQL)
 # index itself covers can conflict, so the predicate is required on both sides
 # of the comparison.
 # ---------------------------------------------------------------------------
-
-CONFLICT_PRIMARY_KEY_MESSAGE = "conflict: primary key already exists"
-CONFLICT_UNIQUE_MESSAGE = "conflict: unique value already exists"
-
 
 class UniqueConflictTarget(NamedTuple):
     columns: tuple[str, ...]
@@ -1468,7 +1460,9 @@ def _verify_post_migration_v2(conn: sqlite3.Connection) -> None:
     columns = _columns(conn, "tenant_retrieval_settings")
     required_columns = {"tenant_id", "retrieval_enabled", "updated_at", "updated_by"}
     if not required_columns.issubset(columns):
-        raise MigrationError(f"tenant_retrieval_settings missing required columns: {required_columns - columns}")
+        raise MigrationError(
+            f"tenant_retrieval_settings missing required columns: {required_columns - columns}"
+        )
 
     # Check FK to tenants.
     fks = _foreign_keys(conn, "tenant_retrieval_settings")
@@ -1490,45 +1484,52 @@ def _verify_post_migration_v2(conn: sqlite3.Connection) -> None:
         conn.execute(
             "INSERT OR IGNORE INTO tenants (id, status, created_at) "
             "VALUES (?, 'active', '2020-01-01T00:00:00+00:00')",
-            (test_tenant_id,)
+            (test_tenant_id,),
         )
         # Verify tenant was inserted.
-        tenant_exists = conn.execute("SELECT 1 FROM tenants WHERE id = ?", (test_tenant_id,)).fetchone()
+        tenant_exists = conn.execute(
+            "SELECT 1 FROM tenants WHERE id = ?", (test_tenant_id,)
+        ).fetchone()
         if tenant_exists is None:
             raise MigrationError(f"failed to insert test tenant {test_tenant_id}")
 
         # Valid values should work.
         conn.execute(
-            "INSERT INTO tenant_retrieval_settings (tenant_id, retrieval_enabled, updated_at, updated_by) "
+            "INSERT INTO tenant_retrieval_settings "
+            "(tenant_id, retrieval_enabled, updated_at, updated_by) "
             "VALUES (?, 0, '2020-01-01T00:00:00+00:00', 'migration-test')",
-            (test_tenant_id,)
+            (test_tenant_id,),
         )
         # Insert second test tenant for second settings row.
         test_tenant_id_2 = test_tenant_id + "2"
         conn.execute(
             "INSERT OR IGNORE INTO tenants (id, status, created_at) "
             "VALUES (?, 'active', '2020-01-01T00:00:00+00:00')",
-            (test_tenant_id_2,)
+            (test_tenant_id_2,),
         )
         conn.execute(
-            "INSERT INTO tenant_retrieval_settings (tenant_id, retrieval_enabled, updated_at, updated_by) "
+            "INSERT INTO tenant_retrieval_settings "
+            "(tenant_id, retrieval_enabled, updated_at, updated_by) "
             "VALUES (?, 1, '2020-01-01T00:00:00+00:00', 'migration-test')",
-            (test_tenant_id_2,)
+            (test_tenant_id_2,),
         )
         # Invalid value should fail.
         test_tenant_id_3 = test_tenant_id + "3"
         conn.execute(
             "INSERT OR IGNORE INTO tenants (id, status, created_at) "
             "VALUES (?, 'active', '2020-01-01T00:00:00+00:00')",
-            (test_tenant_id_3,)
+            (test_tenant_id_3,),
         )
         try:
             conn.execute(
-                "INSERT INTO tenant_retrieval_settings (tenant_id, retrieval_enabled, updated_at, updated_by) "
+                "INSERT INTO tenant_retrieval_settings "
+                "(tenant_id, retrieval_enabled, updated_at, updated_by) "
                 "VALUES (?, 2, '2020-01-01T00:00:00+00:00', 'migration-test')",
-                (test_tenant_id_3,)
+                (test_tenant_id_3,),
             )
-            raise MigrationError("tenant_retrieval_settings.check constraint not enforced: accepted invalid value 2")
+            raise MigrationError(
+                "tenant_retrieval_settings.check constraint not enforced: accepted invalid value 2"
+            )
         except sqlite3.IntegrityError:
             pass  # Expected
     except Exception:
@@ -1640,7 +1641,11 @@ def run_migration(
 
         # Apply migrations sequentially from (already_applied_max + 1) to MIGRATION_VERSION.
         # For v1, we need the full before_counts. For v2+, we just need to verify.
-        v1_before_counts = before_counts if already_applied_max < 1 else {t: _count(conn, t) for t in TENANT_TABLES}
+        v1_before_counts = (
+            before_counts
+            if already_applied_max < 1
+            else {t: _count(conn, t) for t in TENANT_TABLES}
+        )
 
         for version in range(already_applied_max + 1, MIGRATION_VERSION + 1):
             if version == 1:
@@ -1829,7 +1834,8 @@ MIGRATION_V2_VERSION = 2
 
 TENANT_RETRIEVAL_SETTINGS_TABLE_SQL = """
 CREATE TABLE IF NOT EXISTS tenant_retrieval_settings (
-    tenant_id TEXT PRIMARY KEY NOT NULL REFERENCES tenants(id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    tenant_id TEXT PRIMARY KEY NOT NULL
+        REFERENCES tenants(id) ON DELETE RESTRICT ON UPDATE RESTRICT,
     retrieval_enabled INTEGER NOT NULL DEFAULT 0 CHECK (retrieval_enabled IN (0, 1)),
     updated_at TEXT NOT NULL,
     updated_by TEXT NOT NULL,
@@ -1846,7 +1852,8 @@ CREATE TABLE IF NOT EXISTS tenant_retrieval_settings (
 
 TENANT_RETRIEVAL_SETTINGS_INDEX_SQL = (
     "idx_tenant_retrieval_settings_updated_at",
-    "CREATE INDEX IF NOT EXISTS idx_tenant_retrieval_settings_updated_at ON tenant_retrieval_settings(updated_at)",
+    "CREATE INDEX IF NOT EXISTS idx_tenant_retrieval_settings_updated_at "
+    "ON tenant_retrieval_settings(updated_at)",
 )
 
 # Backfill algorithm version for v2. Bump when backfill semantics change.

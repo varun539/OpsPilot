@@ -17,7 +17,7 @@ import json
 import os
 import re
 import sys
-from dataclasses import dataclass, field, asdict
+from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -58,6 +58,7 @@ def _is_subpath(path: Path, parent: Path) -> bool:
 @dataclass(frozen=True, slots=True)
 class SourceDocument:
     """Inventory entry for one source document."""
+
     document_id: str
     source_path: str
     file_format: str
@@ -78,6 +79,7 @@ class SourceDocument:
 @dataclass(frozen=True, slots=True)
 class ManifestEntry:
     """One entry in the ownership manifest."""
+
     document_id: str
     source_path: str
     source_sha256: str
@@ -93,6 +95,7 @@ class ManifestEntry:
 @dataclass(frozen=True, slots=True)
 class OwnershipManifest:
     """Complete ownership manifest."""
+
     manifest_version: int
     generated_at: str
     generated_by: str
@@ -103,6 +106,7 @@ class OwnershipManifest:
 @dataclass(frozen=True, slots=True)
 class ValidationResult:
     """Result of manifest validation."""
+
     valid: bool
     total_documents: int
     approved_tenant_specific: int
@@ -118,6 +122,7 @@ class ValidationResult:
 @dataclass(frozen=True, slots=True)
 class ReindexEligibility:
     """Reindex eligibility for one document-tenant assignment."""
+
     document_id: str
     source_path: str
     tenant_id: str
@@ -152,7 +157,7 @@ def _parse_frontmatter(content: str) -> tuple[dict[str, Any], str]:
     for i in range(1, len(lines)):
         if lines[i].strip() == "---":
             frontmatter_text = "\n".join(lines[1:i])
-            body = "\n".join(lines[i+1:])
+            body = "\n".join(lines[i + 1 :])
             frontmatter = yaml.safe_load(frontmatter_text)
             return frontmatter or {}, body
 
@@ -193,23 +198,25 @@ def inventory_source_documents(kb_root: Path) -> list[SourceDocument]:
         last_updated = frontmatter.get("last_updated")
         related_documents = frontmatter.get("related_documents", [])
 
-        documents.append(SourceDocument(
-            document_id=doc_id,
-            source_path=md_file.relative_to(kb_root).as_posix(),
-            file_format="markdown",
-            source_sha256=source_sha256,
-            file_size=file_size,
-            title=title,
-            category=category,
-            component=component,
-            severity=severity,
-            tags=tags,
-            source_type=source_type,
-            applies_to=applies_to,
-            last_updated=last_updated,
-            related_documents=related_documents,
-            mtime=mtime,
-        ))
+        documents.append(
+            SourceDocument(
+                document_id=doc_id,
+                source_path=md_file.relative_to(kb_root).as_posix(),
+                file_format="markdown",
+                source_sha256=source_sha256,
+                file_size=file_size,
+                title=title,
+                category=category,
+                component=component,
+                severity=severity,
+                tags=tags,
+                source_type=source_type,
+                applies_to=applies_to,
+                last_updated=last_updated,
+                related_documents=related_documents,
+                mtime=mtime,
+            )
+        )
 
     return documents
 
@@ -341,7 +348,10 @@ def _load_manifest(manifest_path: Path) -> OwnershipManifest:
 
     # Validate version
     if data.get("manifest_version") != MANIFEST_VERSION:
-        raise ValueError(f"Unsupported manifest version: {data.get('manifest_version')}. Expected {MANIFEST_VERSION}.")
+        raise ValueError(
+            f"Unsupported manifest version: {data.get('manifest_version')}. "
+            f"Expected {MANIFEST_VERSION}."
+        )
 
     entries = [ManifestEntry(**e) for e in data.get("entries", [])]
     return OwnershipManifest(
@@ -375,20 +385,35 @@ def validate_manifest(
     # but we can check the raw JSON
     with open(manifest_path, "r", encoding="utf-8") as f:
         raw = json.load(f)
-    allowed_top_level = {"manifest_version", "generated_at", "generated_by", "knowledge_base_root", "entries"}
+    allowed_top_level = {
+        "manifest_version",
+        "generated_at",
+        "generated_by",
+        "knowledge_base_root",
+        "entries",
+    }
     for key in raw:
         if key not in allowed_top_level:
             errors.append(f"Unknown top-level manifest field: {key}")
 
     allowed_entry_fields = {
-        "document_id", "source_path", "source_sha256", "ownership_type",
-        "tenant_ids", "approval_status", "approved_by", "approved_at",
-        "authorization_reference", "review_notes"
+        "document_id",
+        "source_path",
+        "source_sha256",
+        "ownership_type",
+        "tenant_ids",
+        "approval_status",
+        "approved_by",
+        "approved_at",
+        "authorization_reference",
+        "review_notes",
     }
     for i, entry in enumerate(raw.get("entries", [])):
         for key in entry:
             if key not in allowed_entry_fields:
-                errors.append(f"Entry {i} ({entry.get('document_id', 'unknown')}): unknown field '{key}'")
+                errors.append(
+                    f"Entry {i} ({entry.get('document_id', 'unknown')}): unknown field '{key}'"
+                )
 
     # Validate each entry
     for entry in manifest.entries:
@@ -424,24 +449,35 @@ def validate_manifest(
         else:
             current_doc = current_by_id[entry.document_id]
             if current_doc.source_sha256 != entry.source_sha256:
-                errors.append(f"{entry.document_id}: source hash mismatch (document modified since manifest)")
+                errors.append(
+                    f"{entry.document_id}: source hash mismatch (document modified since manifest)"
+                )
                 invalid_entries.append(entry.document_id)
 
         # Validate ownership type consistency
         if entry.ownership_type == "tenant_specific":
             if len(entry.tenant_ids) != 1:
-                errors.append(f"{entry.document_id}: tenant_specific requires exactly one tenant_id")
+                errors.append(
+                    f"{entry.document_id}: tenant_specific requires exactly one tenant_id"
+                )
                 invalid_entries.append(entry.document_id)
         elif entry.ownership_type == "explicitly_shared":
             if len(entry.tenant_ids) < 2:
-                errors.append(f"{entry.document_id}: explicitly_shared requires at least two tenant_ids")
+                errors.append(
+                    f"{entry.document_id}: explicitly_shared requires at least two tenant_ids"
+                )
                 invalid_entries.append(entry.document_id)
             if not entry.authorization_reference:
-                errors.append(f"{entry.document_id}: explicitly_shared requires authorization_reference")
+                errors.append(
+                    f"{entry.document_id}: explicitly_shared requires authorization_reference"
+                )
                 invalid_entries.append(entry.document_id)
             # explicitly_shared must be approved (not pending/rejected)
             if entry.approval_status != "approved":
-                errors.append(f"{entry.document_id}: explicitly_shared documents must have approval_status 'approved'")
+                errors.append(
+                    f"{entry.document_id}: explicitly_shared documents must "
+                    "have approval_status 'approved'"
+                )
                 invalid_entries.append(entry.document_id)
 
         # Validate source_path is within KB root (no path traversal, no absolute paths outside KB)
@@ -452,13 +488,18 @@ def validate_manifest(
             if source_path.is_absolute():
                 source_resolved = source_path.resolve()
                 if not _is_subpath(source_resolved, kb_root_resolved):
-                    errors.append(f"{entry.document_id}: source_path is absolute and outside knowledge base root")
+                    errors.append(
+                        f"{entry.document_id}: source_path is absolute and "
+                        "outside knowledge base root"
+                    )
                     invalid_entries.append(entry.document_id)
             else:
                 # Relative path - resolve relative to kb_root and check no traversal
                 source_resolved = (kb_root / source_path).resolve()
                 if not _is_subpath(source_resolved, kb_root_resolved):
-                    errors.append(f"{entry.document_id}: source_path traverses outside knowledge base root")
+                    errors.append(
+                        f"{entry.document_id}: source_path traverses outside knowledge base root"
+                    )
                     invalid_entries.append(entry.document_id)
         except Exception as e:
             errors.append(f"{entry.document_id}: invalid source_path '{entry.source_path}': {e}")
@@ -481,16 +522,23 @@ def validate_manifest(
             pass  # Not eligible - handled in reindex eligibility
 
         # Build reindex eligibility
-        if entry.approval_status == "approved" and entry.ownership_type in ("tenant_specific", "explicitly_shared"):
+        if entry.approval_status == "approved" and entry.ownership_type in (
+            "tenant_specific",
+            "explicitly_shared",
+        ):
             for tid in entry.tenant_ids:
-                reindex_eligible.append({
-                    "document_id": entry.document_id,
-                    "source_path": entry.source_path,
-                    "tenant_id": tid,
-                    "ownership_type": entry.ownership_type,
-                    "eligible": entry.document_id not in invalid_entries,
-                    "reason": None if entry.document_id not in invalid_entries else "Invalid entry",
-                })
+                reindex_eligible.append(
+                    {
+                        "document_id": entry.document_id,
+                        "source_path": entry.source_path,
+                        "tenant_id": tid,
+                        "ownership_type": entry.ownership_type,
+                        "eligible": entry.document_id not in invalid_entries,
+                        "reason": None
+                        if entry.document_id not in invalid_entries
+                        else "Invalid entry",
+                    }
+                )
 
     # Check for duplicate (document_id, tenant_id) pairs across entries
     # Same document_id is allowed for different tenants (namespaced in ChromaDB)
@@ -500,14 +548,20 @@ def validate_manifest(
             for tid in entry.tenant_ids:
                 pair = (entry.document_id, tid)
                 if pair in seen_pairs:
-                    errors.append(f"Duplicate (document_id, tenant_id) pair in manifest: {entry.document_id} for tenant {tid}")
+                    errors.append(
+                        "Duplicate (document_id, tenant_id) pair in manifest: "
+                        f"{entry.document_id} for tenant {tid}"
+                    )
                     invalid_entries.append(entry.document_id)
                 seen_pairs.add(pair)
         elif entry.ownership_type == "explicitly_shared":
             for tid in entry.tenant_ids:
                 pair = (entry.document_id, tid)
                 if pair in seen_pairs:
-                    errors.append(f"Duplicate (document_id, tenant_id) pair in manifest: {entry.document_id} for tenant {tid}")
+                    errors.append(
+                        "Duplicate (document_id, tenant_id) pair in manifest: "
+                        f"{entry.document_id} for tenant {tid}"
+                    )
                     invalid_entries.append(entry.document_id)
                 seen_pairs.add(pair)
         else:
@@ -520,19 +574,27 @@ def validate_manifest(
 
     # Count documents by status
     approved_tenant_specific = sum(
-        1 for e in manifest.entries
-        if e.approval_status == "approved" and e.ownership_type == "tenant_specific" and e.document_id not in invalid_entries
+        1
+        for e in manifest.entries
+        if e.approval_status == "approved"
+        and e.ownership_type == "tenant_specific"
+        and e.document_id not in invalid_entries
     )
     approved_explicitly_shared = sum(
-        1 for e in manifest.entries
-        if e.approval_status == "approved" and e.ownership_type == "explicitly_shared" and e.document_id not in invalid_entries
+        1
+        for e in manifest.entries
+        if e.approval_status == "approved"
+        and e.ownership_type == "explicitly_shared"
+        and e.document_id not in invalid_entries
     )
     unassigned_documents = sum(
-        1 for e in manifest.entries
+        1
+        for e in manifest.entries
         if e.ownership_type == "unassigned" and e.document_id not in invalid_entries
     )
     pending_documents = sum(
-        1 for e in manifest.entries
+        1
+        for e in manifest.entries
         if e.approval_status == "pending" and e.document_id not in invalid_entries
     )
 
@@ -561,6 +623,7 @@ def _validate_tenant_registry(
     """Validate tenant exists and is active in registry."""
     try:
         import sqlite3
+
         conn = sqlite3.connect(str(db_path))
         conn.row_factory = sqlite3.Row
         for tid in entry.tenant_ids:
@@ -569,7 +632,9 @@ def _validate_tenant_registry(
                 errors.append(f"{entry.document_id}: tenant '{tid}' not provisioned in registry")
                 invalid_entries.append(entry.document_id)
             elif row["status"] != "active":
-                errors.append(f"{entry.document_id}: tenant '{tid}' is not active (status: {row['status']})")
+                errors.append(
+                    f"{entry.document_id}: tenant '{tid}' is not active (status: {row['status']})"
+                )
                 invalid_entries.append(entry.document_id)
         conn.close()
     except Exception as exc:
@@ -631,25 +696,29 @@ def get_reindex_eligibility(
             if source_file.exists():
                 source_sha256 = _compute_sha256(source_file)
         if rel["eligible"]:
-            eligibility.append(ReindexEligibility(
-                document_id=rel["document_id"],
-                source_path=rel["source_path"],
-                tenant_id=rel["tenant_id"],
-                ownership_type=rel["ownership_type"],
-                eligible=True,
-                reason=None,
-                source_sha256=source_sha256,
-            ))
+            eligibility.append(
+                ReindexEligibility(
+                    document_id=rel["document_id"],
+                    source_path=rel["source_path"],
+                    tenant_id=rel["tenant_id"],
+                    ownership_type=rel["ownership_type"],
+                    eligible=True,
+                    reason=None,
+                    source_sha256=source_sha256,
+                )
+            )
         else:
-            eligibility.append(ReindexEligibility(
-                document_id=rel["document_id"],
-                source_path=rel["source_path"],
-                tenant_id=rel["tenant_id"],
-                ownership_type=rel["ownership_type"],
-                eligible=False,
-                reason=rel["reason"] or "Validation failed",
-                source_sha256=source_sha256,
-            ))
+            eligibility.append(
+                ReindexEligibility(
+                    document_id=rel["document_id"],
+                    source_path=rel["source_path"],
+                    tenant_id=rel["tenant_id"],
+                    ownership_type=rel["ownership_type"],
+                    eligible=False,
+                    reason=rel["reason"] or "Validation failed",
+                    source_sha256=source_sha256,
+                )
+            )
 
     return eligibility
 
@@ -699,14 +768,18 @@ def build_parser() -> argparse.ArgumentParser:
     val = subparsers.add_parser("validate", help="Validate ownership manifest")
     val.add_argument("--manifest", type=Path, required=True, help="Manifest file path")
     val.add_argument("--kb-root", type=Path, default=DEFAULT_KNOWLEDGE_BASE_DIR)
-    val.add_argument("--db-path", type=Path, help="SQLite database path for tenant registry validation")
+    val.add_argument(
+        "--db-path", type=Path, help="SQLite database path for tenant registry validation"
+    )
     val.add_argument("--output-json", type=Path, help="Write validation result as JSON")
 
     # eligibility command
     elig = subparsers.add_parser("eligibility", help="Get reindex eligibility (Stage 4D contract)")
     elig.add_argument("--manifest", type=Path, required=True, help="Manifest file path")
     elig.add_argument("--kb-root", type=Path, default=DEFAULT_KNOWLEDGE_BASE_DIR)
-    elig.add_argument("--db-path", type=Path, help="SQLite database path for tenant registry validation")
+    elig.add_argument(
+        "--db-path", type=Path, help="SQLite database path for tenant registry validation"
+    )
     elig.add_argument("--output-json", type=Path, help="Write eligibility as JSON")
 
     return parser
@@ -730,7 +803,10 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "generate":
             docs = inventory_source_documents(args.kb_root)
             if args.output.exists() and not args.force:
-                print(f"Error: Manifest already exists at {args.output}. Use --force to overwrite.", file=sys.stderr)
+                print(
+                    f"Error: Manifest already exists at {args.output}. Use --force to overwrite.",
+                    file=sys.stderr,
+                )
                 return 1
             manifest = generate_manifest(docs, args.output)
             print_manifest_summary(manifest)

@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from unittest.mock import MagicMock
 
-from conftest import TEST_TENANT_ID, provision_tenant_database, tenant_context
+from conftest import TEST_TENANT_ID, provision_tenant_database
 from fastapi.testclient import TestClient
 
 from backend.app.agent.models import InvestigationPlan
@@ -86,9 +86,7 @@ def test_operator_can_start_investigation(tmp_path, tenant_context: TenantContex
         assert fetched.json()["thread_id"]
         assert fetched.json()["workflow_status"] == "awaiting_approval"
 
-        approval = client.get(
-            f"/api/v1/investigations/{body['investigation_id']}/approval"
-        )
+        approval = client.get(f"/api/v1/investigations/{body['investigation_id']}/approval")
         assert approval.status_code == 200
         assert approval.json()["status"] == "pending"
 
@@ -100,9 +98,7 @@ def test_admin_can_start_investigation(tmp_path, tenant_context: TenantContext) 
     )
     with TestClient(app) as client:
         incident = _incident(client)
-        response = client.post(
-            f"/api/v1/incidents/{incident['id']}/investigations", json={}
-        )
+        response = client.post(f"/api/v1/incidents/{incident['id']}/investigations", json={})
         assert response.status_code == 202
 
 
@@ -113,9 +109,7 @@ def test_viewer_cannot_start_investigation(tmp_path, tenant_context: TenantConte
         app.dependency_overrides[get_current_principal] = lambda: Principal(
             subject="viewer", roles=["viewer"], tenant_id=TEST_TENANT_ID
         )
-        response = client.post(
-            f"/api/v1/incidents/{incident['id']}/investigations", json={}
-        )
+        response = client.post(f"/api/v1/incidents/{incident['id']}/investigations", json={})
         assert response.status_code == 403
 
 
@@ -123,15 +117,12 @@ def test_viewer_can_read_investigation(tmp_path, tenant_context: TenantContext) 
     app = _app(tmp_path)
     with TestClient(app) as client:
         incident = _incident(client)
-        created = client.post(
-            f"/api/v1/incidents/{incident['id']}/investigations", json={}
-        ).json()
+        created = client.post(f"/api/v1/incidents/{incident['id']}/investigations", json={}).json()
         app.dependency_overrides[get_current_principal] = lambda: Principal(
             subject="viewer", roles=["viewer"], tenant_id=TEST_TENANT_ID
         )
         assert (
-            client.get(f"/api/v1/investigations/{created['investigation_id']}").status_code
-            == 200
+            client.get(f"/api/v1/investigations/{created['investigation_id']}").status_code == 200
         )
 
 
@@ -176,17 +167,15 @@ def test_oversized_input_returns_422(tmp_path, tenant_context: TenantContext) ->
         assert response.status_code == 422
 
 
-def test_duplicate_active_investigation_returns_409(tmp_path, tenant_context: TenantContext) -> None:
+def test_duplicate_active_investigation_returns_409(
+    tmp_path, tenant_context: TenantContext
+) -> None:
     app = _app(tmp_path)
     with TestClient(app) as client:
         incident = _incident(client)
-        first = client.post(
-            f"/api/v1/incidents/{incident['id']}/investigations", json={}
-        )
+        first = client.post(f"/api/v1/incidents/{incident['id']}/investigations", json={})
         assert first.status_code == 202
-        second = client.post(
-            f"/api/v1/incidents/{incident['id']}/investigations", json={}
-        )
+        second = client.post(f"/api/v1/incidents/{incident['id']}/investigations", json={})
         assert second.status_code == 409
 
 
@@ -194,9 +183,7 @@ def test_operator_can_approve(tmp_path, tenant_context: TenantContext) -> None:
     app = _app(tmp_path)
     with TestClient(app) as client:
         incident = _incident(client)
-        created = client.post(
-            f"/api/v1/incidents/{incident['id']}/investigations", json={}
-        ).json()
+        created = client.post(f"/api/v1/incidents/{incident['id']}/investigations", json={}).json()
         response = client.post(
             f"/api/v1/investigations/{created['investigation_id']}/approval",
             json={"decision": "approved", "reason": "ok"},
@@ -211,9 +198,7 @@ def test_viewer_cannot_approve(tmp_path, tenant_context: TenantContext) -> None:
     app = _app(tmp_path)
     with TestClient(app) as client:
         incident = _incident(client)
-        created = client.post(
-            f"/api/v1/incidents/{incident['id']}/investigations", json={}
-        ).json()
+        created = client.post(f"/api/v1/incidents/{incident['id']}/investigations", json={}).json()
         app.dependency_overrides[get_current_principal] = lambda: Principal(
             subject="viewer", roles=["viewer"], tenant_id=TEST_TENANT_ID
         )
@@ -228,9 +213,7 @@ def test_invalid_decision_returns_422(tmp_path, tenant_context: TenantContext) -
     app = _app(tmp_path)
     with TestClient(app) as client:
         incident = _incident(client)
-        created = client.post(
-            f"/api/v1/incidents/{incident['id']}/investigations", json={}
-        ).json()
+        created = client.post(f"/api/v1/incidents/{incident['id']}/investigations", json={}).json()
         response = client.post(
             f"/api/v1/investigations/{created['investigation_id']}/approval",
             json={"decision": "maybe"},
@@ -242,9 +225,7 @@ def test_duplicate_approval_returns_409(tmp_path, tenant_context: TenantContext)
     app = _app(tmp_path)
     with TestClient(app) as client:
         incident = _incident(client)
-        created = client.post(
-            f"/api/v1/incidents/{incident['id']}/investigations", json={}
-        ).json()
+        created = client.post(f"/api/v1/incidents/{incident['id']}/investigations", json={}).json()
         url = f"/api/v1/investigations/{created['investigation_id']}/approval"
         assert client.post(url, json={"decision": "approved"}).status_code == 200
         duplicate = client.post(url, json={"decision": "approved"})

@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
+from conftest import provision_tenant_database
 from fastapi.testclient import TestClient
 
 from backend.app.auth.config import AuthSettings
-from backend.app.main import create_app
 from backend.app.auth.models import TenantContext
-from conftest import tenant_context, provision_tenant_database
+from backend.app.main import create_app
 
 
 def _app(tmp_path, **kwargs):

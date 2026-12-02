@@ -12,16 +12,13 @@ import threading
 from datetime import datetime, timezone
 from pathlib import Path
 
-import pytest
-from conftest import TEST_TENANT_SUBJECT, provision_tenant_database
+from conftest import provision_tenant_database
 from fastapi.testclient import TestClient
 
 from backend.app.auth.config import AuthSettings
 from backend.app.auth.dependencies import get_current_principal
 from backend.app.auth.models import Principal
 from backend.app.main import create_app
-from backend.app.retrieval_scope import PRODUCTION_ISOLATION_GATE
-from backend.app.tenant_registry import TENANT_RETRIEVAL_DISABLED
 from backend.app.tenant_retrieval_settings import get_tenant_retrieval_settings_service
 
 TENANT_A_ID = "tenant-a-01"
@@ -64,9 +61,7 @@ def _provision_db(
     try:
         for tenant_id in sorted(present):
             status = statuses.get(tenant_id, "active")
-            row = connection.execute(
-                "SELECT 1 FROM tenants WHERE id = ?", (tenant_id,)
-            ).fetchone()
+            row = connection.execute("SELECT 1 FROM tenants WHERE id = ?", (tenant_id,)).fetchone()
             if row is None:
                 connection.execute(
                     "INSERT INTO tenants (id, status, created_at) VALUES (?, ?, ?)",
@@ -80,14 +75,21 @@ def _provision_db(
             if tenant_id in enable_retrieval:
                 connection.execute(
                     """
-                    INSERT INTO tenant_retrieval_settings (tenant_id, retrieval_enabled, updated_at, updated_by)
+                    INSERT INTO tenant_retrieval_settings (
+                        tenant_id, retrieval_enabled, updated_at, updated_by
+                    )
                     VALUES (?, ?, ?, ?)
                     ON CONFLICT(tenant_id) DO UPDATE SET
                         retrieval_enabled = excluded.retrieval_enabled,
                         updated_at = excluded.updated_at,
                         updated_by = excluded.updated_by
                     """,
-                    (tenant_id, int(enable_retrieval[tenant_id]), datetime.now(timezone.utc).isoformat(), "test"),
+                    (
+                        tenant_id,
+                        int(enable_retrieval[tenant_id]),
+                        datetime.now(timezone.utc).isoformat(),
+                        "test",
+                    ),
                 )
         connection.commit()
     finally:
@@ -105,8 +107,10 @@ def _make_client(
     """Create a test client with a temporary database."""
     if db_path is None:
         db_path = _provision_db(tmp_path)
-    settings = _dev_settings(dev_tenant_id=dev_tenant_id) if dev_auth else AuthSettings(
-        auth_mode="development", dev_auth_enabled=False, host="127.0.0.1"
+    settings = (
+        _dev_settings(dev_tenant_id=dev_tenant_id)
+        if dev_auth
+        else AuthSettings(auth_mode="development", dev_auth_enabled=False, host="127.0.0.1")
     )
     app = create_app(
         db_path=str(db_path),
@@ -254,6 +258,7 @@ def test_tenant_a_cannot_update_tenant_b(tmp_path: Path) -> None:
         service = get_tenant_retrieval_settings_service(db_path)
         from backend.app.auth.models import TenantContext
         from backend.app.tenant_registry import TenantRegistry
+
         registry = TenantRegistry(db_path)
         b_context = TenantContext(tenant_id=TENANT_B_ID, actor_subject="test")
         b_settings = service.get_settings(b_context, registry=registry)
@@ -497,9 +502,16 @@ def test_responses_do_not_expose_sensitive_metadata(tmp_path: Path) -> None:
         assert "chroma" not in response_text.lower()
         # Check only expected fields
         expected_fields = {
-            "tenant_id", "retrieval_enabled", "updated_at", "updated_by",
-            "tenant_status", "tenant_active", "has_indexed_knowledge",
-            "retrieval_ready", "retrieval_reason", "global_kill_switch_open"
+            "tenant_id",
+            "retrieval_enabled",
+            "updated_at",
+            "updated_by",
+            "tenant_status",
+            "tenant_active",
+            "has_indexed_knowledge",
+            "retrieval_ready",
+            "retrieval_reason",
+            "global_kill_switch_open",
         }
         assert set(data.keys()) == expected_fields
     finally:

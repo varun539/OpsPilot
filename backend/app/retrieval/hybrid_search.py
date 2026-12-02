@@ -15,10 +15,6 @@ from typing import Any, Protocol
 
 from backend.app.auth.models import TenantContext
 from backend.app.incidents.exceptions import TenantBoundaryError
-
-from .bm25_search import BM25SearchEngine
-from .models import HybridSearchResult
-from .semantic_search import QueryValidationError, SemanticSearchEngine, collect_filters
 from backend.app.retrieval_scope import (
     PRODUCTION_ISOLATION_GATE,
     RetrievalIsolationGate,
@@ -26,7 +22,11 @@ from backend.app.retrieval_scope import (
     require_result_owner,
     require_tenant_scope,
 )
-from backend.app.tenant_registry import TenantRegistry, TenantReadinessGate, require_active_tenant
+from backend.app.tenant_registry import TenantReadinessGate, TenantRegistry, require_active_tenant
+
+from .bm25_search import BM25SearchEngine
+from .models import HybridSearchResult
+from .semantic_search import QueryValidationError, SemanticSearchEngine, collect_filters
 
 DEFAULT_SEMANTIC_TOP_K = 20
 DEFAULT_BM25_TOP_K = 20

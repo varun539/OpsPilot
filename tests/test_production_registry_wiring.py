@@ -27,12 +27,10 @@ from backend.app.orchestration.service import InvestigationOrchestrationService
 from backend.app.storage.migrations import run_migration
 from backend.app.tenant_registry import TenantRegistry, TenantRegistryUnavailableError
 
-from scripts.checkpoint_migration import open_readonly_db
-
-
 # --------------------------------------------------------------------------- #
 # Helpers
 # --------------------------------------------------------------------------- #
+
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -66,15 +64,56 @@ def _make_incident_and_investigation(app_db: Path, tenant_id: str, thread_id: st
         inc_id = f"inc-{tenant_id}"
         conn.execute(
             """INSERT INTO incidents
-               (id, incident_number, title, description, severity, priority, status, source, environment, service_name, created_at, updated_at, tenant_id)
+               (
+                   id, incident_number, title, description, severity, priority, status,
+                   source, environment, service_name, created_at, updated_at, tenant_id
+               )
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (inc_id, f"INC-{tenant_id}", "Test Incident", "desc", "high", "p1", "open", "test", "staging", "ops", now, now, tenant_id),
+            (
+                inc_id,
+                f"INC-{tenant_id}",
+                "Test Incident",
+                "desc",
+                "high",
+                "p1",
+                "open",
+                "test",
+                "staging",
+                "ops",
+                now,
+                now,
+                tenant_id,
+            ),
         )
         conn.execute(
             """INSERT INTO investigations
-               (id, incident_id, investigation_number, status, summary, suspected_root_cause, report, thread_id, workflow_status, last_error, planner_used, planner_status, planner_error, started_at, completed_at, created_at, updated_at, tenant_id)
+               (
+                   id, incident_id, investigation_number, status, summary,
+                   suspected_root_cause, report, thread_id, workflow_status, last_error,
+                   planner_used, planner_status, planner_error, started_at, completed_at,
+                   created_at, updated_at, tenant_id
+               )
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (f"inv-{tenant_id}", inc_id, f"INV-{tenant_id}", "created", "summary", "root", "report", thread_id, "created", None, 0, "idle", None, now, None, now, now, tenant_id),
+            (
+                f"inv-{tenant_id}",
+                inc_id,
+                f"INV-{tenant_id}",
+                "created",
+                "summary",
+                "root",
+                "report",
+                thread_id,
+                "created",
+                None,
+                0,
+                "idle",
+                None,
+                now,
+                None,
+                now,
+                now,
+                tenant_id,
+            ),
         )
         conn.commit()
     finally:
@@ -84,6 +123,7 @@ def _make_incident_and_investigation(app_db: Path, tenant_id: str, thread_id: st
 # --------------------------------------------------------------------------- #
 # Tests: InvestigationOrchestrationService registry validation
 # --------------------------------------------------------------------------- #
+
 
 class TestOrchestrationServiceRegistryValidation:
     """Registry validation at InvestigationOrchestrationService initialization."""
@@ -154,6 +194,7 @@ class TestOrchestrationServiceRegistryValidation:
 # --------------------------------------------------------------------------- #
 # Tests: Tenant lifecycle enforcement via TenantGraphManager
 # --------------------------------------------------------------------------- #
+
 
 class TestTenantLifecycleEnforcement:
     """Tenant lifecycle enforcement at graph resolution time."""
@@ -252,9 +293,7 @@ class TestTenantLifecycleEnforcement:
         finally:
             service.close()
 
-    def test_foreign_tenant_cannot_access_another_tenant_thread(
-        self, tmp_path: Path
-    ) -> None:
+    def test_foreign_tenant_cannot_access_another_tenant_thread(self, tmp_path: Path) -> None:
         """Tenant A cannot resume tenant B's thread."""
         app_db = tmp_path / "app.sqlite"
         _make_migrated_app_db(app_db, {"tenant-a": "active", "tenant-b": "active"})
@@ -306,6 +345,7 @@ class TestTenantLifecycleEnforcement:
 # Tests: Shutdown and resource cleanup
 # --------------------------------------------------------------------------- #
 
+
 class TestShutdownAndCleanup:
     """Registry, graph manager, and checkpoint manager cleanup on shutdown."""
 
@@ -353,12 +393,14 @@ class TestShutdownAndCleanup:
 # Tests: Application factory (create_app) registry wiring
 # --------------------------------------------------------------------------- #
 
+
 class TestApplicationFactoryRegistryWiring:
     """create_app() constructs the service with the tenant registry."""
 
     def test_create_app_stores_tenant_registry(self, tmp_path: Path) -> None:
         """create_app + lifespan stores the tenant registry on app.state."""
         from fastapi.testclient import TestClient
+
         from backend.app.auth.config import AuthSettings
         from backend.app.main import create_app
 
@@ -366,9 +408,7 @@ class TestApplicationFactoryRegistryWiring:
         _make_migrated_app_db(app_db, {"tenant-a": "active"})
 
         auth_settings = AuthSettings(auth_mode="development")
-        with TestClient(
-            create_app(db_path=str(app_db), auth_settings=auth_settings)
-        ) as client:
+        with TestClient(create_app(db_path=str(app_db), auth_settings=auth_settings)) as client:
             app = client.app
             assert app.state.tenant_registry is not None
             assert isinstance(app.state.tenant_registry, TenantRegistry)
@@ -377,6 +417,7 @@ class TestApplicationFactoryRegistryWiring:
     def test_create_app_missing_db_fails_closed(self, tmp_path: Path) -> None:
         """create_app + lifespan fails closed when the database is missing."""
         from fastapi.testclient import TestClient
+
         from backend.app.auth.config import AuthSettings
         from backend.app.main import create_app
 
@@ -391,6 +432,7 @@ class TestApplicationFactoryRegistryWiring:
 # --------------------------------------------------------------------------- #
 # Tests: Registry read-only access pattern
 # --------------------------------------------------------------------------- #
+
 
 class TestRegistryReadOnlyPattern:
     """TenantRegistry opens read-only connections per call."""
@@ -431,6 +473,7 @@ class TestRegistryReadOnlyPattern:
 # Tests: ASGI startup behavior (valid/missing/invalid registries)
 # --------------------------------------------------------------------------- #
 
+
 class TestASGIStartupBehavior:
     """Application startup must fail closed without a valid tenant registry.
 
@@ -442,6 +485,7 @@ class TestASGIStartupBehavior:
     def test_valid_registry_startup_succeeds(self, tmp_path: Path) -> None:
         """Valid registry: startup succeeds, routes present, registry attached."""
         from fastapi.testclient import TestClient
+
         from backend.app.auth.config import AuthSettings
         from backend.app.main import create_app
 
@@ -461,6 +505,7 @@ class TestASGIStartupBehavior:
     def test_missing_registry_startup_fails(self, tmp_path: Path) -> None:
         """Missing registry database: startup must fail closed."""
         from fastapi.testclient import TestClient
+
         from backend.app.auth.config import AuthSettings
         from backend.app.main import create_app
 
@@ -474,6 +519,7 @@ class TestASGIStartupBehavior:
     def test_invalid_registry_schema_startup_fails(self, tmp_path: Path) -> None:
         """Unsupported registry schema: startup must fail closed."""
         from fastapi.testclient import TestClient
+
         from backend.app.auth.config import AuthSettings
         from backend.app.main import create_app
 
@@ -493,6 +539,7 @@ class TestASGIStartupBehavior:
     def test_registry_object_consistency(self, tmp_path: Path) -> None:
         """Same registry object across app.state, service, and graph manager."""
         from fastapi.testclient import TestClient
+
         from backend.app.auth.config import AuthSettings
         from backend.app.main import create_app
 
@@ -518,6 +565,7 @@ class TestASGIStartupBehavior:
     def test_startup_without_db_path_uses_configured_settings(self, tmp_path: Path) -> None:
         """No db_path: uses storage settings app_db_path, fails closed if missing."""
         from fastapi.testclient import TestClient
+
         from backend.app.auth.config import AuthSettings
         from backend.app.main import create_app
 
@@ -534,6 +582,7 @@ class TestASGIStartupBehavior:
 # Tests: Agent-injected constructor bypass prevention
 # --------------------------------------------------------------------------- #
 
+
 class TestAgentBypassPrevention:
     """Preconstructed agent cannot bypass tenant lifecycle enforcement."""
 
@@ -543,7 +592,6 @@ class TestAgentBypassPrevention:
         _make_migrated_app_db(app_db, {"tenant-a": "active"})
 
         from backend.app.agent import OpsPilotAgent
-        from backend.app.agent.graph import build_investigation_graph
         from backend.app.incidents.database import ApplicationDatabase
         from backend.app.incidents.service import IncidentService
 
@@ -563,16 +611,12 @@ class TestAgentBypassPrevention:
         finally:
             service.close()
 
-    def test_agent_with_graph_manager_gets_registry_propagated(
-        self, tmp_path: Path
-    ) -> None:
+    def test_agent_with_graph_manager_gets_registry_propagated(self, tmp_path: Path) -> None:
         """Agent with graph_manager lacking registry: registry is propagated."""
         app_db = tmp_path / "app.sqlite"
         _make_migrated_app_db(app_db, {"tenant-a": "active"})
 
         from backend.app.agent import OpsPilotAgent
-        from backend.app.agent.tenant_checkpoints import TenantCheckpointerManager
-        from backend.app.agent.tenant_graph import TenantGraphManager
         from backend.app.incidents.database import ApplicationDatabase
         from backend.app.incidents.service import IncidentService
 
@@ -597,6 +641,7 @@ class TestAgentBypassPrevention:
 # --------------------------------------------------------------------------- #
 # Tests: Shutdown resource cleanup
 # --------------------------------------------------------------------------- #
+
 
 class TestShutdownResourceCleanup:
     """Application-managed resources close correctly on shutdown."""
@@ -626,6 +671,7 @@ class TestShutdownResourceCleanup:
 # Tests: Module-level app construction (no bare FastAPI fallback)
 # --------------------------------------------------------------------------- #
 
+
 class TestModuleLevelAppConstruction:
     """Module-level app = create_app() must produce a complete ASGI app."""
 
@@ -643,12 +689,14 @@ class TestModuleLevelAppConstruction:
 # Tests: Registry failure after initial validation denies access
 # --------------------------------------------------------------------------- #
 
+
 class TestRegistryFailureDeniesAccess:
     """A later registry connection failure must deny tenant access."""
 
     def test_invalid_tenant_still_denied_after_startup(self, tmp_path: Path) -> None:
         """After successful startup, inactive tenant access is still denied."""
         from fastapi.testclient import TestClient
+
         from backend.app.auth.config import AuthSettings
         from backend.app.main import create_app
 
