@@ -203,7 +203,14 @@ def evaluate_tenant_readiness(
         record_count = 0
 
     if registry is None:
-        reason = TENANT_REGISTRY_UNAVAILABLE
+        # A registry-less runtime is permitted only for an explicitly open
+        # synthetic corpus. Production retrieval always uses the closed gate.
+        if not gate_open or settings_service is not None:
+            reason = TENANT_REGISTRY_UNAVAILABLE
+        elif record_count <= 0:
+            reason = TENANT_KNOWLEDGE_EMPTY
+        else:
+            reason = None
     elif record is None:
         reason = TENANT_NOT_PROVISIONED
     elif not active:

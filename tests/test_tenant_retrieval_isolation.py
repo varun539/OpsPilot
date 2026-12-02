@@ -48,6 +48,7 @@ from backend.app.retrieval_scope import (
 )
 from backend.app.tenant_registry import (
     TENANT_KNOWLEDGE_EMPTY,
+    TENANT_REGISTRY_UNAVAILABLE,
     TENANT_RETRIEVAL_NOT_READY,
     TenantReadinessGate,
     TenantRegistry,
@@ -768,6 +769,27 @@ def test_per_tenant_readiness_is_accurate(corpus) -> None:
     )
     assert suspended.ready is False
     assert suspended.active is False
+
+
+def test_synthetic_corpus_readiness_does_not_require_a_registry(corpus) -> None:
+    readiness = evaluate_tenant_readiness(
+        A,
+        registry=None,
+        store=corpus.store,
+        gate_open=synthetic_corpus_gate().enabled,
+    )
+
+    assert readiness.ready is True
+    assert readiness.record_count == len(A_ROWS)
+
+    production_readiness = evaluate_tenant_readiness(
+        A,
+        registry=None,
+        store=corpus.store,
+        gate_open=False,
+    )
+    assert production_readiness.ready is False
+    assert production_readiness.reason == TENANT_REGISTRY_UNAVAILABLE
 
 
 def test_runtime_tenant_readiness_uses_tenant_records(corpus) -> None:
