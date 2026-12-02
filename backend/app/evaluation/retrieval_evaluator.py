@@ -252,7 +252,10 @@ class LocalRetrievalRuntime:
         self.bm25 = BM25SearchEngine(self.store, isolation_gate=gate)
         self.bm25.build_index(tenant=EVALUATION_TENANT)
         self.hybrid = HybridSearchEngine(
-            semantic_engine=self.semantic, bm25_engine=self.bm25, isolation_gate=gate
+            semantic_engine=self.semantic,
+            bm25_engine=self.bm25,
+            store=self.store,
+            isolation_gate=gate,
         )
         self.mode = "local"
 
@@ -423,7 +426,10 @@ def _empty_collection_ok() -> bool:
     bm25 = BM25SearchEngine(store, isolation_gate=gate)
     bm25.build_index(tenant=EVALUATION_TENANT)
     hybrid = HybridSearchEngine(
-        semantic_engine=semantic, bm25_engine=bm25, isolation_gate=gate
+        semantic_engine=semantic,
+        bm25_engine=bm25,
+        store=store,
+        isolation_gate=gate,
     )
     return all(
         engine.search("empty collection", tenant=EVALUATION_TENANT, top_k=3) == []

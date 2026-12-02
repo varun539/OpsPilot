@@ -280,7 +280,10 @@ class OfflineRetrievalRuntime:
         self.bm25 = BM25SearchEngine(store, isolation_gate=gate)
         self.bm25.build_index(tenant=EVALUATION_TENANT)
         self.hybrid = HybridSearchEngine(
-            semantic_engine=self.semantic, bm25_engine=self.bm25, isolation_gate=gate
+            semantic_engine=self.semantic,
+            bm25_engine=self.bm25,
+            store=store,
+            isolation_gate=gate,
         )
         self.mode = "offline"
         self.label = "offline fixture (lexical hash embeddings; real BM25/RRF)"
