@@ -209,8 +209,10 @@ def create_app(
             retrieval_engine,
             search_engine,
             rag_service,
-            orchestration_service,
         )
+    ) or (
+        orchestration_service is not _SERVICE_NOT_REQUESTED
+        and orchestration_service is not None
     )
     if ai_runtime is not None:
         llm_provider = llm_provider or getattr(ai_runtime, "provider", None)

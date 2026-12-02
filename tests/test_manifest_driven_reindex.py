@@ -26,6 +26,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from backend.app.embeddings import EXPECTED_DIMENSION
 from backend.app.incidents.database import ApplicationDatabase
+from backend.app.indexing import indexer
 from backend.app.retrieval_scope import PRODUCTION_ISOLATION_GATE
 from backend.app.storage.migrations import run_migration
 from backend.app.tenant_namespace import local_id_of
@@ -46,6 +47,7 @@ from scripts.reindex_legacy_knowledge import (
     run_dry_run,
     run_execute,
 )
+from tests.ai_fakes import StubEmbeddingModel, StubFastTokenizer
 
 pytestmark = pytest.mark.filterwarnings("ignore::DeprecationWarning")
 
@@ -59,6 +61,19 @@ DIMENSION = 384
 # --------------------------------------------------------------------------- #
 # Fixtures and helpers
 # --------------------------------------------------------------------------- #
+
+
+@pytest.fixture(autouse=True)
+def _use_deterministic_embedding_fakes(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        "backend.app.embeddings.load_embedding_model",
+        lambda **_: StubEmbeddingModel(),
+    )
+    monkeypatch.setattr(
+        indexer,
+        "_load_tokenizer",
+        lambda **_: StubFastTokenizer(),
+    )
 
 
 def _create_test_db(tmp_path: Path) -> Path:

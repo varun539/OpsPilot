@@ -217,6 +217,10 @@ def assemble_ai_runtime(
     """
     if config.mode != "live":
         raise AIRuntimeConfigurationError("assemble_ai_runtime requires OPSPILOT_AI_MODE=live")
+    if not config.llm.api_key:
+        raise AIRuntimeConfigurationError(
+            f"{config.llm.api_key_hint} is required when OPSPILOT_AI_MODE=live"
+        )
 
     # Local imports keep disabled mode free of the ML stack.
     try:

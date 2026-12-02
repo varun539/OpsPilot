@@ -29,6 +29,8 @@ from backend.app.llm.exceptions import (
 from backend.app.orchestration.schemas import InvestigationStartRequest
 from backend.app.orchestration.service import InvestigationOrchestrationService
 
+TENANT = TenantContext(tenant_id=TEST_TENANT_ID, actor_subject=TEST_TENANT_SUBJECT)
+
 
 class _Provider:
     model = "planner-observability"
@@ -73,7 +75,6 @@ class _Rag:
 
 def _run(mode: str, llm_provider: Any = "default") -> tuple[Any, Any, Any]:
     directory = Path(tempfile.mkdtemp(prefix="opspilot-planner-obs-"))
-    tenant = TenantContext(tenant_id=TEST_TENANT_ID, actor_subject=TEST_TENANT_SUBJECT)
     service = IncidentService(
         db_path=str(provision_tenant_database(directory / "app.sqlite"))
     )
@@ -83,13 +84,13 @@ def _run(mode: str, llm_provider: Any = "default") -> tuple[Any, Any, Any]:
         llm_provider=_Provider(mode) if llm_provider == "default" else llm_provider,
         rag_service=_Rag(),
     )
-    incident = service.create_incident(title="planner observability", tenant=tenant)
+    incident = service.create_incident(title="planner observability", tenant=TENANT)
     response = orchestration.start_investigation(
         incident.id,
         InvestigationStartRequest(question="Why did the API fail?", logs="ERROR boom"),
-        tenant=tenant,
+        tenant=TENANT,
     )
-    investigation = service.get_investigation(response.investigation_id, tenant=tenant)
+    investigation = service.get_investigation(response.investigation_id, tenant=TENANT)
     return service, orchestration, investigation
 
 
@@ -157,7 +158,7 @@ def test_unknown_tool_is_rejected_and_never_executed() -> None:
     try:
         assert investigation.planner_status == "fallback_invalid_selection"
         state = dict(
-            orchestration.agent.graph.get_state(
+            orchestration.agent._get_graph(TENANT).get_state(
                 {"configurable": {"thread_id": investigation.thread_id}}
             ).values
         )

@@ -473,9 +473,8 @@ def _run_scenario(scenario: Scenario, runtime: Any, settings: EvaluationSettings
 
         investigation = service.get_investigation(started_response.investigation_id, tenant=tenant)
         thread_id = investigation.thread_id
-        state = dict(
-            orchestration.agent.graph.get_state({"configurable": {"thread_id": thread_id}}).values
-        )
+        graph = orchestration.agent._get_graph(tenant)
+        state = dict(graph.get_state({"configurable": {"thread_id": thread_id}}).values)
         evidence = service.list_evidence(started_response.investigation_id, tenant=tenant)
         report = investigation.report or {}
         observed_valid = started_response.report_valid

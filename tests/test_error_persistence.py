@@ -309,7 +309,7 @@ def test_diagnostic_failure_records_stable_code(
             started.investigation_id, tenant=tenant_context
         )
         state = dict(
-            orchestration.agent.graph.get_state(
+            orchestration.agent._get_graph(tenant_context).get_state(
                 {"configurable": {"thread_id": investigation.thread_id}}
             ).values
         )

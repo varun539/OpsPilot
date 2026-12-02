@@ -356,7 +356,10 @@ def test_canonical_migration_remains_idempotent(tmp_path: Path) -> None:
     assert second.already_applied is True
     assert second.checksum == first.checksum
     assert _rows(path) == rows_after_first
-    assert _migration_versions(path) == [(migrations.MIGRATION_VERSION, first.checksum)]
+    assert _migration_versions(path) == [
+        (version, migrations.MIGRATIONS[version].checksum)
+        for version in range(1, migrations.MIGRATION_VERSION + 1)
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -379,7 +382,7 @@ def test_post_migration_dropped_guarded_index_is_detected(tmp_path: Path) -> Non
 
 def test_post_migration_collation_override_is_detected_on_rerun(tmp_path: Path) -> None:
     path = _new_db(tmp_path)
-    result = run_migration(str(path), legacy_tenant_id=LEGACY)
+    run_migration(str(path), legacy_tenant_id=LEGACY)
 
     connection = _connect(path)
     try:
@@ -396,4 +399,7 @@ def test_post_migration_collation_override_is_detected_on_rerun(tmp_path: Path) 
         run_migration(str(path), legacy_tenant_id=LEGACY)
 
     assert "NOCASE" in str(excinfo.value)
-    assert _migration_versions(path) == [(migrations.MIGRATION_VERSION, result.checksum)]
+    assert _migration_versions(path) == [
+        (version, migrations.MIGRATIONS[version].checksum)
+        for version in range(1, migrations.MIGRATION_VERSION + 1)
+    ]

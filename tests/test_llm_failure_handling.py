@@ -175,7 +175,7 @@ def _start(
 
 
 def _state(orchestration: InvestigationOrchestrationService, investigation_id: str) -> dict:
-    snapshot = orchestration.agent.graph.get_state(
+    snapshot = orchestration.agent._get_graph(TENANT).get_state(
         {
             "configurable": {
                 "thread_id": orchestration.get_investigation(
