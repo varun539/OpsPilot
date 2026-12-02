@@ -11,18 +11,27 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from conftest import TEST_TENANT_ID, provision_tenant_database
 from fastapi.testclient import TestClient
 
 from backend.app.agent.models import InvestigationPlan
 from backend.app.ai import AIRuntimeConfig
 from backend.app.ai.runtime import assemble_ai_runtime
 from backend.app.auth.config import AuthSettings
+from backend.app.auth.models import TenantContext
+from backend.app.embeddings import EXPECTED_DIMENSION
 from backend.app.indexing import index_knowledge_base
 from backend.app.llm.config import LLMConfig
 from backend.app.main import create_app
 from backend.app.rag.models import InvestigationReport
+from backend.app.retrieval import BM25SearchEngine, HybridSearchEngine, SemanticSearchEngine
+from backend.app.retrieval_scope import synthetic_corpus_gate
+from backend.app.tenant_registry import TenantRegistry
 from backend.app.vectorstore import ChromaVectorStore
 from tests.ai_fakes import StubEmbeddingModel
+
+TENANT_ID = "test-tenant-01"
+TENANT = TenantContext(TENANT_ID, "test-operator")
 
 DOC = """---
 id: KB-001
@@ -64,8 +73,7 @@ class RecordingProvider:
         else:
             output = InvestigationReport(
                 summary=(
-                    "Checkout failures are consistent with database connection "
-                    "pool exhaustion."
+                    "Checkout failures are consistent with database connection pool exhaustion."
                 ),
                 incident_category="database",
                 affected_components=["checkout-api", "postgres"],
@@ -116,9 +124,13 @@ def test_grounded_investigation_end_to_end(tmp_path: Path) -> None:
 
     model = StubEmbeddingModel()
     store = ChromaVectorStore(persist_directory=tmp_path / "chroma")
-    indexed = index_knowledge_base(directory=kb, store=store, model=model)
+    indexed = index_knowledge_base(directory=kb, store=store, model=model, tenant_id=TENANT_ID)
     assert indexed.collection_count == indexed.token_chunks
     chunk_id = store.get(limit=1)["ids"][0]
+
+    # Create tenant registry for synthetic corpus
+    db_path = provision_tenant_database(tmp_path / "app.sqlite")
+    registry = TenantRegistry(db_path)
 
     provider = RecordingProvider(chunk_id)
     runtime = assemble_ai_runtime(
@@ -129,11 +141,37 @@ def test_grounded_investigation_end_to_end(tmp_path: Path) -> None:
     )
     assert runtime.ready
 
+    # This corpus is temporary and synthetic, so the test opens the explicit
+    # synthetic gate on the runtime's engines. The production default stays
+    # closed; nothing here changes application assembly.
+    gate = synthetic_corpus_gate()
+    semantic = SemanticSearchEngine(
+        store,
+        model=model,
+        expected_dimension=EXPECTED_DIMENSION,
+        isolation_gate=gate,
+        tenant_registry=registry,
+    )
+    bm25 = BM25SearchEngine(store, isolation_gate=gate, tenant_registry=registry)
+    bm25.build_index(tenant=TENANT)
+    synthetic_hybrid = HybridSearchEngine(
+        semantic_engine=semantic,
+        bm25_engine=bm25,
+        isolation_gate=gate,
+        store=store,
+        tenant_registry=registry,
+    )
+    runtime.retrieval_engine = synthetic_hybrid
+    runtime.rag_service.retrieval_engine = synthetic_hybrid
+
     app = create_app(
-        db_path=str(tmp_path / "app.sqlite"),
+        db_path=str(provision_tenant_database(tmp_path / "app.sqlite")),
         checkpoint_db_path=str(tmp_path / "checkpoints.sqlite"),
         auth_settings=AuthSettings(
-            auth_mode="development", dev_auth_enabled=True, host="127.0.0.1"
+            auth_mode="development",
+            dev_auth_enabled=True,
+            host="127.0.0.1",
+            dev_tenant_id=TEST_TENANT_ID,
         ),
         ai_runtime=runtime,
     )
@@ -160,17 +198,13 @@ def test_grounded_investigation_end_to_end(tmp_path: Path) -> None:
         body = started.json()
         assert body["workflow_status"] == "awaiting_approval"
         investigation_id = body["investigation_id"]
-        thread_id = client.get(
-            f"/api/v1/investigations/{investigation_id}"
-        ).json()["thread_id"]
+        thread_id = client.get(f"/api/v1/investigations/{investigation_id}").json()["thread_id"]
 
         detail = client.get(f"/api/v1/investigations/{investigation_id}").json()
         assert detail["report"] is not None
         assert "pool exhaustion" in detail["report"]["summary"].lower()
 
-        evidence = client.get(
-            f"/api/v1/investigations/{investigation_id}/evidence"
-        ).json()
+        evidence = client.get(f"/api/v1/investigations/{investigation_id}/evidence").json()
         knowledge = [item for item in evidence if item["evidence_type"] == "knowledge_base"]
         assert knowledge, evidence
         assert knowledge[0]["source"] == chunk_id
@@ -189,9 +223,7 @@ def test_grounded_investigation_end_to_end(tmp_path: Path) -> None:
         final = client.get(f"/api/v1/investigations/{investigation_id}").json()
         assert final["workflow_status"] == "completed"
         assert final["thread_id"] == thread_id
-        approval_record = client.get(
-            f"/api/v1/investigations/{investigation_id}/approval"
-        ).json()
+        approval_record = client.get(f"/api/v1/investigations/{investigation_id}/approval").json()
         assert approval_record["status"] == "approved"
 
     runtime.close()

@@ -325,6 +325,38 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/tenant/retrieval-settings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get the authenticated tenant's retrieval settings and readiness
+         * @description Return the retrieval settings for the authenticated tenant.
+         *
+         *     Requires viewer role or higher. Returns only the authenticated tenant's settings.
+         *     Does not accept a tenant ID from URL, query string, or request body.
+         */
+        get: operations["get_retrieval_settings_api_v1_tenant_retrieval_settings_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * Update the authenticated tenant's retrieval settings
+         * @description Update the retrieval setting for the authenticated tenant.
+         *
+         *     Requires admin role. Accepts only the retrieval_enabled boolean.
+         *     Rejects tenant_id in the request body (enforced by schema extra='forbid').
+         *     Updates only the current authenticated tenant's settings.
+         *     Does not allow tenant settings to modify the global production kill switch.
+         */
+        patch: operations["update_retrieval_settings_api_v1_tenant_retrieval_settings_patch"];
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -654,6 +686,43 @@ export interface components {
             resolution_status: string;
             /** Created At */
             created_at: string;
+        };
+        /**
+         * RetrievalSettingsResponse
+         * @description Tenant retrieval configuration and effective readiness.
+         */
+        RetrievalSettingsResponse: {
+            /** Tenant Id */
+            tenant_id: string;
+            /** Retrieval Enabled */
+            retrieval_enabled: boolean;
+            /** Updated At */
+            updated_at: string;
+            /** Updated By */
+            updated_by: string;
+            /** Tenant Status */
+            tenant_status: string | null;
+            /** Tenant Active */
+            tenant_active: boolean;
+            /** Has Indexed Knowledge */
+            has_indexed_knowledge: boolean;
+            /** Retrieval Ready */
+            retrieval_ready: boolean;
+            /** Retrieval Reason */
+            retrieval_reason: string | null;
+            /** Global Kill Switch Open */
+            global_kill_switch_open: boolean;
+        };
+        /**
+         * RetrievalSettingsUpdateRequest
+         * @description Request to update tenant retrieval settings.
+         */
+        RetrievalSettingsUpdateRequest: {
+            /**
+             * Retrieval Enabled
+             * @description Enable or disable retrieval for this tenant
+             */
+            retrieval_enabled: boolean;
         };
         /** Ticket */
         Ticket: {
@@ -1600,6 +1669,59 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_retrieval_settings_api_v1_tenant_retrieval_settings_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RetrievalSettingsResponse"];
+                };
+            };
+        };
+    };
+    update_retrieval_settings_api_v1_tenant_retrieval_settings_patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RetrievalSettingsUpdateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RetrievalSettingsResponse"];
                 };
             };
             /** @description Validation Error */

@@ -8,6 +8,7 @@ from typing import Any
 import httpx
 import pytest
 
+from backend.app.auth.models import TenantContext
 from backend.app.llm.config import LLMConfig
 from backend.app.llm.exceptions import (
     LLMAuthenticationError,
@@ -267,6 +268,9 @@ class _StaticRetrieval:
         return self.results
 
 
+TENANT = TenantContext(tenant_id="test-tenant-01", actor_subject="test-operator")
+
+
 def _evidence() -> list[dict[str, Any]]:
     return [
         {
@@ -292,7 +296,9 @@ def test_gemini_report_keeps_citation_validation_authoritative() -> None:
         llm_provider=provider,
     )
     try:
-        response = service.investigate("Synthetic pool exhaustion", top_k=1)
+        response = service.investigate(
+            "Synthetic pool exhaustion", tenant=TENANT, top_k=1
+        )
     finally:
         provider.close()
     assert response.provider == "gemini"
@@ -312,7 +318,9 @@ def test_gemini_valid_report_preserves_citations_and_usage() -> None:
         llm_provider=provider,
     )
     try:
-        response = service.investigate("Synthetic pool exhaustion", top_k=1)
+        response = service.investigate(
+            "Synthetic pool exhaustion", tenant=TENANT, top_k=1
+        )
     finally:
         provider.close()
     assert response.provider == "gemini"

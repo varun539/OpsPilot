@@ -13,9 +13,20 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Any, Protocol
 
+from backend.app.auth.models import TenantContext
+from backend.app.incidents.exceptions import TenantBoundaryError
+from backend.app.retrieval_scope import (
+    PRODUCTION_ISOLATION_GATE,
+    RetrievalIsolationGate,
+    TenantScopeError,
+    require_result_owner,
+    require_tenant_scope,
+)
+from backend.app.tenant_registry import TenantReadinessGate, TenantRegistry, require_active_tenant
+
 from .bm25_search import BM25SearchEngine
 from .models import HybridSearchResult
-from .semantic_search import SemanticSearchEngine, collect_filters
+from .semantic_search import QueryValidationError, SemanticSearchEngine, collect_filters
 
 DEFAULT_SEMANTIC_TOP_K = 20
 DEFAULT_BM25_TOP_K = 20
@@ -142,6 +153,8 @@ def _result_to_hybrid(
         token_count=token_count,
         source_char_start=scs,
         source_char_end=sce,
+        source_doc_id=str(_g("source_doc_id", "source_doc_id", "")),
+        source_chunk_id=str(_g("source_chunk_id", "source_chunk_id", "")),
         metadata=meta,
     )
 
@@ -169,8 +182,15 @@ class HybridSearchEngine:
         bm25_top_k: int = DEFAULT_BM25_TOP_K,
         max_chunks_per_document: int | None = DEFAULT_MAX_CHUNKS_PER_DOCUMENT,
         local_files_only: bool = True,
+        isolation_gate: RetrievalIsolationGate | None = None,
+        tenant_registry: TenantRegistry | None = None,
+        settings_service: Any = None,
         **kwargs: Any,
     ) -> None:
+        self.isolation_gate = (
+            isolation_gate if isolation_gate is not None else PRODUCTION_ISOLATION_GATE
+        )
+        self.tenant_registry = tenant_registry
         # Resolve positional args.
         positional_store = None
         positional_model = None
@@ -192,6 +212,13 @@ class HybridSearchEngine:
         self.max_chunks_per_document = self._normalize_cap(max_chunks_per_document)
         self.reranker = reranker
 
+        self.readiness_gate = TenantReadinessGate(
+            registry=tenant_registry,
+            store=self.store,
+            settings_service=settings_service,
+            production_gate=self.isolation_gate,
+        )
+
         # Semantic engine.
         if semantic_engine is not None:
             self.semantic_engine = semantic_engine
@@ -205,6 +232,8 @@ class HybridSearchEngine:
                     persist_directory=persist_directory,
                     collection_name=collection_name,
                     local_files_only=self.local_files_only,
+                    isolation_gate=self.isolation_gate,
+                    tenant_registry=self.tenant_registry,
                     **{
                         k: v
                         for k, v in kwargs.items()
@@ -231,6 +260,8 @@ class HybridSearchEngine:
                     store=self.store,
                     persist_directory=persist_directory,
                     collection_name=collection_name,
+                    isolation_gate=self.isolation_gate,
+                    tenant_registry=self.tenant_registry,
                 )
             except Exception:  # pragma: no cover - defensive
                 self.bm25_engine = None
@@ -240,6 +271,17 @@ class HybridSearchEngine:
     # ------------------------------------------------------------------ #
     def _collect(self, **kwargs: Any) -> Any:
         return collect_filters(**kwargs)
+
+    @staticmethod
+    def _validate_owned(results: Sequence[Any], tenant: TenantContext) -> None:
+        """Reject any backend result not owned by the requested tenant.
+
+        Both backends should already have filtered inside the store, but fusion
+        must never rely on that alone: a missing or mismatched owner aborts the
+        request instead of contributing a score to another organization's rank.
+        """
+        for result in results or []:
+            require_result_owner(result, tenant)
 
     @staticmethod
     def _normalize_cap(value: int | None) -> int | None:
@@ -287,6 +329,7 @@ class HybridSearchEngine:
         self,
         query: Any = None,
         *,
+        tenant: TenantContext,
         top_k: int | None = None,
         k: int | None = None,
         n_results: int | None = None,
@@ -316,6 +359,10 @@ class HybridSearchEngine:
         embedding: Any = None,
         **extra: Any,
     ) -> list[HybridSearchResult]:
+        # The tenant contract is enforced here too, not only in the backends, so
+        # a hybrid call can never reach a corpus read without a verified scope.
+        require_tenant_scope(tenant)
+
         # Resolve top-k.
         tk = top_k
         if tk is None:
@@ -345,6 +392,8 @@ class HybridSearchEngine:
         if qv is None and isinstance(query, (list, tuple)) and not isinstance(query, str):
             qv = query
 
+        # Filter trust boundary is validated before anything is queried, so a
+        # forged scope key or unknown field is rejected rather than widened.
         collect_filters(
             filters=filters,
             where=where,
@@ -358,6 +407,15 @@ class HybridSearchEngine:
             **extra,
         )
 
+        # Per-tenant readiness gate: global kill-switch + tenant lifecycle + indexed records.
+        if not self.readiness_gate.is_open(tenant):
+            # Production default: neither backend may be called and no fallback
+            # may widen the query.
+            return []
+
+        # Checked before either backend sees the corpus.
+        require_active_tenant(tenant, self.tenant_registry)
+
         # Semantic retrieval.
         semantic_results: list[Any] = []
         if self.semantic_engine is not None:
@@ -366,6 +424,7 @@ class HybridSearchEngine:
                     query
                     if qv is None and isinstance(query, str)
                     else (qv if qv is not None else query),
+                    tenant=tenant,
                     top_k=stk,
                     filters=filters,
                     where=where,
@@ -384,6 +443,10 @@ class HybridSearchEngine:
                     query_vector=qv,
                     **extra,
                 )
+            except (TenantScopeError, TenantBoundaryError, QueryValidationError):
+                # Authorization, boundary and query-validation failures must
+                # never be downgraded into "no results, keep going".
+                raise
             except Exception:
                 semantic_results = []
 
@@ -398,6 +461,7 @@ class HybridSearchEngine:
             try:
                 bm25_results = self.bm25_engine.search(
                     query_text,
+                    tenant=tenant,
                     top_k=btk,
                     filters=filters,
                     where=where,
@@ -410,8 +474,15 @@ class HybridSearchEngine:
                     source_path=source_path,
                     **extra,
                 )
+            except (TenantScopeError, TenantBoundaryError, QueryValidationError):
+                raise
             except Exception:
                 bm25_results = []
+
+        # Ownership gate before fusion: only validated tenant-local candidates
+        # may reach RRF, reranking or the final window.
+        self._validate_owned(semantic_results, tenant)
+        self._validate_owned(bm25_results, tenant)
 
         # RRF fusion.
         fused: dict[str, HybridSearchResult] = {}

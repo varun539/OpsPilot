@@ -14,6 +14,7 @@ from typing import Any
 
 import numpy as np
 
+from backend.app.auth.models import TenantContext
 from backend.app.embeddings import (
     EXPECTED_DIMENSION,
     MODEL_ID,
@@ -21,12 +22,21 @@ from backend.app.embeddings import (
     EmbeddingEncoder,
     load_embedding_model,
 )
+from backend.app.retrieval_scope import (
+    PRODUCTION_ISOLATION_GATE,
+    RESERVED_SCOPE_FIELDS,
+    RetrievalIsolationGate,
+    require_metadata_owner,
+    require_tenant_scope,
+)
+from backend.app.tenant_registry import TenantReadinessGate, TenantRegistry, require_active_tenant
 from backend.app.vectorstore import ChromaVectorStore
 
 from .models import SearchResult
 
 # Metadata fields that may be used for filtering. Arbitrary Chroma filter
-# expressions are not accepted from callers.
+# expressions are not accepted from callers. ``tenant_id`` is deliberately
+# absent: tenant scope is a mandatory typed argument, never a filter.
 ALLOWED_FILTER_FIELDS = frozenset(
     {
         "chunk_id",
@@ -117,24 +127,29 @@ def collect_filters(
     collected: dict[str, Any] = {}
 
     def _add(key: str, value: Any) -> None:
-        if value is None:
-            return
+        # Reserved scope keys are rejected even when the value is None: they
+        # must never travel through the filter surface at all.
+        if key in RESERVED_SCOPE_FIELDS:
+            raise QueryValidationError(f"reserved filter field: {key!r}")
         if key not in ALLOWED_FILTER_FIELDS:
             raise QueryValidationError(f"unsupported filter field: {key!r}")
+        if value is None:
+            return
         collected[key] = value
+
+    # A non-mapping filter would otherwise be ignored and silently turn into an
+    # unscoped query, so it is rejected instead.
+    if filters is not None and not isinstance(filters, dict):
+        raise QueryValidationError("filters must be a mapping")
+    if where is not None and not isinstance(where, dict):
+        raise QueryValidationError("where must be a mapping")
 
     if isinstance(filters, dict):
         for k, v in filters.items():
             _add(str(k), v)
     if isinstance(where, dict):
         for k, v in where.items():
-            key = str(k)
-            if key not in ALLOWED_FILTER_FIELDS:
-                raise QueryValidationError(f"unsupported filter field: {key!r}")
-            if isinstance(v, dict):
-                collected[key] = v
-            else:
-                collected[key] = v
+            _add(str(k), v)
 
     _add("doc_id", doc_id)
     _add("category", category)
@@ -144,11 +159,10 @@ def collect_filters(
     _add("title", title)
     _add("source_path", source_path)
 
+    # Unknown keyword filters are rejected, never discarded: silently dropping
+    # one would widen the query without the caller noticing.
     for k, v in extra.items():
-        if v is None:
-            continue
-        if k in ALLOWED_FILTER_FIELDS:
-            _add(k, v)
+        _add(str(k), v)
 
     if not collected:
         return None
@@ -162,6 +176,22 @@ def build_where(collected: dict[str, Any] | None) -> Any:
         key, value = next(iter(collected.items()))
         return {key: value}
     return {"$and": [{k: v} for k, v in collected.items()]}
+
+
+def build_tenant_where(collected: dict[str, Any] | None, tenant_id: str) -> dict[str, Any]:
+    """Return the Chroma ``where`` clause with mandatory tenant ownership.
+
+    The tenant predicate is always present and always combined with any
+    allowlisted metadata filters through ``$and``. ChromaDB evaluates it during
+    its metadata pre-filter, i.e. before nearest-neighbour top-k selection. A
+    caller-supplied filter can neither replace nor weaken the tenant clause.
+    """
+    tenant_clause = {"tenant_id": {"$eq": tenant_id}}
+    if not collected:
+        return tenant_clause
+    clauses = [dict(tenant_clause)]
+    clauses.extend({key: value} for key, value in collected.items())
+    return {"$and": clauses}
 
 
 def _compare_filter_value(actual: Any, expected: Any) -> bool:
@@ -245,6 +275,9 @@ class SemanticSearchEngine:
         dim: int | None = None,
         normalization_tolerance: float = DEFAULT_NORMALIZATION_TOLERANCE,
         local_files_only: bool = True,
+        isolation_gate: RetrievalIsolationGate | None = None,
+        tenant_registry: TenantRegistry | None = None,
+        settings_service: Any = None,
         **kwargs: Any,
     ) -> None:
         # Resolve positional arguments.
@@ -326,6 +359,20 @@ class SemanticSearchEngine:
             ed = EXPECTED_DIMENSION
         self.expected_dimension = int(ed)
         self.normalization_tolerance = float(normalization_tolerance)
+        # Closed unless a temporary synthetic corpus explicitly opens it.
+        self.isolation_gate = (
+            isolation_gate if isolation_gate is not None else PRODUCTION_ISOLATION_GATE
+        )
+        # Combine the global gate, tenant lifecycle, index, and setting.
+        self.readiness_gate = TenantReadinessGate(
+            registry=tenant_registry,
+            store=self.store,
+            settings_service=settings_service,
+            production_gate=self.isolation_gate,
+        )
+        # None is only for explicitly synthetic, ephemeral corpora; production
+        # assembly always supplies the tenant registry.
+        self.tenant_registry = tenant_registry
 
     # ------------------------------------------------------------------ #
     # Model / encoder helpers
@@ -435,6 +482,7 @@ class SemanticSearchEngine:
         self,
         query: Any = None,
         *,
+        tenant: TenantContext,
         top_k: int | None = None,
         k: int | None = None,
         n_results: int | None = None,
@@ -458,6 +506,37 @@ class SemanticSearchEngine:
         embedding: Any = None,
         **extra: Any,
     ) -> list[SearchResult]:
+        # Tenant scope is mandatory and validated before any query work. A
+        # missing or malformed context raises here, never falls back to an
+        # unscoped search.
+        require_tenant_scope(tenant)
+
+        # Filters are validated next so a forged or unknown filter field is
+        # rejected regardless of whether the corpus gate is open.
+        collected = self._collect_filters(
+            filters=filters,
+            where=where,
+            doc_id=doc_id,
+            category=category,
+            component=component,
+            severity=severity,
+            parent_chunk_id=parent_chunk_id,
+            title=title,
+            source_path=source_path,
+            **extra,
+        )
+        chroma_where = build_tenant_where(collected, tenant.tenant_id)
+
+        # Per-tenant readiness gate: global kill-switch + tenant lifecycle + indexed records.
+        if not self.readiness_gate.is_open(tenant):
+            # Production default: no corpus read and no result.
+            # Do not execute ChromaDB query when gate is closed.
+            return []
+
+        # Lifecycle is checked before any corpus access: an inactive or unknown
+        # tenant cannot read even records it already owns.
+        require_active_tenant(tenant, self.tenant_registry)
+
         # Resolve threshold.
         if threshold is None:
             threshold = similarity_threshold
@@ -505,33 +584,21 @@ class SemanticSearchEngine:
 
         vec = self._validate_query_vector(qv)
 
-        # Collect filters.
-        collected = self._collect_filters(
-            filters=filters,
-            where=where,
-            doc_id=doc_id,
-            category=category,
-            component=component,
-            severity=severity,
-            parent_chunk_id=parent_chunk_id,
-            title=title,
-            source_path=source_path,
-            **extra,
-        )
-        chroma_where = self._build_where(collected)
-
         store = self.store
         if store is None:
             raise SemanticSearchError("no vector store configured")
 
-        try:
-            total = int(store.count())
-        except Exception:  # pragma: no cover - defensive
-            total = 0
-        if total <= 0:
-            return []
-
-        tk = min(tk, total)
+        # Tenant-scoped count only: a global non-zero count must never bound or
+        # authorise a tenant query.
+        count_tenant = getattr(store, "count_tenant", None)
+        if callable(count_tenant):
+            try:
+                total = int(count_tenant(tenant.tenant_id))
+            except Exception as exc:
+                raise SemanticSearchError("failed to count tenant records") from exc
+            if total <= 0:
+                return []
+            tk = min(tk, total)
 
         try:
             raw = store.collection.query(
@@ -552,6 +619,9 @@ class SemanticSearchEngine:
         for i, cid in enumerate(ids):
             meta = metas[i] if i < len(metas) and metas[i] else {}
             meta = meta or {}
+            # Defence in depth: a record without the requesting tenant's
+            # trusted ownership metadata is a boundary failure, never a hit.
+            require_metadata_owner(meta, tenant)
             dist = float(dists[i]) if i < len(dists) else 0.0
             sim = 1.0 - dist
             if threshold is not None and sim < float(threshold):
@@ -600,6 +670,8 @@ class SemanticSearchEngine:
                 token_count=token_count,
                 source_char_start=scs,
                 source_char_end=sce,
+                source_doc_id=str(_g("source_doc_id", "")),
+                source_chunk_id=str(_g("source_token_chunk_id", "")),
                 metadata=dict(meta),
             )
             results.append(result)
@@ -623,11 +695,18 @@ def _make_engine(store: Any = None, model: Any = None, **kw: Any) -> SemanticSea
     return SemanticSearchEngine(store, model, **kw)
 
 
-def semantic_search(store_or_query: Any = None, query: Any = None, **kw: Any) -> list[SearchResult]:
+def semantic_search(
+    store_or_query: Any = None,
+    query: Any = None,
+    *,
+    tenant: TenantContext,
+    **kw: Any,
+) -> list[SearchResult]:
     """Convenience wrapper.
 
     Supports ``semantic_search(store, query, ...)`` and
-    ``semantic_search(query, store=store, ...)``.
+    ``semantic_search(query, store=store, ...)``. The trusted tenant scope is
+    required here as well, so no convenience path reaches the corpus unscoped.
     """
     ctor_keys = {
         "model",
@@ -658,11 +737,17 @@ def semantic_search(store_or_query: Any = None, query: Any = None, **kw: Any) ->
     engine = SemanticSearchEngine(store, **ctor_kwargs)
     if q is None and "query" in search_kwargs:
         q = search_kwargs.pop("query")
-    return engine.search(q, **search_kwargs)
+    return engine.search(q, tenant=tenant, **search_kwargs)
 
 
-def search(store_or_query: Any = None, query: Any = None, **kw: Any) -> list[SearchResult]:
-    return semantic_search(store_or_query, query, **kw)
+def search(
+    store_or_query: Any = None,
+    query: Any = None,
+    *,
+    tenant: TenantContext,
+    **kw: Any,
+) -> list[SearchResult]:
+    return semantic_search(store_or_query, query, tenant=tenant, **kw)
 
 
 __all__ = [
@@ -671,6 +756,7 @@ __all__ = [
     "QueryValidationError",
     "SemanticSearchError",
     "ALLOWED_FILTER_FIELDS",
+    "build_tenant_where",
     "semantic_search",
     "search",
 ]

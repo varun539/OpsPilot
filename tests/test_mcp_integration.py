@@ -3,9 +3,11 @@ from __future__ import annotations
 from pathlib import Path
 
 import anyio
+from conftest import provision_tenant_database
 from mcp.client._memory import InMemoryTransport
 from mcp.client.session import ClientSession
 
+from backend.app.auth.models import TenantContext
 from backend.app.incidents import IncidentService
 from backend.app.mcp_server import create_dependencies, create_server
 
@@ -14,9 +16,18 @@ def _run(coro):
     return anyio.run(coro)
 
 
-def test_create_and_get_incident(tmp_path: Path) -> None:
+def test_incident_tools_fail_closed_without_tenant_transport(
+    migrated_app_db: Path, tenant_context: TenantContext
+) -> None:
+    # MCP has no authenticated tenant identity yet, so writes and reads fail
+    # closed rather than returning global tenant data.
+    service = IncidentService(db_path=migrated_app_db)
+    incident = service.create_incident(
+        title="API 500", severity="high", tenant=tenant_context
+    )
+
     async def main():
-        deps = create_dependencies(db_path=str(tmp_path / "app.sqlite"))
+        deps = create_dependencies(db_path=str(migrated_app_db), incident_service=service)
         server = create_server(deps)
         async with InMemoryTransport(server) as streams:
             read, write = streams
@@ -26,64 +37,67 @@ def test_create_and_get_incident(tmp_path: Path) -> None:
                     "create_incident",
                     {"title": "API 500", "severity": "high"},
                 )
-                assert created.is_error is False
-                payload = created.structured_content
-                incident_id = payload["id"]
-                fetched = await session.call_tool("get_incident", {"incident_id": incident_id})
-                assert fetched.is_error is False
-                assert fetched.structured_content["title"] == "API 500"
+                assert created.is_error is True
+                fetched = await session.call_tool("get_incident", {"incident_id": incident.id})
+                assert fetched.is_error is True
+                rendered = " ".join(
+                    getattr(part, "text", "") for part in fetched.content
+                )
+                assert "Traceback" not in rendered
+                assert "API 500" not in rendered
 
     _run(main)
 
 
-def test_list_incidents_and_filter(tmp_path: Path) -> None:
+def test_list_incidents_and_filter(
+    migrated_app_db: Path, tenant_context: TenantContext
+) -> None:
+    service = IncidentService(db_path=migrated_app_db)
+    service.create_incident(title="a", severity="high", tenant=tenant_context)
+    service.create_incident(title="b", severity="low", tenant=tenant_context)
+
     async def main():
-        deps = create_dependencies(db_path=str(tmp_path / "app.sqlite"))
+        deps = create_dependencies(db_path=str(migrated_app_db), incident_service=service)
         server = create_server(deps)
         async with InMemoryTransport(server) as streams:
             read, write = streams
             async with ClientSession(read, write) as session:
                 await session.initialize()
-                await session.call_tool("create_incident", {"title": "a", "severity": "high"})
-                await session.call_tool("create_incident", {"title": "b", "severity": "low"})
                 result = await session.call_tool(
                     "list_incidents", {"limit": 10, "severity": "high"}
                 )
-                assert result.is_error is False
-                assert result.structured_content["count"] == 1
+                assert result.is_error is True
 
     _run(main)
 
 
-def test_create_ticket_and_list(tmp_path: Path) -> None:
+def test_create_ticket_and_list(
+    migrated_app_db: Path, tenant_context: TenantContext
+) -> None:
+    service = IncidentService(db_path=migrated_app_db)
+    incident = service.create_incident(title="incident", tenant=tenant_context)
+
     async def main():
-        deps = create_dependencies(db_path=str(tmp_path / "app.sqlite"))
+        deps = create_dependencies(db_path=str(migrated_app_db), incident_service=service)
         server = create_server(deps)
         async with InMemoryTransport(server) as streams:
             read, write = streams
             async with ClientSession(read, write) as session:
                 await session.initialize()
-                created = await session.call_tool("create_incident", {"title": "incident"})
-                incident_id = created.structured_content["id"]
+                incident_id = incident.id
+                # MCP has no tenant identity yet; create_ticket is fail-closed until MCP auth lands.
                 ticket = await session.call_tool(
                     "create_ticket",
                     {"incident_id": incident_id, "title": "ticket", "priority": "high"},
                 )
-                assert ticket.is_error is False
-                ticket_id = ticket.structured_content["id"]
-                fetched = await session.call_tool("get_ticket", {"ticket_id": ticket_id})
-                assert fetched.is_error is False
-                listed = await session.call_tool(
-                    "list_incident_tickets", {"incident_id": incident_id}
-                )
-                assert listed.structured_content["count"] == 1
+                assert ticket.is_error is True, "Phase 26.3.1b: MCP create_ticket must fail closed"
 
     _run(main)
 
 
 def test_missing_records_handled(tmp_path: Path) -> None:
     async def main():
-        deps = create_dependencies(db_path=str(tmp_path / "app.sqlite"))
+        deps = create_dependencies(db_path=str(tmp_path / "app.sqlite"), incident_service=None)
         server = create_server(deps)
         async with InMemoryTransport(server) as streams:
             read, write = streams
@@ -101,23 +115,27 @@ def test_missing_records_handled(tmp_path: Path) -> None:
     _run(main)
 
 
-def test_incident_history_and_investigation_evidence(tmp_path: Path) -> None:
-    db_path = str(tmp_path / "app.sqlite")
+def test_incident_history_and_investigation_evidence_fail_closed(
+    migrated_app_db: Path, tenant_context: TenantContext
+) -> None:
+    db_path = str(migrated_app_db)
     service = IncidentService(db_path=db_path)
-    incident = service.create_incident(title="x")
-    investigation = service.create_investigation(incident_id=incident.id)
+    incident = service.create_incident(title="x", tenant=tenant_context)
+    investigation = service.create_investigation(incident_id=incident.id, tenant=tenant_context)
     report = {
         "summary": "done",
         "root_cause_hypotheses": [{"title": "db pool"}],
         "confidence": 0.9,
     }
-    service.persist_investigation_report(investigation.id, report)
+    service.persist_investigation_report(
+        investigation.id, report, tenant=tenant_context
+    )
     service.store_evidence(
-        investigation.id, "log", source="logs", content={"pattern": "boom"}
+        investigation.id, "log", source="logs", content={"pattern": "boom"}, tenant=tenant_context
     )
 
     async def main():
-        deps = create_dependencies(db_path=db_path)
+        deps = create_dependencies(db_path=db_path, incident_service=service)
         server = create_server(deps)
         async with InMemoryTransport(server) as streams:
             read, write = streams
@@ -126,22 +144,16 @@ def test_incident_history_and_investigation_evidence(tmp_path: Path) -> None:
                 history = await session.call_tool(
                     "get_incident_history", {"incident_id": incident.id}
                 )
-                assert history.is_error is False
-                payload = history.structured_content
-                assert payload["incident"]["id"] == incident.id
-                assert len(payload["investigations"]) == 1
+                assert history.is_error is True
                 inv = await session.call_tool(
                     "get_investigation", {"investigation_id": investigation.id}
                 )
-                assert inv.is_error is False
-                assert inv.structured_content["report"]["summary"] == "done"
-                assert inv.structured_content["suspected_root_cause"] == "db pool"
+                assert inv.is_error is True
                 evidence = await session.call_tool(
                     "list_investigation_evidence",
                     {"investigation_id": investigation.id},
                 )
-                assert evidence.structured_content["count"] == 1
-                assert evidence.structured_content["evidence"][0]["content"]["pattern"] == "boom"
+                assert evidence.is_error is True
 
     _run(main)
 
@@ -162,11 +174,15 @@ def test_invalid_incident_reference_rejected(tmp_path: Path) -> None:
     _run(main)
 
 
-def test_application_db_separate_from_checkpoint(tmp_path: Path) -> None:
-    db_path = tmp_path / "app.sqlite"
+def test_application_db_separate_from_checkpoint(
+    tmp_path: Path, tenant_context: TenantContext
+) -> None:
+    db_path = provision_tenant_database(tmp_path / "app.sqlite")
     checkpoint_path = tmp_path / "checkpoint.sqlite"
+    service = IncidentService(db_path=db_path)
+
     async def main():
-        deps = create_dependencies(db_path=str(db_path))
+        deps = create_dependencies(db_path=str(db_path), incident_service=service)
         server = create_server(deps)
         async with InMemoryTransport(server) as streams:
             read, write = streams
@@ -174,13 +190,21 @@ def test_application_db_separate_from_checkpoint(tmp_path: Path) -> None:
                 await session.initialize()
                 await session.call_tool("create_incident", {"title": "x"})
     _run(main)
+    service.create_incident(title="x", tenant=tenant_context)
     assert db_path.exists()
     assert not checkpoint_path.exists()
 
 
-def test_knowledge_base_search_returns_results(tmp_path: Path) -> None:
+def test_knowledge_base_search_fails_closed_until_tenant_partitioning(
+    tmp_path: Path,
+) -> None:
+    class ExplodingEngine:
+        def search(self, *args, **kwargs):  # pragma: no cover - must not run
+            raise AssertionError("global retrieval must not be consulted")
+
     async def main():
         deps = create_dependencies(db_path=str(tmp_path / "app.sqlite"))
+        deps.search_engine = ExplodingEngine()
         server = create_server(deps)
         async with InMemoryTransport(server) as streams:
             read, write = streams
@@ -190,57 +214,10 @@ def test_knowledge_base_search_returns_results(tmp_path: Path) -> None:
                     "search_knowledge_base",
                     {"query": "database connection pool", "top_k": 3},
                 )
-                assert result.is_error is False
-                payload = result.structured_content
-                assert payload["result_count"] <= 3
-                if payload["result_count"] > 0:
-                    first = payload["results"][0]
-                    assert "chunk_id" in first
-                    assert "doc_id" in first
-
-    _run(main)
-
-
-def test_knowledge_base_search_empty_result_handled(tmp_path: Path) -> None:
-    async def main():
-        deps = create_dependencies(db_path=str(tmp_path / "app.sqlite"))
-        # Inject a fake search engine returning no results.
-        class FakeEngine:
-            def search(self, *args, **kwargs):
-                return []
-        deps.search_engine = FakeEngine()
-        server = create_server(deps)
-        async with InMemoryTransport(server) as streams:
-            read, write = streams
-            async with ClientSession(read, write) as session:
-                await session.initialize()
-                result = await session.call_tool(
-                    "search_knowledge_base",
-                    {"query": "zzzz", "top_k": 2},
-                )
-                assert result.is_error is False
-                assert result.structured_content["result_count"] == 0
-
-    _run(main)
-
-
-def test_top_k_limit_enforced(tmp_path: Path) -> None:
-    async def main():
-        deps = create_dependencies(db_path=str(tmp_path / "app.sqlite"))
-        class FakeEngine:
-            def search(self, query, top_k=5, filters=None):
-                return []
-        deps.search_engine = FakeEngine()
-        server = create_server(deps)
-        async with InMemoryTransport(server) as streams:
-            read, write = streams
-            async with ClientSession(read, write) as session:
-                await session.initialize()
-                result = await session.call_tool(
-                    "search_knowledge_base",
-                    {"query": "x", "top_k": 100},
-                )
                 assert result.is_error is True
+                text = " ".join(getattr(part, "text", "") for part in result.content)
+                assert "knowledge base search unavailable" in text
+                assert result.structured_content is None
 
     _run(main)
 

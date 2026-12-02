@@ -22,6 +22,10 @@ from backend.app.ingestion import (
     token_chunk_documents,
 )
 from backend.app.retrieval import BM25SearchEngine, HybridSearchEngine, SemanticSearchEngine
+from backend.app.retrieval_scope import synthetic_corpus_gate
+from backend.app.tenant_namespace import require_trusted_tenant_id
+
+from .tenant import EVALUATION_TENANT
 
 DIMENSION = 384
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_]+")
@@ -88,7 +92,7 @@ def _lexical_vector(text: str) -> np.ndarray:
     return vector / norm
 
 
-def _metadata_from(chunk: Any) -> dict[str, Any]:
+def _metadata_from(chunk: Any, *, tenant_id: str) -> dict[str, Any]:
     fields = (
         "parent_chunk_id",
         "doc_id",
@@ -107,7 +111,10 @@ def _metadata_from(chunk: Any) -> dict[str, Any]:
         "source_char_end",
         "applies_to",
     )
-    metadata = {"token_chunk_id": chunk.token_chunk_id}
+    # The fixture is an ephemeral, single-tenant corpus, so it records the
+    # explicit evaluation owner but keeps local IDs for metric comparisons.
+    # Production Chroma writes always namespace IDs (see tenant_namespace).
+    metadata = {"tenant_id": tenant_id, "token_chunk_id": chunk.token_chunk_id}
     for field in fields:
         value = getattr(chunk, field, None)
         if value is not None:
@@ -183,8 +190,13 @@ class FixtureVectorStore:
         return len(self.ids)
 
     def upsert(
-        self, embedded_chunks: list[EmbeddedChunk], token_chunks: list[Any] | None = None
+        self,
+        embedded_chunks: list[EmbeddedChunk],
+        token_chunks: list[Any] | None = None,
+        *,
+        tenant_id: str,
     ) -> int:
+        tenant = require_trusted_tenant_id(tenant_id)
         by_id = {chunk.token_chunk_id: chunk for chunk in token_chunks or []}
         for embedded in embedded_chunks:
             chunk = by_id.get(embedded.token_chunk_id)
@@ -196,13 +208,43 @@ class FixtureVectorStore:
                 index = len(self.ids)
                 self.ids.append(embedded.token_chunk_id)
                 self.documents.append(str(chunk.text))
-                self.metadatas.append(_metadata_from(chunk))
+                self.metadatas.append(_metadata_from(chunk, tenant_id=tenant))
                 self.embeddings.append(np.asarray(embedded.embedding, dtype=np.float64))
                 continue
             self.documents[index] = str(chunk.text)
-            self.metadatas[index] = _metadata_from(chunk)
+            self.metadatas[index] = _metadata_from(chunk, tenant_id=tenant)
             self.embeddings[index] = np.asarray(embedded.embedding, dtype=np.float64)
         return len(embedded_chunks)
+
+    def count_tenant(self, tenant_id: str) -> int:
+        tenant = require_trusted_tenant_id(tenant_id)
+        return sum(1 for meta in self.metadatas if meta.get("tenant_id") == tenant)
+
+    def get_tenant(
+        self,
+        tenant_id: str,
+        *,
+        ids: list[str] | None = None,
+        limit: int | None = None,
+        include: list[str] | None = None,
+    ) -> dict[str, Any]:
+        tenant = require_trusted_tenant_id(tenant_id)
+        indices = [
+            index
+            for index, meta in enumerate(self.metadatas)
+            if meta.get("tenant_id") == tenant
+        ]
+        if ids is not None:
+            wanted = set(ids)
+            indices = [index for index in indices if self.ids[index] in wanted]
+        if limit is not None:
+            indices = indices[:limit]
+        return {
+            "ids": [self.ids[index] for index in indices],
+            "documents": [self.documents[index] for index in indices],
+            "metadatas": [self.metadatas[index] for index in indices],
+            "embeddings": [self.embeddings[index].tolist() for index in indices],
+        }
 
     def get(
         self,
@@ -231,13 +273,17 @@ class OfflineRetrievalRuntime:
     def __init__(self, store: FixtureVectorStore, model: LexicalEmbeddingModel) -> None:
         self.store = store
         self.model = model
+        gate = synthetic_corpus_gate()
         self.semantic = SemanticSearchEngine(
-            store, model=model, expected_dimension=DIMENSION
+            store, model=model, expected_dimension=DIMENSION, isolation_gate=gate
         )
-        self.bm25 = BM25SearchEngine(store)
-        self.bm25.build_index()
+        self.bm25 = BM25SearchEngine(store, isolation_gate=gate)
+        self.bm25.build_index(tenant=EVALUATION_TENANT)
         self.hybrid = HybridSearchEngine(
-            semantic_engine=self.semantic, bm25_engine=self.bm25
+            semantic_engine=self.semantic,
+            bm25_engine=self.bm25,
+            store=store,
+            isolation_gate=gate,
         )
         self.mode = "offline"
         self.label = "offline fixture (lexical hash embeddings; real BM25/RRF)"
@@ -271,5 +317,7 @@ def build_offline_runtime(
         for chunk, vector in zip(chunks, vectors, strict=True)
     ]
     store = FixtureVectorStore()
-    store.upsert(embedded, token_chunks=chunks)
+    store.upsert(
+        embedded, token_chunks=chunks, tenant_id=EVALUATION_TENANT.tenant_id
+    )
     return OfflineRetrievalRuntime(store, model)

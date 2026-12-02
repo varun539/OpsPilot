@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from conftest import TEST_TENANT_ID, TEST_TENANT_SUBJECT, provision_tenant_database
 
 from backend.app.agent.models import InvestigationPlan
 from backend.app.agent.planner import (
@@ -16,6 +17,7 @@ from backend.app.agent.planner import (
     classify_planner_error,
     planner_status,
 )
+from backend.app.auth.models import TenantContext
 from backend.app.incidents import IncidentService
 from backend.app.incidents.database import ApplicationDatabase
 from backend.app.llm.base import LLMResult, LLMUsage
@@ -26,6 +28,8 @@ from backend.app.llm.exceptions import (
 )
 from backend.app.orchestration.schemas import InvestigationStartRequest
 from backend.app.orchestration.service import InvestigationOrchestrationService
+
+TENANT = TenantContext(tenant_id=TEST_TENANT_ID, actor_subject=TEST_TENANT_SUBJECT)
 
 
 class _Provider:
@@ -71,19 +75,22 @@ class _Rag:
 
 def _run(mode: str, llm_provider: Any = "default") -> tuple[Any, Any, Any]:
     directory = Path(tempfile.mkdtemp(prefix="opspilot-planner-obs-"))
-    service = IncidentService(db_path=str(directory / "app.sqlite"))
+    service = IncidentService(
+        db_path=str(provision_tenant_database(directory / "app.sqlite"))
+    )
     orchestration = InvestigationOrchestrationService(
         incident_service=service,
         checkpoint_db_path=str(directory / "checkpoints.sqlite"),
         llm_provider=_Provider(mode) if llm_provider == "default" else llm_provider,
         rag_service=_Rag(),
     )
-    incident = service.create_incident(title="planner observability")
+    incident = service.create_incident(title="planner observability", tenant=TENANT)
     response = orchestration.start_investigation(
         incident.id,
         InvestigationStartRequest(question="Why did the API fail?", logs="ERROR boom"),
+        tenant=TENANT,
     )
-    investigation = service.get_investigation(response.investigation_id)
+    investigation = service.get_investigation(response.investigation_id, tenant=TENANT)
     return service, orchestration, investigation
 
 
@@ -136,7 +143,9 @@ def test_timeout_is_recorded_and_distinguishable() -> None:
     try:
         assert investigation.planner_used is False
         assert investigation.planner_status == "fallback_timeout"
-        assert "LLMTimeoutError" in (investigation.planner_error or "")
+        # Only a stable code is persisted; the planner's diagnostic message and
+        # provider output stay out of the tenant-owned record.
+        assert investigation.planner_error == "PLANNER_EXECUTION_FAILED"
         # Degradation never turns a failed report into a completed investigation.
         assert investigation.status != "completed"
     finally:
@@ -149,7 +158,7 @@ def test_unknown_tool_is_rejected_and_never_executed() -> None:
     try:
         assert investigation.planner_status == "fallback_invalid_selection"
         state = dict(
-            orchestration.agent.graph.get_state(
+            orchestration.agent._get_graph(TENANT).get_state(
                 {"configurable": {"thread_id": investigation.thread_id}}
             ).values
         )
@@ -166,17 +175,23 @@ def test_provider_secrets_are_redacted_in_the_read_model() -> None:
         text = f"{investigation.planner_status} {investigation.planner_error}"
         assert "sk-live-supersecret" not in text
         assert "abc123" not in text
-        assert "redacted" in text
+        assert investigation.planner_error == "PLANNER_EXECUTION_FAILED"
     finally:
         orchestration.close()
         service.database.close()
 
 
-def test_historical_investigation_without_planner_columns_reads_as_unknown() -> None:
-    directory = Path(tempfile.mkdtemp(prefix="opspilot-planner-legacy-"))
-    service = IncidentService(db_path=str(directory / "app.sqlite"))
-    incident = service.create_incident(title="legacy")
-    investigation = service.create_investigation(incident_id=incident.id)
+def test_historical_investigation_without_planner_columns_reads_as_unknown(
+    tmp_path: Path, tenant_context: TenantContext
+) -> None:
+    directory = tmp_path / "planner-legacy"
+    directory.mkdir(parents=True, exist_ok=True)
+    tenant = tenant_context
+    service = IncidentService(
+        db_path=str(provision_tenant_database(directory / "app.sqlite"))
+    )
+    incident = service.create_incident(title="legacy", tenant=tenant)
+    investigation = service.create_investigation(incident_id=incident.id, tenant=tenant_context)
     # Simulate a row written before Phase 23: columns exist but are NULL.
     with sqlite3.connect(str(directory / "app.sqlite")) as conn:
         conn.execute(
@@ -184,7 +199,7 @@ def test_historical_investigation_without_planner_columns_reads_as_unknown() -> 
             "planner_error = NULL WHERE id = ?",
             (investigation.id,),
         )
-    reloaded = service.get_investigation(investigation.id)
+    reloaded = service.get_investigation(investigation.id, tenant=tenant)
     assert reloaded.planner_used is None
     assert reloaded.planner_status is None
     assert reloaded.planner_error is None

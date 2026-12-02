@@ -19,11 +19,14 @@ from backend.app.ai.runtime import (
     assemble_ai_runtime,
     disabled_ai_runtime,
 )
+from backend.app.auth.models import TenantContext
 from backend.app.embeddings import EmbeddedChunk
 from backend.app.ingestion import TokenDocumentChunk
 from backend.app.llm.config import LLMConfig
 from backend.app.vectorstore import ChromaVectorStore
 from tests.ai_fakes import StubEmbeddingModel
+
+TENANT_ID = "test-tenant-01"
 
 TEXT = (
     "FastAPI returns HTTP 500 when the database connection pool is exhausted. "
@@ -77,6 +80,7 @@ def _seed(store: ChromaVectorStore, model: StubEmbeddingModel) -> None:
             )
         ],
         token_chunks=[chunk],
+        tenant_id=TENANT_ID,
     )
 
 
@@ -130,13 +134,17 @@ def test_assembly_shares_one_model_store_and_retrieval(
         assert runtime.provider is provider
         assert runtime.store is store
         assert runtime.semantic_engine.model is model
-        assert runtime.bm25_engine.size == 1
+        # Stage 1 fail-closed: the shared corpus is never loaded into BM25 and
+        # no tenant-scoped query executes while the production gate is shut.
+        assert runtime.bm25_engine.size == 0
         assert runtime.rag_service.retrieval_engine is runtime.retrieval_engine
 
-        hits = runtime.retrieval_engine.search("connection pool exhausted", top_k=1)
-        assert len(hits) == 1
-        assert hits[0].chunk_id == "KB-001::chunk::0000::tok::0000"
-        assert hits[0].chunk_text == TEXT
+        hits = runtime.retrieval_engine.search(
+            "connection pool exhausted",
+            top_k=1,
+            tenant=TenantContext(tenant_id=TENANT_ID, actor_subject="test-operator"),
+        )
+        assert hits == []
 
         status = runtime.status()
         assert status["ready"] is True
@@ -253,6 +261,7 @@ def test_dimension_mismatch_is_rejected(tmp_path: Path) -> None:
             )
         ],
         token_chunks=[chunk],
+        tenant_id=TENANT_ID,
     )
     with pytest.raises(AIRuntimeConfigurationError, match="dimension 3"):
         assemble_ai_runtime(

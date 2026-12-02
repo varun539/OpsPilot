@@ -5,12 +5,19 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from backend.app.auth.models import TenantContext
+from backend.app.error_safety import (
+    REPORT_GENERATION_FAILED,
+    RETRIEVAL_FAILED,
+    safe_error_code,
+)
 from backend.app.investigation_tools.sanitization import (
     neutralize_prompt_delimiters,
     redact_text,
 )
 from backend.app.llm.base import LLMProvider
 
+from ..retrieval_scope import require_evidence_owner, require_tenant_scope
 from .citation_validator import CitationValidator
 from .context_builder import ContextBuilder
 from .models import InvestigationReport, RAGResponse, RetrievedEvidence
@@ -49,6 +56,7 @@ class RAGService:
         self,
         question: str,
         *,
+        tenant: TenantContext,
         filters: Any = None,
         top_k: int | None = None,
         k: int | None = None,
@@ -56,8 +64,8 @@ class RAGService:
         limit: int | None = None,
         timeout: float | None = None,
         max_output_tokens: int | None = None,
-        **kwargs: Any,
     ) -> RAGResponse:
+        require_tenant_scope(tenant)
         if not isinstance(question, str) or not question.strip():
             raise ValueError("question must be a non-empty string")
         question = question.strip()
@@ -77,22 +85,23 @@ class RAGService:
         if top_k < 1:
             top_k = 1
 
-        merged_filters = filters
-        if isinstance(merged_filters, dict) and kwargs:
-            merged_filters = {**merged_filters, **kwargs}
-        elif merged_filters is None and kwargs:
-            merged_filters = dict(kwargs)
-
+        # Callers may narrow results with allowlisted metadata filters, but
+        # nothing here can merge arbitrary keyword arguments into the filter
+        # mapping: that surface previously allowed scope tampering. Tenant scope
+        # travels only in the typed ``tenant`` argument above.
         try:
             search_kwargs: dict[str, Any] = {"top_k": top_k}
-            if merged_filters is not None:
-                search_kwargs["filters"] = merged_filters
-            results = self.retrieval_engine.search(question, **search_kwargs)
+            if filters is not None:
+                search_kwargs["filters"] = filters
+            results = self.retrieval_engine.search(question, tenant=tenant, **search_kwargs)
         except Exception as exc:
             return self._error_response(
                 question=question,
                 status="retrieval_error",
-                errors=[f"Retrieval failed: {exc}"],
+                errors=[
+                    "Retrieval failed: "
+                    + safe_error_code(exc, stage="retrieval", code=RETRIEVAL_FAILED)
+                ],
             )
 
         context = self.context_builder.build(results)
@@ -109,7 +118,7 @@ class RAGService:
                 source_references=[],
                 retrieval_metadata={
                     "top_k": top_k,
-                    "filters": merged_filters,
+                    "filters": filters,
                     "retrieved_count": 0,
                     "context_truncated": context.truncated,
                 },
@@ -135,11 +144,19 @@ class RAGService:
             return self._error_response(
                 question=question,
                 status="provider_error",
-                errors=[str(exc)],
+                # The report is persisted and returned by the API: only a stable
+                # code may appear, never provider or exception text.
+                errors=[
+                    safe_error_code(
+                        exc,
+                        stage="report_generation",
+                        code=REPORT_GENERATION_FAILED,
+                    )
+                ],
                 evidence=evidence_items,
                 metadata={
                     "top_k": top_k,
-                    "filters": merged_filters,
+                    "filters": filters,
                     "retrieved_count": len(evidence_items),
                     "context_truncated": context.truncated,
                 },
@@ -153,11 +170,17 @@ class RAGService:
                 return self._error_response(
                     question=question,
                     status="provider_error",
-                    errors=[f"Invalid provider output: {exc}"],
+                    errors=[
+                        safe_error_code(
+                            exc,
+                            stage="report_generation",
+                            code=REPORT_GENERATION_FAILED,
+                        )
+                    ],
                     evidence=evidence_items,
                     metadata={
                         "top_k": top_k,
-                        "filters": merged_filters,
+                        "filters": filters,
                         "retrieved_count": len(evidence_items),
                         "context_truncated": context.truncated,
                     },
@@ -170,6 +193,8 @@ class RAGService:
                 "doc_id": item.doc_id,
                 "title": item.title,
                 "source_path": item.source_path,
+                "source_doc_id": getattr(item, "source_doc_id", ""),
+                "source_chunk_id": getattr(item, "source_chunk_id", ""),
             }
             for item in evidence_items
         ]
@@ -182,7 +207,7 @@ class RAGService:
                 source_references=source_references,
                 retrieval_metadata={
                     "top_k": top_k,
-                    "filters": merged_filters,
+                    "filters": filters,
                     "retrieved_count": len(evidence_items),
                     "context_truncated": context.truncated,
                 },
@@ -202,7 +227,7 @@ class RAGService:
             source_references=source_references,
             retrieval_metadata={
                 "top_k": top_k,
-                "filters": merged_filters,
+                "filters": filters,
                 "retrieved_count": len(evidence_items),
                 "context_truncated": context.truncated,
             },
@@ -282,6 +307,7 @@ class RAGService:
         question: str,
         evidence: Any,
         *,
+        tenant: TenantContext,
         diagnostic_findings: dict[str, Any] | None = None,
         correlation_results: dict[str, Any] | None = None,
         filters: Any = None,
@@ -289,6 +315,7 @@ class RAGService:
         timeout: float | None = None,
         max_output_tokens: int | None = None,
     ) -> RAGResponse:
+        require_tenant_scope(tenant)
         if not isinstance(question, str) or not question.strip():
             raise ValueError("question must be a non-empty string")
         question = question.strip()
@@ -297,6 +324,9 @@ class RAGService:
         seen: set[str] = set()
         for item in evidence or []:
             converted = self._to_retrieved_evidence(item)
+            # Supplied evidence is untrusted input: it must prove its tenant
+            # ownership, and a claimed value never establishes it.
+            require_evidence_owner(converted, tenant)
             if converted.chunk_id and converted.chunk_id in seen:
                 continue
             if converted.chunk_id:
@@ -378,7 +408,13 @@ class RAGService:
             return self._error_response(
                 question=question,
                 status="provider_error",
-                errors=[str(exc)],
+                errors=[
+                    safe_error_code(
+                        exc,
+                        stage="report_generation",
+                        code=REPORT_GENERATION_FAILED,
+                    )
+                ],
                 evidence=evidence_for_llm,
                 metadata={
                     "retrieved_count": len(evidence_for_llm),
@@ -396,7 +432,13 @@ class RAGService:
                 return self._error_response(
                     question=question,
                     status="provider_error",
-                    errors=[f"Invalid provider output: {exc}"],
+                    errors=[
+                        safe_error_code(
+                            exc,
+                            stage="report_generation",
+                            code=REPORT_GENERATION_FAILED,
+                        )
+                    ],
                     evidence=evidence_for_llm,
                     metadata={
                         "retrieved_count": len(evidence_for_llm),
@@ -413,6 +455,8 @@ class RAGService:
                 "doc_id": item.doc_id,
                 "title": item.title,
                 "source_path": item.source_path,
+                "source_doc_id": getattr(item, "source_doc_id", ""),
+                "source_chunk_id": getattr(item, "source_chunk_id", ""),
             }
             for item in evidence_for_llm
         ]

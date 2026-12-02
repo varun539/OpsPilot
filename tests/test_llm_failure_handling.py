@@ -8,8 +8,10 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
+from conftest import TEST_TENANT_ID, TEST_TENANT_SUBJECT, provision_tenant_database
 
 from backend.app.agent.models import InvestigationPlan
+from backend.app.auth.models import TenantContext
 from backend.app.incidents import IncidentService
 from backend.app.llm.base import LLMResult, LLMUsage
 from backend.app.llm.exceptions import (
@@ -24,6 +26,8 @@ from backend.app.rag.generator import RAGService
 from backend.app.rag.models import InvestigationReport
 
 EVIDENCE_CHUNK_ID = "KB-008::chunk::0000::tok::0000"
+
+TENANT = TenantContext(tenant_id=TEST_TENANT_ID, actor_subject=TEST_TENANT_SUBJECT)
 
 
 class FakeRetrieval:
@@ -42,7 +46,7 @@ class FakeRetrieval:
                 "title": "Connection pool exhaustion",
                 "source_path": "docs/kb/KB-008.md",
                 "chunk_text": "QueuePool exhausted after max_overflow.",
-                "metadata": {},
+                "metadata": {"tenant_id": TENANT.tenant_id},
                 "final_rank": 1,
                 "rrf_score": 0.5,
             }
@@ -138,7 +142,9 @@ def make(tmp_path):
         rag_service: Any = None,
         index: int = 0,
     ) -> tuple[IncidentService, InvestigationOrchestrationService]:
-        service = IncidentService(db_path=str(tmp_path / f"app-{index}.sqlite"))
+        service = IncidentService(
+            db_path=str(provision_tenant_database(tmp_path / f"app-{index}.sqlite"))
+        )
         orchestration = InvestigationOrchestrationService(
             incident_service=service,
             checkpoint_db_path=str(tmp_path / f"checkpoints-{index}.sqlite"),
@@ -159,17 +165,24 @@ def _start(
     orchestration: InvestigationOrchestrationService,
     **payload: Any,
 ):
-    incident = service.create_incident(title="5xx spike")
+    incident = service.create_incident(title="5xx spike", tenant=TENANT)
     started = orchestration.start_investigation(
         incident.id,
         InvestigationStartRequest(logs="ERROR pool exhausted", **payload),
+        tenant=TENANT,
     )
     return incident, started
 
 
 def _state(orchestration: InvestigationOrchestrationService, investigation_id: str) -> dict:
-    snapshot = orchestration.agent.graph.get_state(
-        {"configurable": {"thread_id": orchestration.get_investigation(investigation_id).thread_id}}
+    snapshot = orchestration.agent._get_graph(TENANT).get_state(
+        {
+            "configurable": {
+                "thread_id": orchestration.get_investigation(
+                    investigation_id, tenant=TENANT
+                ).thread_id
+            }
+        }
     )
     return dict(snapshot.values)
 
@@ -203,7 +216,7 @@ def test_report_503_pauses_with_invalid_report(make) -> None:
     assert started.report_status == "provider_error"
     assert "failed" in started.message
 
-    investigation = service.get_investigation(started.investigation_id)
+    investigation = service.get_investigation(started.investigation_id, tenant=TENANT)
     assert investigation.status == "running"
     assert investigation.report["generation_status"] == "provider_error"
     assert investigation.report["valid"] is False
@@ -218,9 +231,7 @@ def test_rag_service_provider_error_is_not_valid(make) -> None:
         report_error=LLMResponseError("Gemini API request failed (status 503)")
     )
     rag = RAGService(retrieval_engine=FakeRetrieval(), llm_provider=failing)
-    service, orchestration = make(
-        ScriptedProvider(), retrieval=FakeRetrieval(), rag_service=rag
-    )
+    service, orchestration = make(ScriptedProvider(), retrieval=FakeRetrieval(), rag_service=rag)
     _, started = _start(service, orchestration)
 
     assert failing.calls == ["InvestigationReport"]
@@ -238,20 +249,22 @@ def test_approval_after_failed_generation_is_not_completion(make) -> None:
     incident, started = _start(service, orchestration)
 
     response = orchestration.approve_investigation(
-        started.investigation_id, "approved", reason="reviewed"
+        started.investigation_id, "approved", reason="reviewed", tenant=TENANT
     )
 
     assert response.approval_status == "approved"
     assert response.workflow_status == "failed"
     assert response.report_valid is False
-    investigation = service.get_investigation(started.investigation_id)
+    investigation = service.get_investigation(started.investigation_id, tenant=TENANT)
     assert investigation.workflow_status == "failed"
     assert investigation.status == "failed"
     assert investigation.last_error and "not valid" in investigation.last_error
-    assert service.get_incident(incident.id).status == "investigating"
-    assert service.list_resolutions(incident.id) == []
+    assert service.get_incident(incident.id, tenant=TENANT).status == "investigating"
+    assert service.list_resolutions(incident.id, tenant=TENANT) == []
 
-    event_types = [event.event_type for event in service.list_incident_events(incident.id)]
+    event_types = [
+        event.event_type for event in service.list_incident_events(incident.id, tenant=TENANT)
+    ]
     assert "investigation_failed" in event_types
     assert "investigation_completed" not in event_types
 
@@ -265,15 +278,17 @@ def test_planner_and_report_failure_preserves_evidence(make) -> None:
     service, orchestration = make(provider, retrieval=FakeRetrieval())
     _, started = _start(service, orchestration)
 
-    evidence = service.list_evidence(started.investigation_id)
+    evidence = service.list_evidence(started.investigation_id, tenant=TENANT)
     assert {item.evidence_type for item in evidence} == {"knowledge_base", "diagnostic"}
     assert any(item.source == EVIDENCE_CHUNK_ID for item in evidence)
 
-    response = orchestration.approve_investigation(started.investigation_id, "approved")
+    response = orchestration.approve_investigation(
+        started.investigation_id, "approved", tenant=TENANT
+    )
     assert response.workflow_status == "failed"
-    assert service.get_investigation(started.investigation_id).status == "failed"
+    assert service.get_investigation(started.investigation_id, tenant=TENANT).status == "failed"
     # Diagnostics remain available for follow-up work.
-    assert len(service.list_evidence(started.investigation_id)) == len(evidence)
+    assert len(service.list_evidence(started.investigation_id, tenant=TENANT)) == len(evidence)
 
 
 # 6. Malformed structured output is a provider error, not an empty report.
@@ -284,9 +299,12 @@ def test_invalid_model_response_is_provider_error(make) -> None:
 
     assert started.report_valid is False
     assert started.report_status == "provider_error"
-    assert orchestration.approve_investigation(
-        started.investigation_id, "approved"
-    ).workflow_status == "failed"
+    assert (
+        orchestration.approve_investigation(
+            started.investigation_id, "approved", tenant=TENANT
+        ).workflow_status
+        == "failed"
+    )
 
 
 # 7. Empty provider output is rejected.
@@ -297,7 +315,7 @@ def test_empty_output_is_provider_error(make) -> None:
 
     assert started.report_valid is False
     assert started.report_status == "provider_error"
-    assert service.get_investigation(started.investigation_id).status == "running"
+    assert service.get_investigation(started.investigation_id, tenant=TENANT).status == "running"
 
 
 # 8. Provider refusal is surfaced as a failure, never as a report.
@@ -308,7 +326,7 @@ def test_provider_refusal_is_provider_error(make) -> None:
 
     assert started.report_valid is False
     assert started.report_status == "provider_error"
-    report = service.get_investigation(started.investigation_id).report
+    report = service.get_investigation(started.investigation_id, tenant=TENANT).report
     assert report["evidence_status"] == "insufficient"
 
 
@@ -323,11 +341,14 @@ def test_synthesis_exception_is_not_valid(make) -> None:
 
     assert started.report_valid is False
     assert started.report_status == "provider_error"
-    report = service.get_investigation(started.investigation_id).report
+    report = service.get_investigation(started.investigation_id, tenant=TENANT).report
     assert "super-secret-value" not in str(report)
-    assert orchestration.approve_investigation(
-        started.investigation_id, "approved"
-    ).workflow_status == "failed"
+    assert (
+        orchestration.approve_investigation(
+            started.investigation_id, "approved", tenant=TENANT
+        ).workflow_status
+        == "failed"
+    )
 
 
 # 10. Invented citations cannot be approved into a completed investigation.
@@ -339,7 +360,9 @@ def test_citation_validation_failure_blocks_completion(make) -> None:
     assert started.workflow_status == "awaiting_approval"
     assert started.report_valid is False
     assert started.report_status == "citation_validation_failed"
-    response = orchestration.approve_investigation(started.investigation_id, "approved")
+    response = orchestration.approve_investigation(
+        started.investigation_id, "approved", tenant=TENANT
+    )
     assert response.workflow_status == "failed"
 
 
@@ -350,7 +373,7 @@ def test_recovery_from_checkpoint_with_failed_report(make, tmp_path) -> None:
     )
     service, orchestration = make(provider, retrieval=FakeRetrieval(), index=1)
     _, started = _start(service, orchestration)
-    thread_id = service.get_investigation(started.investigation_id).thread_id
+    thread_id = service.get_investigation(started.investigation_id, tenant=TENANT).thread_id
     orchestration.close()
 
     restored_service = IncidentService(db_path=str(tmp_path / "app-1.sqlite"))
@@ -360,17 +383,23 @@ def test_recovery_from_checkpoint_with_failed_report(make, tmp_path) -> None:
         llm_provider=provider,
     )
     try:
-        investigation = restored_service.get_investigation(started.investigation_id)
+        investigation = restored_service.get_investigation(started.investigation_id, tenant=TENANT)
         assert investigation.workflow_status == "awaiting_approval"
         assert investigation.thread_id == thread_id
         assert investigation.report["generation_status"] == "provider_error"
 
-        response = restored.approve_investigation(started.investigation_id, "approved")
+        response = restored.approve_investigation(
+            started.investigation_id, "approved", tenant=TENANT
+        )
         assert response.workflow_status == "failed"
         assert response.report_valid is False
-        assert restored_service.get_investigation(started.investigation_id).status == "failed"
         assert (
-            restored.get_investigation(started.investigation_id).thread_id == thread_id
+            restored_service.get_investigation(started.investigation_id, tenant=TENANT).status
+            == "failed"
+        )
+        assert (
+            restored.get_investigation(started.investigation_id, tenant=TENANT).thread_id
+            == thread_id
         )
     finally:
         restored.close()
@@ -387,25 +416,26 @@ def test_successful_generation_reaches_review_and_persists(make) -> None:
     assert started.report_status == "success"
     assert "failed" not in started.message
 
-    pending = service.get_investigation(started.investigation_id)
+    pending = service.get_investigation(started.investigation_id, tenant=TENANT)
     assert pending.status == "running"
     assert pending.report["valid"] is True
     assert pending.report["citation_valid"] is True
     assert pending.report["generation_status"] == "success"
 
     response = orchestration.approve_investigation(
-        started.investigation_id, "approved", reason="verified"
+        started.investigation_id, "approved", reason="verified", tenant=TENANT
     )
     assert response.workflow_status == "completed"
     assert response.report_valid is True
 
-    completed = service.get_investigation(started.investigation_id)
+    completed = service.get_investigation(started.investigation_id, tenant=TENANT)
     assert completed.status == "completed"
     assert completed.workflow_status == "completed"
     assert completed.report["summary"] == "Connection pool exhaustion caused the 500s."
     assert completed.last_error is None
     assert "investigation_completed" in [
-        event.event_type for event in service.list_incident_events(completed.incident_id)
+        event.event_type
+        for event in service.list_incident_events(completed.incident_id, tenant=TENANT)
     ]
 
 

@@ -86,16 +86,13 @@ def main() -> None:
     max_measured = 0
     for chunk in token_chunks:
         measured = len(
-            model.tokenizer(chunk.text, add_special_tokens=True, truncation=False)[
-                "input_ids"
-            ]
+            model.tokenizer(chunk.text, add_special_tokens=True, truncation=False)["input_ids"]
         )
         if measured > max_measured:
             max_measured = measured
         if measured > max_seq_length:
             raise RuntimeError(
-                f"chunk {chunk.token_chunk_id} has {measured} tokens > "
-                f"model limit {max_seq_length}"
+                f"chunk {chunk.token_chunk_id} has {measured} tokens > model limit {max_seq_length}"
             )
 
     # 6. Encode in batches.

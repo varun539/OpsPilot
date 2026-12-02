@@ -12,11 +12,17 @@ import time
 
 import jwt
 import pytest
+from conftest import TEST_TENANT_ID, provision_tenant_database
 from fastapi import Depends, FastAPI
 from fastapi.testclient import TestClient
 
+from backend.app.api.dependencies import require_tenant as api_require_tenant
 from backend.app.auth.config import AuthSettings
-from backend.app.auth.dependencies import get_current_principal, require_tenant
+from backend.app.auth.dependencies import (
+    get_current_principal,
+    get_tenant_context,
+    require_tenant,
+)
 from backend.app.auth.exceptions import InvalidTokenError
 from backend.app.auth.jwt import JWTVerifier
 from backend.app.auth.models import Principal, TenantContext
@@ -250,6 +256,7 @@ def _dev_app(tmp_path, **overrides) -> FastAPI:
     settings = AuthSettings(
         auth_mode="development", dev_auth_enabled=True, host="127.0.0.1", **overrides
     )
+    provision_tenant_database(tmp_path / "app.sqlite")
     app = create_app(
         db_path=str(tmp_path / "app.sqlite"),
         checkpoint_db_path=str(tmp_path / "checkpoints.sqlite"),
@@ -278,8 +285,11 @@ def test_dev_without_a_tenant_fails_closed_but_keeps_routes_working(tmp_path) ->
 
     with TestClient(app) as client:
         assert client.get("/test/tenant").status_code == 403
-        # Transitional behavior: no API route is tenant-scoped in Phase 26.1.
-        assert client.get("/api/v1/incidents").status_code == 200
+        # Phase 26.3.2 Stage 1: incident data routes require a verified tenant
+        # and fail closed when development configuration supplies none.
+        response = client.get("/api/v1/incidents")
+        assert response.status_code == 403
+        assert response.json()["error"]["message"] == "tenant context required"
 
 
 def test_no_tenant_is_invented_for_development() -> None:
@@ -511,3 +521,107 @@ def test_valid_dotted_tenant_claim_still_verifies_tokens() -> None:
     token = _token(_claims(app_metadata={"tenant": SLUG_TENANT}))
 
     assert _verifier(settings=settings).verify(token).tenant_id == SLUG_TENANT
+
+
+# --- O. One canonical require_tenant behind real API routes ---------------
+
+
+def _route_app(tmp_path) -> FastAPI:
+    """A real OpsPilot app plus a context-echo route.
+
+    The echo route imports the dependency from the same module every route
+    module imports it from, so the tests below exercise the exact object the
+    API routes resolve.
+    """
+    settings = AuthSettings(
+        auth_mode="development",
+        dev_auth_enabled=True,
+        host="127.0.0.1",
+        dev_tenant_id=SLUG_TENANT,
+    )
+    app = create_app(
+        db_path=str(provision_tenant_database(tmp_path / "app.sqlite")),
+        checkpoint_db_path=str(tmp_path / "checkpoints.sqlite"),
+        auth_settings=settings,
+    )
+
+    @app.get("/test/tenant")
+    def read_tenant(
+        context: TenantContext = Depends(api_require_tenant),
+    ) -> dict[str, str]:
+        return {"tenant_id": context.tenant_id, "actor_subject": context.actor_subject}
+
+    return app
+
+
+def _assert_route_rejects_tenant(tmp_path, tenant_id: object) -> None:
+    app = _route_app(tmp_path)
+    app.dependency_overrides[get_current_principal] = lambda: Principal(
+        subject="synthetic-user",
+        roles=["admin"],
+        tenant_id=tenant_id,  # type: ignore[arg-type]
+    )
+    with TestClient(app) as client:
+        # A real tenant-scoped route fails closed before any database read.
+        assert client.get("/api/v1/incidents").status_code == 403
+        response = client.get("/test/tenant")
+
+    assert response.status_code == 403
+    body = response.json()
+    assert body["error"]["code"] == "forbidden"
+    assert body["error"]["message"] == "tenant context required"
+    assert "request_id" in body["error"]
+    assert "synthetic-user" not in response.text
+
+
+def test_api_and_auth_require_tenant_are_the_same_object() -> None:
+    assert api_require_tenant is require_tenant
+    assert api_require_tenant is get_tenant_context
+
+
+def test_route_rejects_a_principal_without_a_tenant(tmp_path) -> None:
+    _assert_route_rejects_tenant(tmp_path, None)
+
+
+@pytest.mark.parametrize("tenant_id", ["", " ", "bad/tenant", "../acme", "acme tenant", "-leading"])
+def test_route_rejects_a_malformed_tenant(tmp_path, tenant_id: str) -> None:
+    _assert_route_rejects_tenant(tmp_path, tenant_id)
+
+
+@pytest.mark.parametrize("tenant_id", [123, 1.5, True, ["acme"], {"id": "acme"}])
+def test_route_rejects_a_non_string_tenant(tmp_path, tenant_id: object) -> None:
+    _assert_route_rejects_tenant(tmp_path, tenant_id)
+
+
+@pytest.mark.parametrize("tenant_id", ["a" * 65, "a" * 4096])
+def test_route_rejects_an_overlong_tenant(tmp_path, tenant_id: str) -> None:
+    _assert_route_rejects_tenant(tmp_path, tenant_id)
+
+
+def test_route_derives_the_tenant_context_from_the_principal(tmp_path) -> None:
+    app = _route_app(tmp_path)
+    app.dependency_overrides[get_current_principal] = lambda: Principal(
+        subject="synthetic-user", roles=["viewer"], tenant_id=TEST_TENANT_ID
+    )
+
+    with TestClient(app) as client:
+        response = client.get("/test/tenant")
+        # The override is respected by a real route too: the request is served
+        # for the overridden tenant, not for the configured development tenant.
+        assert client.get("/api/v1/incidents").status_code == 200
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "tenant_id": TEST_TENANT_ID,
+        "actor_subject": "synthetic-user",
+    }
+
+
+def test_route_without_an_override_uses_the_configured_dev_tenant(tmp_path) -> None:
+    app = _route_app(tmp_path)
+
+    with TestClient(app) as client:
+        response = client.get("/test/tenant")
+
+    assert response.status_code == 200
+    assert response.json() == {"tenant_id": SLUG_TENANT, "actor_subject": "dev-user"}

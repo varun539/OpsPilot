@@ -3,6 +3,10 @@ from __future__ import annotations
 from unittest.mock import MagicMock
 
 from backend.app.agent import InvestigationRequest, OpsPilotAgent
+from backend.app.agent.thread_ownership import InMemoryThreadOwnershipResolver
+from backend.app.auth.models import TenantContext
+
+TENANT = TenantContext(tenant_id="test-tenant-01", actor_subject="test-operator")
 
 
 class FakeProvider:
@@ -46,28 +50,36 @@ class FakeProvider:
         return res
 
 
-def test_resume_approved():
+def _agent_with_resolver(thread_id: str) -> OpsPilotAgent:
     agent = OpsPilotAgent(llm_provider=FakeProvider(), in_memory=True)
+    resolver = InMemoryThreadOwnershipResolver()
+    resolver.register(thread_id, TENANT.tenant_id)
+    agent.thread_ownership_resolver = resolver
+    return agent
+
+
+def test_resume_approved():
+    agent = _agent_with_resolver("h1")
     req = InvestigationRequest(question="q")
-    agent.investigate(req, thread_id="h1")
-    state = agent.resume(thread_id="h1", decision="approved")
+    agent.investigate(req, thread_id="h1", tenant=TENANT)
+    state = agent.resume(thread_id="h1", decision="approved", tenant=TENANT)
     assert state["approval_status"] == "approved"
     assert state["execution_status"] == "completed"
 
 
 def test_resume_rejected():
-    agent = OpsPilotAgent(llm_provider=FakeProvider(), in_memory=True)
+    agent = _agent_with_resolver("h2")
     req = InvestigationRequest(question="q")
-    agent.investigate(req, thread_id="h2")
-    state = agent.resume(thread_id="h2", decision="rejected")
+    agent.investigate(req, thread_id="h2", tenant=TENANT)
+    state = agent.resume(thread_id="h2", decision="rejected", tenant=TENANT)
     assert state["approval_status"] == "rejected"
     assert state["execution_status"] == "rejected"
 
 
 def test_invalid_decision():
-    agent = OpsPilotAgent(llm_provider=FakeProvider(), in_memory=True)
+    agent = _agent_with_resolver("h3")
     req = InvestigationRequest(question="q")
-    agent.investigate(req, thread_id="h3")
-    state = agent.resume(thread_id="h3", decision="maybe")
+    agent.investigate(req, thread_id="h3", tenant=TENANT)
+    state = agent.resume(thread_id="h3", decision="maybe", tenant=TENANT)
     assert state["approval_status"] == "invalid"
     assert state["execution_status"] == "failed"

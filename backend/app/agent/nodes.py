@@ -7,6 +7,9 @@ import re
 import uuid
 from typing import Any
 
+from langgraph.runtime import Runtime
+
+from backend.app.agent.context import InvestigationContext, tenant_from_context
 from backend.app.agent.models import InvestigationRequest
 from backend.app.agent.planner import InvestigationPlanner, planner_status
 from backend.app.agent.state import DEFAULT_STATE
@@ -15,6 +18,14 @@ from backend.app.agent.tool_registry import (
     TOOL_NAMES,
     build_tool_inputs,
     execute_tool,
+)
+from backend.app.error_safety import (
+    CORRELATION_FAILED,
+    DIAGNOSTIC_TOOL_FAILED,
+    INVALID_INPUT,
+    REPORT_GENERATION_FAILED,
+    RETRIEVAL_FAILED,
+    safe_error_code,
 )
 from backend.app.investigation_tools import correlate_incidents
 from backend.app.investigation_tools.sanitization import (
@@ -86,7 +97,9 @@ def validate_request(state: dict[str, Any], **_: Any) -> dict[str, Any]:
             state,
             {
                 "execution_status": "failed",
-                "error_details": [str(exc)],
+                "error_details": [
+                    safe_error_code(exc, stage="investigation_start", code=INVALID_INPUT)
+                ],
                 "warnings": list((state or {}).get("warnings", [])),
             },
         )
@@ -143,8 +156,15 @@ def classify_incident(state: dict[str, Any], **_: Any) -> dict[str, Any]:
 
 
 def retrieve_knowledge(
-    state: dict[str, Any], *, retrieval_engine: Any = None, **_: Any
+    state: dict[str, Any],
+    runtime: Runtime[InvestigationContext],
+    *,
+    retrieval_engine: Any = None,
+    **_: Any,
 ) -> dict[str, Any]:
+    # The verified tenant comes from invocation-local context only. A graph run
+    # without one fails here, before any query or fallback can occur.
+    tenant = tenant_from_context(runtime)
     request = (state or {}).get("request") or {}
     question = request.get("question", "")
     top_k = request.get("requested_top_k") or 5
@@ -156,10 +176,15 @@ def retrieve_knowledge(
     metadata: dict[str, Any] = {"top_k": top_k, "filters": filters, "retrieved_count": 0}
     if retrieval_engine is not None:
         try:
-            raw = retrieval_engine.search(question, top_k=top_k, filters=filters)
+            raw = retrieval_engine.search(
+                question, tenant=tenant, top_k=top_k, filters=filters
+            )
             results = [_to_dict_result(item) for item in (raw or [])]
         except Exception as exc:
-            error_details.append(f"Retrieval failed: {_safe_text(exc, 300)}")
+            error_details.append(
+                "Retrieval failed: "
+                + safe_error_code(exc, stage="retrieval", code=RETRIEVAL_FAILED)
+            )
     else:
         warnings.append("No retrieval engine configured; knowledge retrieval skipped.")
 
@@ -187,7 +212,12 @@ def plan_investigation(
     except Exception as exc:
         return _merge(
             state,
-            {"execution_status": "failed", "error_details": [str(exc)]},
+            {
+                "execution_status": "failed",
+                "error_details": [
+                    safe_error_code(exc, stage="planner", code=INVALID_INPUT)
+                ],
+            },
         )
 
     planner = InvestigationPlanner(llm_provider=llm_provider)
@@ -247,7 +277,14 @@ def execute_diagnostics(state: dict[str, Any], **_: Any) -> dict[str, Any]:
             result = execute_tool(tool, state)
             diagnostic_results[tool] = result
         except Exception as exc:
-            tool_errors.append({"tool": tool, "error": _safe_text(exc, 300)})
+            tool_errors.append(
+                {
+                    "tool": tool,
+                    "error": safe_error_code(
+                        exc, stage="diagnostic", code=DIAGNOSTIC_TOOL_FAILED
+                    ),
+                }
+            )
 
     if tool_errors:
         warnings.append("One or more diagnostic tools failed or were skipped.")
@@ -300,7 +337,10 @@ def correlate_findings(state: dict[str, Any], **_: Any) -> dict[str, Any]:
             },
         )
     except Exception as exc:
-        error_details.append(f"Correlation failed: {_safe_text(exc, 300)}")
+        error_details.append(
+            "Correlation failed: "
+            + safe_error_code(exc, stage="diagnostic", code=CORRELATION_FAILED)
+        )
         warnings.append("Incident correlation failed.")
         return _merge(
             state,
@@ -315,6 +355,7 @@ def correlate_findings(state: dict[str, Any], **_: Any) -> dict[str, Any]:
 
 def synthesize_report(
     state: dict[str, Any],
+    runtime: Runtime[InvestigationContext],
     *,
     llm_provider: Any = None,
     rag_service: Any = None,
@@ -338,13 +379,17 @@ def synthesize_report(
             rag_response = rag_service.investigate_with_evidence(
                 question,
                 evidence,
+                tenant=tenant_from_context(runtime),
                 diagnostic_findings=diagnostic_results,
                 correlation_results=correlation_results,
                 filters=request.get("retrieval_filters"),
                 top_k=request.get("requested_top_k"),
             )
         except Exception as exc:
-            synthesis_error = redact_text(f"{type(exc).__name__}: {exc}")[:300]
+            # Persisted in the investigation report: stable code only.
+            synthesis_error = safe_error_code(
+                exc, stage="report_generation", code=REPORT_GENERATION_FAILED
+            )
             error_details.append(f"RAG synthesis failed: {synthesis_error}")
     elif llm_provider is not None:
         synthesis_attempted = True
@@ -357,7 +402,10 @@ def synthesize_report(
                 correlation_results,
             )
         except Exception as exc:
-            synthesis_error = redact_text(f"{type(exc).__name__}: {exc}")[:300]
+            # Persisted in the investigation report: stable code only.
+            synthesis_error = safe_error_code(
+                exc, stage="report_generation", code=REPORT_GENERATION_FAILED
+            )
             error_details.append(f"RAG synthesis failed: {synthesis_error}")
     else:
         warnings.append("No LLM provider configured; using insufficient-evidence response.")

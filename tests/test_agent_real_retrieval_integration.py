@@ -23,8 +23,10 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from conftest import TEST_TENANT_ID, TEST_TENANT_SUBJECT, provision_tenant_database
 
 from backend.app.agent.models import InvestigationPlan
+from backend.app.auth.models import TenantContext
 from backend.app.evaluation.dataset import load_incidents
 from backend.app.incidents import IncidentService
 from backend.app.incidents.exceptions import InvalidStateTransitionError
@@ -47,6 +49,9 @@ CASE_ID = "INC-011"
 
 #: Chunk ID shape that no knowledge-base document can produce.
 INVENTED_CHUNK_ID = "KB-999::invented::token-000"
+
+TENANT = TenantContext(tenant_id=TEST_TENANT_ID, actor_subject=TEST_TENANT_SUBJECT)
+TENANT_ID = TENANT.tenant_id
 
 #: Deterministic input → tool mapping used to script the planner.
 INPUT_TO_TOOL = {
@@ -229,12 +234,15 @@ def _local_runtime() -> dict[str, Any]:
             model_id=MODEL_ID,
             revision=MODEL_REVISION,
         )
-        indexed = index_knowledge_base(store=store, model=model, local_files_only=True)
-        semantic = SemanticSearchEngine(
-            store, model=model, expected_dimension=EXPECTED_DIMENSION
+        indexed = index_knowledge_base(
+            store=store,
+            model=model,
+            local_files_only=True,
+            tenant_id=TENANT_ID,
         )
+        semantic = SemanticSearchEngine(store, model=model, expected_dimension=EXPECTED_DIMENSION)
         bm25 = BM25SearchEngine(store)
-        bm25.build_index()
+        bm25.build_index(tenant=TENANT)
         hybrid = HybridSearchEngine(semantic_engine=semantic, bm25_engine=bm25)
     except Exception:
         store.close()
@@ -274,6 +282,7 @@ def local_retrieval() -> Any:
 def _orchestration(
     *, app_db: Path, checkpoint_db: Path, runtime: dict[str, Any], provider: Any
 ) -> tuple[IncidentService, InvestigationOrchestrationService]:
+    provision_tenant_database(app_db)
     incident_service = IncidentService(db_path=str(app_db))
     orchestration = InvestigationOrchestrationService(
         incident_service=incident_service,
@@ -295,12 +304,14 @@ def _start(
     incident_service: IncidentService,
     orchestration: InvestigationOrchestrationService,
     case: Any,
+    tenant: TenantContext,
 ) -> tuple[Any, Any]:
-    incident = incident_service.create_incident(title=case.title)
+    incident = incident_service.create_incident(title=case.title, tenant=tenant)
     started = orchestration.start_investigation(
         incident.id,
         InvestigationStartRequest(**case.request.model_dump(exclude_none=True)),
         principal=Principal("phase20-start"),
+        tenant=tenant,
     )
     return incident, started
 
@@ -327,13 +338,13 @@ def test_inc011_runs_through_graph_with_real_retrieval(
         provider=provider,
     )
     try:
-        incident, started = _start(incident_service, orchestration, case)
+        incident, started = _start(incident_service, orchestration, case, TENANT)
 
         # The real graph stopped at the human-review interrupt.
         assert started.workflow_status == "awaiting_approval"
         assert started.approval_status == "pending"
 
-        investigation = incident_service.get_investigation(started.investigation_id)
+        investigation = incident_service.get_investigation(started.investigation_id, tenant=TENANT)
         thread_id = investigation.thread_id
         state = _graph_state(orchestration, thread_id)
 
@@ -378,22 +389,26 @@ def test_inc011_runs_through_graph_with_real_retrieval(
         assert response["validation_errors"] == []
         assert response["provider"] == provider.provider_name
         cited = response["report"]["root_cause_hypotheses"][0]["supporting_chunk_ids"]
-        cited_docs = {
-            item["doc_id"] for item in results if item["chunk_id"] in set(cited)
-        }
+        cited_docs = {item["doc_id"] for item in results if item["chunk_id"] in set(cited)}
         assert set(cited) <= set(chunk_ids)
         assert cited_docs >= expected_docs
 
         # Pending approval is required before the result is persisted as complete.
-        approval = orchestration.get_approval(started.investigation_id)
+        approval = orchestration.get_approval_for_investigation(
+            started.investigation_id, tenant=TENANT
+        )
         assert approval.status == "pending"
-        assert incident_service.get_investigation(started.investigation_id).status != "completed"
+        assert (
+            incident_service.get_investigation(started.investigation_id, tenant=TENANT).status
+            != "completed"
+        )
 
         decided = orchestration.approve_investigation(
             started.investigation_id,
             "approved",
             reason="reviewed the retrieved evidence",
             principal=Principal("phase20-reviewer"),
+            tenant=TENANT,
         )
         assert decided.workflow_status == "completed"
         assert decided.approval_status == "approved"
@@ -404,13 +419,15 @@ def test_inc011_runs_through_graph_with_real_retrieval(
         assert final_state["retrieval_results"] == results
 
         # Report, evidence and event history are persisted in the temp app DB.
-        final_investigation = incident_service.get_investigation(started.investigation_id)
+        final_investigation = incident_service.get_investigation(
+            started.investigation_id, tenant=TENANT
+        )
         assert final_investigation.status == "completed"
         assert final_investigation.thread_id == thread_id
         assert final_investigation.report["summary"]
         assert final_investigation.report["citation_valid"] is True
 
-        evidence = incident_service.list_evidence(started.investigation_id)
+        evidence = incident_service.list_evidence(started.investigation_id, tenant=TENANT)
         knowledge_sources = {
             item.source for item in evidence if item.evidence_type == "knowledge_base"
         }
@@ -420,7 +437,8 @@ def test_inc011_runs_through_graph_with_real_retrieval(
         }
 
         event_types = [
-            event.event_type for event in incident_service.list_incident_events(incident.id)
+            event.event_type
+            for event in incident_service.list_incident_events(incident.id, tenant=TENANT)
         ]
         assert event_types == [
             "investigation_started",
@@ -433,7 +451,10 @@ def test_inc011_runs_through_graph_with_real_retrieval(
         # A decided investigation cannot be resumed again.
         with pytest.raises(InvalidStateTransitionError):
             orchestration.approve_investigation(
-                started.investigation_id, "approved", principal=Principal("phase20-reviewer")
+                started.investigation_id,
+                "approved",
+                principal=Principal("phase20-reviewer"),
+                tenant=TENANT,
             )
     finally:
         orchestration.close()
@@ -475,13 +496,16 @@ def test_approval_survives_restart_and_cannot_be_bypassed(
     incident_service, orchestration = _orchestration(
         app_db=app_db, checkpoint_db=checkpoint_db, runtime=local_retrieval, provider=provider
     )
-    incident, started = _start(incident_service, orchestration, case)
-    thread_id = incident_service.get_investigation(started.investigation_id).thread_id
+    incident, started = _start(incident_service, orchestration, case, TENANT)
+    thread_id = incident_service.get_investigation(
+        started.investigation_id, tenant=TENANT
+    ).thread_id
     assert started.workflow_status == "awaiting_approval"
 
     # A not-yet-approved investigation has no completion event.
     types_before = [
-        event.event_type for event in incident_service.list_incident_events(incident.id)
+        event.event_type
+        for event in incident_service.list_incident_events(incident.id, tenant=TENANT)
     ]
     assert "investigation_completed" not in types_before
     orchestration.close()
@@ -495,10 +519,13 @@ def test_approval_survives_restart_and_cannot_be_bypassed(
         provider=restarted_provider,
     )
     try:
-        restored = restarted_service.get_investigation(started.investigation_id)
+        restored = restarted_service.get_investigation(started.investigation_id, tenant=TENANT)
         assert restored.workflow_status == "awaiting_approval"
         assert restored.thread_id == thread_id
-        assert restarted.get_approval(started.investigation_id).status == "pending"
+        assert (
+            restarted.get_approval_for_investigation(started.investigation_id, tenant=TENANT).status
+            == "pending"
+        )
         assert _graph_state(restarted, thread_id)["retrieval_results"]
 
         decided = restarted.approve_investigation(
@@ -506,6 +533,7 @@ def test_approval_survives_restart_and_cannot_be_bypassed(
             "approved",
             reason="resumed after restart",
             principal=Principal("phase20-reviewer"),
+            tenant=TENANT,
         )
         assert decided.workflow_status == "completed"
 
@@ -513,10 +541,14 @@ def test_approval_survives_restart_and_cannot_be_bypassed(
         assert final_state["execution_status"] == "completed"
         assert final_state["approval_status"] == "approved"
         assert len(final_state["retrieval_results"]) == 5
-        assert restarted_service.get_investigation(started.investigation_id).status == "completed"
+        assert (
+            restarted_service.get_investigation(started.investigation_id, tenant=TENANT).status
+            == "completed"
+        )
 
         types_after = [
-            event.event_type for event in restarted_service.list_incident_events(incident.id)
+            event.event_type
+            for event in restarted_service.list_incident_events(incident.id, tenant=TENANT)
         ]
         assert types_after == [
             "investigation_started",

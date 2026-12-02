@@ -5,6 +5,21 @@ Retrieval only: no RAG, LLM, or agent orchestration.
 
 from __future__ import annotations
 
+from backend.app.retrieval_scope import (
+    PRODUCTION_ISOLATION_GATE,
+    RESERVED_SCOPE_FIELDS,
+    TENANT_RETRIEVAL_NOT_READY,
+    EvidenceTenantError,
+    RetrievalIsolationGate,
+    RetrievalTenantBoundaryError,
+    TenantScopeError,
+    require_evidence_owner,
+    require_metadata_owner,
+    require_result_owner,
+    require_tenant_scope,
+    synthetic_corpus_gate,
+)
+
 from .bm25_search import BM25SearchEngine
 from .hybrid_search import HybridSearchEngine, HybridSearchResult
 from .models import HybridResult, SearchResult
@@ -14,6 +29,7 @@ from .semantic_search import (
     QueryValidationError,
     SemanticSearchEngine,
     SemanticSearchError,
+    build_tenant_where,
     build_where,
     collect_filters,
     metadata_matches,
@@ -34,7 +50,20 @@ __all__ = [
     "ALLOWED_FILTER_FIELDS",
     "collect_filters",
     "build_where",
+    "build_tenant_where",
     "metadata_matches",
     "semantic_search",
     "search",
+    "TenantScopeError",
+    "EvidenceTenantError",
+    "RetrievalTenantBoundaryError",
+    "RetrievalIsolationGate",
+    "PRODUCTION_ISOLATION_GATE",
+    "RESERVED_SCOPE_FIELDS",
+    "TENANT_RETRIEVAL_NOT_READY",
+    "require_tenant_scope",
+    "require_evidence_owner",
+    "require_metadata_owner",
+    "require_result_owner",
+    "synthetic_corpus_gate",
 ]

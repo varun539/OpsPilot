@@ -74,6 +74,12 @@ class AuthSettings:
             ]
         )
     )
+    # Staging-only escape hatch for local identity providers (e.g. Keycloak)
+    # served over HTTP on an internal hostname. Defaults to false; production
+    # deployments must leave it unset so the HTTPS requirement stays enforced.
+    allow_http_jwks: bool = field(
+        default_factory=lambda: _bool(os.getenv("OPSPILOT_AUTH_ALLOW_HTTP_JWKS"), False)
+    )
     cors_origins: list[str] = field(
         default_factory=lambda: _list(os.getenv("OPSPILOT_CORS_ORIGINS"))
     )
@@ -90,6 +96,8 @@ class AuthSettings:
         if not (self.issuer and self.audience and self.jwks_url):
             return False
         if self.auth_mode == "production":
+            if self.allow_http_jwks:
+                return True
             parsed = urlparse(self.jwks_url)
             hostname = (parsed.hostname or "").lower()
             if (
@@ -119,7 +127,7 @@ class AuthSettings:
                     "production requires OPSPILOT_AUTH_ISSUER, OPSPILOT_AUTH_AUDIENCE, "
                     "and OPSPILOT_AUTH_JWKS_URL"
                 )
-            elif not self.production_configured():
+            elif not self.allow_http_jwks and not self.production_configured():
                 errors.append(
                     "OPSPILOT_AUTH_JWKS_URL must use https outside loopback in production"
                 )

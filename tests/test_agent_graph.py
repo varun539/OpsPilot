@@ -3,6 +3,9 @@ from __future__ import annotations
 from unittest.mock import MagicMock
 
 from backend.app.agent import InvestigationRequest, OpsPilotAgent
+from backend.app.auth.models import TenantContext
+
+TENANT = TenantContext(tenant_id="test-tenant-01", actor_subject="test-operator")
 
 
 class FakeProvider:
@@ -47,7 +50,7 @@ class FakeProvider:
 
 
 class FakeRetrieval:
-    def search(self, query, top_k=5, filters=None):
+    def search(self, query, *, tenant, top_k=5, filters=None):
         return [
             {
                 "chunk_id": "c1",
@@ -65,7 +68,7 @@ def test_graph_end_to_end():
         in_memory=True,
     )
     req = InvestigationRequest(question="q", logs="ERROR boom")
-    state = agent.investigate(req, thread_id="g1")
+    state = agent.investigate(req, thread_id="g1", tenant=TENANT)
     assert state["execution_status"] == "validated_report"
     assert "__interrupt__" in state
 
@@ -73,5 +76,5 @@ def test_graph_end_to_end():
 def test_insufficient_evidence_path():
     agent = OpsPilotAgent(llm_provider=FakeProvider(), in_memory=True)
     req = InvestigationRequest(question="q")
-    state = agent.investigate(req, thread_id="g2")
+    state = agent.investigate(req, thread_id="g2", tenant=TENANT)
     assert state["evidence_status"] == "insufficient"

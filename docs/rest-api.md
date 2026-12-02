@@ -11,7 +11,7 @@ Application structure:
 
 - `backend/app/main.py`: `create_app()` factory and application lifespan
 - `backend/app/api/router.py`: root and versioned routers
-- `backend/app/api/routes/`: health, incidents, tickets, investigations
+- `backend/app/api/routes/`: health, incidents, tickets, investigations, tenant retrieval settings
 - `backend/app/api/dependencies.py`: service and principal dependencies
 - `backend/app/api/exceptions.py`: consistent error handling
 - `backend/app/auth/`: JWT verification, principal model, RBAC
@@ -86,6 +86,11 @@ Investigations:
 - `GET /api/v1/investigations/{investigation_id}`
 - `GET /api/v1/investigations/{investigation_id}/evidence`
 
+Tenant Retrieval Settings:
+
+- `GET /api/v1/tenant/retrieval-settings`
+- `PATCH /api/v1/tenant/retrieval-settings`
+
 ## Authentication
 
 Authentication is provider-neutral JWT bearer-token validation using a trusted
@@ -134,7 +139,12 @@ Roles: `viewer`, `operator`, `admin`. Role checks are hierarchical.
 - Operator: viewer plus create/update/close operations
 - Admin: operator plus administrative operations
 
-A valid JWT without a recognized role receives `viewer`.
+A valid JWT without a recognized role receives `viewer`. That default is
+applied exactly once, during token verification, and is the only place a role
+is ever established implicitly. The shared authorization check fails closed: a
+principal with no established role, or with only unrecognized roles, satisfies
+no requirement. Unrecognized nested role-claim shapes contribute no roles at
+all.
 
 ## Local development mode
 
@@ -160,6 +170,110 @@ Development mode cannot be enabled on a public bind address.
 `OPSPILOT_CORS_ORIGINS` defaults to no cross-origin access. Wildcard origins
 are not used with credentialed requests.
 
+## Tenant Retrieval Settings
+
+### GET /api/v1/tenant/retrieval-settings
+
+Returns the authenticated tenant's retrieval configuration and effective
+readiness status.
+
+**Authentication:** Required (Bearer token)
+
+**Authorization:** `viewer` role or higher
+
+**Tenant Scope:** Returns only the authenticated tenant's settings. The tenant
+ID is derived exclusively from the verified JWT claims; it cannot be supplied
+via URL, query string, or request body.
+
+**Response:**
+
+```json
+{
+  "tenant_id": "tenant-a-01",
+  "retrieval_enabled": false,
+  "updated_at": "2026-01-15T10:30:00+00:00",
+  "updated_by": "system-default",
+  "tenant_status": "active",
+  "tenant_active": true,
+  "has_indexed_knowledge": false,
+  "retrieval_ready": false,
+  "retrieval_reason": "tenant_retrieval_not_ready",
+  "global_kill_switch_open": false
+}
+```
+
+**Fields:**
+
+- `tenant_id`: The authenticated tenant's identifier
+- `retrieval_enabled`: Configured preference (persisted setting). Defaults to `false` if no setting exists.
+- `updated_at`: ISO timestamp of last setting change
+- `updated_by`: Actor who last changed the setting (`system-default` if never set)
+- `tenant_status`: Current lifecycle status from tenant registry (`active`, `suspended`, etc.)
+- `tenant_active`: Boolean, true only when status is `active`
+- `has_indexed_knowledge`: True if tenant owns at least one indexed record
+- `retrieval_ready`: Effective readiness (all conditions met)
+- `retrieval_reason`: Reason code if not ready (see below)
+- `global_kill_switch_open`: Platform-wide production retrieval gate status
+
+**Readiness Reason Codes:**
+
+- `tenant_retrieval_not_ready` — Global production kill switch is closed
+- `tenant_not_provisioned` — Tenant not in registry
+- `tenant_inactive` — Tenant status is not `active`
+- `tenant_retrieval_disabled` — Tenant's `retrieval_enabled` is `false`
+- `tenant_knowledge_empty` — Tenant has no indexed records
+- `tenant_registry_unavailable` — Registry database inaccessible
+
+**Key Distinction:** `retrieval_enabled` reflects the *configured preference*.
+`retrieval_ready` reflects *effective availability* — it is `true` only when:
+1. Global kill switch is open (`global_kill_switch_open: true`)
+2. Tenant is provisioned and `active`
+3. Tenant has `retrieval_enabled: true`
+4. Tenant has at least one indexed record
+
+A tenant may have `retrieval_enabled: true` while `retrieval_ready: false`
+because the global kill switch is closed.
+
+### PATCH /api/v1/tenant/retrieval-settings
+
+Updates the authenticated tenant's retrieval enabled setting.
+
+**Authentication:** Required (Bearer token)
+
+**Authorization:** `admin` role required
+
+**Tenant Scope:** Updates only the authenticated tenant's settings. The tenant
+ID is derived exclusively from the verified JWT claims; any `tenant_id` in the
+request body is rejected (schema forbids extra fields).
+
+**Request Body:**
+
+```json
+{
+  "retrieval_enabled": true
+}
+```
+
+**Constraints:**
+
+- Only `retrieval_enabled` (boolean) is accepted
+- Unknown fields are rejected (422 validation error)
+- Non-boolean values are rejected (422 validation error)
+- Missing `retrieval_enabled` is rejected (422 validation error)
+- Cannot modify the global production kill switch
+- Requires tenant to be provisioned and active
+
+**Response:** Same structure as GET, reflecting the updated setting.
+
+**Example:**
+
+```bash
+curl -X PATCH http://127.0.0.1:8000/api/v1/tenant/retrieval-settings \
+  -H 'Authorization: Bearer <admin-token>' \
+  -H 'Content-Type: application/json' \
+  -d '{"retrieval_enabled": true}'
+```
+
 ## Testing
 
 ```bash
@@ -179,3 +293,5 @@ python -m backend.app.mcp_server
 - No approval decision or LangGraph resume endpoints in this phase.
 - No stack traces, SQL, or credentials in error responses.
 - Application and checkpoint databases remain separate.
+- Tenant retrieval settings are scoped to the authenticated tenant; no cross-tenant access.
+- Global production retrieval kill switch remains closed by default and cannot be modified by tenant settings.

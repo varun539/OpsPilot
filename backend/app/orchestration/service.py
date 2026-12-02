@@ -4,19 +4,36 @@ from __future__ import annotations
 
 import inspect
 import os
-import re
 import uuid
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 from backend.app.agent import OpsPilotAgent
 from backend.app.agent.models import InvestigationRequest
+from backend.app.agent.tenant_checkpoints import TenantCheckpointerManager
+from backend.app.agent.tenant_graph import TenantGraphManager
+from backend.app.agent.thread_ownership import SqlThreadOwnershipResolver
+from backend.app.auth.models import TenantContext
+from backend.app.error_safety import (
+    APPROVAL_RESUME_FAILED,
+    INVESTIGATION_EXECUTION_FAILED,
+    INVESTIGATION_INCOMPLETE,
+    INVESTIGATION_PERSISTENCE_FAILED,
+    PLANNER_EXECUTION_FAILED,
+    RESUME_PERSISTENCE_FAILED,
+    RESUME_STATE_UNAVAILABLE,
+    safe_error_code,
+)
 from backend.app.incidents import IncidentService
 from backend.app.incidents.exceptions import (
+    ApprovalNotFoundError,
     DuplicateRecordError,
     InvalidStateTransitionError,
+    MissingTenantContextError,
 )
 from backend.app.incidents.models import InvestigationStatus
+from backend.app.incidents.persistence import require_tenant_id
 from backend.app.orchestration.exceptions import (
     AIServiceUnavailableError,
     InvestigationResumeError,
@@ -27,6 +44,11 @@ from backend.app.orchestration.schemas import (
     InvestigationStartRequest,
     InvestigationStartResponse,
 )
+from backend.app.storage.settings import get_storage_settings
+from backend.app.tenant_registry import (
+    TenantRegistry,
+    TenantRegistryUnavailableError,
+)
 
 ACTIVE_WORKFLOW_STATUSES = {"created", "running", "awaiting_approval", "resuming"}
 
@@ -36,17 +58,97 @@ def _checkpoint_path_from_env() -> str | None:
     return raw or None
 
 
-_SECRET_PATTERN = re.compile(
-    r"(?i)(sk-[A-Za-z0-9_-]+|(?:api[_-]?key|token|secret|password)\s*[=:]\s*\S+)"
-)
+def _derive_registry_db_path(
+    incident_service: Any, db_path: str | None = None
+) -> str:
+    """Derive the authoritative tenant registry database path.
+
+    The registry shares the application database that stores investigations,
+    ensuring a single source of truth for tenant lifecycle.
+    """
+    if incident_service is not None:
+        database = getattr(incident_service, "database", None)
+        if database is not None:
+            derived = getattr(database, "db_path", None)
+            if derived:
+                return str(derived)
+    return db_path or get_storage_settings().app_db_path
 
 
-def _sanitize_text(text: str, *, limit: int = 500) -> str:
-    return _SECRET_PATTERN.sub("[redacted]", text)[:limit]
+def _ensure_tenant_registry(
+    service: Any,
+    graph_manager: TenantGraphManager | None = None,
+) -> TenantRegistry:
+    """Ensure the orchestration service has an authoritative tenant registry.
+
+    Fails closed if the registry is missing, unreadable, or has an
+    unsupported schema.  The registry is shared between the service and the
+    graph manager so lifecycle enforcement is consistent across both.
+    """
+    registry_db_path = _derive_registry_db_path(
+        getattr(service, "incident_service", None),
+        getattr(service, "db_path", None),
+    )
+    tenant_registry = TenantRegistry(db_path=registry_db_path)
+    _validate_tenant_registry(tenant_registry)
+    service.tenant_registry = tenant_registry
+    if graph_manager is not None and getattr(
+        graph_manager, "_tenant_registry", None
+    ) is None:
+        graph_manager._tenant_registry = tenant_registry
+    return tenant_registry
 
 
-def _sanitize_error(exc: Exception) -> str:
-    return _sanitize_text(f"{type(exc).__name__}: {exc}")
+def _validate_tenant_registry(registry: TenantRegistry) -> None:
+    """Validate the tenant registry at initialization time.
+
+    Fails closed if the registry is missing, unreadable, or has an
+    unsupported schema.  The registry is the single authoritative source
+    for tenant lifecycle status; there is no implicit fallback to
+    ``tenant_registry=None``.
+    """
+    import sqlite3
+
+    db_path = Path(registry.db_path)
+    if not db_path.exists():
+        raise TenantRegistryUnavailableError(
+            f"tenant registry database not found: {db_path}"
+        )
+
+    try:
+        resolved = db_path.resolve()
+        if os.name == "nt":
+            uri = f"file:///{resolved.as_posix()}?mode=ro"
+        else:
+            uri = f"{resolved.as_uri()}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=5)
+        try:
+            tables = {
+                r[0]
+                for r in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            }
+            if "tenants" not in tables:
+                raise TenantRegistryUnavailableError(
+                    "tenant registry is missing the required tenants table"
+                )
+            columns = {
+                r[1] for r in conn.execute("PRAGMA table_info(tenants)").fetchall()
+            }
+            if not {"id", "status"}.issubset(columns):
+                raise TenantRegistryUnavailableError(
+                    "tenant registry tenants table is missing required columns (id, status)"
+                )
+        finally:
+            conn.close()
+    except TenantRegistryUnavailableError:
+        raise
+    except sqlite3.Error as exc:
+        raise TenantRegistryUnavailableError(
+            f"tenant registry unreadable: {exc}"
+        ) from exc
+
 
 
 def _accepts_keyword(method: Any, name: str) -> bool:
@@ -92,6 +194,7 @@ class InvestigationOrchestrationService:
             )
 
         self._owned_checkpointer = None
+        self.graph_manager: TenantGraphManager | None = None
         resolved_checkpoint = (
             checkpoint_db_path
             or checkpoint_path
@@ -103,10 +206,50 @@ class InvestigationOrchestrationService:
         if resolved_checkpoint is None:
             resolved_checkpoint = _checkpoint_path_from_env()
 
+        # Derive the per-tenant checkpoint root directory.  An explicit
+        # checkpoint DB path's parent directory is used when provided; otherwise
+        # the configured checkpoint directory (OPSPILOT_CHECKPOINT_DIR or
+        # data/checkpoints) is used.
+        if resolved_checkpoint is not None:
+            checkpoint_dir = str(Path(resolved_checkpoint).parent)
+        else:
+            checkpoint_dir = get_storage_settings().checkpoint_dir
+
         if agent is not None:
             self.agent = agent
             self.checkpointer = getattr(agent, "checkpointer", None)
+            self.graph_manager = getattr(agent, "graph_manager", None)
+            # Even when a preconstructed agent is supplied, lifecycle
+            # enforcement must not be bypassed silently.  Ensure an
+            # authoritative tenant registry exists and propagate it to the
+            # graph manager if it lacks one.
+            _ensure_tenant_registry(service=self, graph_manager=self.graph_manager)
+            # If the agent has no graph manager, create one with the registry
+            if self.graph_manager is None:
+                checkpointer_manager = TenantCheckpointerManager(root_dir=checkpoint_dir)
+                self.graph_manager = TenantGraphManager(
+                    checkpointer_manager=checkpointer_manager,
+                    tenant_registry=self.tenant_registry,
+                )
+                # Propagate back to the agent so it uses tenant-isolated graphs
+                self.agent.graph_manager = self.graph_manager
         else:
+            # Per-tenant checkpointer manager: each tenant receives its own
+            # SQLite checkpoint database under the shared root directory.
+            checkpointer_manager = TenantCheckpointerManager(root_dir=checkpoint_dir)
+
+            # Construct and validate the authoritative tenant registry. The
+            # registry reads from the same application database that stores
+            # investigations, ensuring a single source of truth for tenant
+            # lifecycle.  Production assembly always supplies a registry;
+            # there is no implicit fallback to tenant_registry=None.
+            _ensure_tenant_registry(service=self, graph_manager=None)
+
+            self.graph_manager = TenantGraphManager(
+                checkpointer_manager=checkpointer_manager,
+                tenant_registry=self.tenant_registry,
+            )
+
             if checkpointer is not None:
                 self.checkpointer = checkpointer
             elif in_memory:
@@ -123,6 +266,10 @@ class InvestigationOrchestrationService:
                 rag_service=rag_service,
                 checkpointer=self.checkpointer,
                 in_memory=self.checkpointer is None,
+                thread_ownership_resolver=SqlThreadOwnershipResolver(
+                    self.incident_service.database
+                ),
+                graph_manager=self.graph_manager,
             )
             if self.checkpointer is None:
                 self.checkpointer = getattr(self.agent, "checkpointer", None)
@@ -153,6 +300,12 @@ class InvestigationOrchestrationService:
             except Exception:
                 pass
             self._owned_checkpointer = None
+        graph_manager = getattr(self, "graph_manager", None)
+        if graph_manager is not None and hasattr(graph_manager, "close_all"):
+            try:
+                graph_manager.close_all()
+            except Exception:
+                pass
         agent = getattr(self, "agent", None)
         if agent is not None and hasattr(agent, "close"):
             try:
@@ -189,18 +342,18 @@ class InvestigationOrchestrationService:
     def _planner_fields(state: dict[str, Any]) -> dict[str, Any]:
         """Extract the planner status written by the graph, sanitized for storage.
 
-        Only the finite status vocabulary and a redacted, truncated error are
-        persisted. Raw provider output and tracebacks never reach this layer,
-        because the planner already reduces them to a classified message.
+        Only the finite status vocabulary and one stable error code are persisted.
+        The planner's diagnostic message stays in the in-memory/checkpointed graph
+        state; it never reaches a tenant-owned investigation record.
         """
         status = str((state or {}).get("planner_status") or "").strip()
         if not status:
             return {}
-        error = _sanitize_text(str((state or {}).get("planner_error") or ""), limit=300)
+        had_error = bool(str((state or {}).get("planner_error") or "").strip())
         return {
             "planner_used": bool((state or {}).get("planner_used")),
             "planner_status": status[:40],
-            "planner_error": error or None,
+            "planner_error": PLANNER_EXECUTION_FAILED if had_error else None,
         }
 
     def _prepare_request(self, incident: Any, payload: Any) -> InvestigationRequest:
@@ -223,9 +376,15 @@ class InvestigationOrchestrationService:
         )
         return req
 
-    def _persist_evidence(self, investigation_id: str, state: dict[str, Any]) -> None:
+    def _persist_evidence(
+        self, investigation_id: str, state: dict[str, Any], *, tenant: TenantContext
+    ) -> None:
+        if not isinstance(tenant, TenantContext):
+            raise MissingTenantContextError("tenant context is required")
+        require_tenant_id(tenant.tenant_id)
         service = self.incident_service
-        existing = service.list_evidence(investigation_id)
+        service.get_investigation(investigation_id, tenant=tenant)
+        existing = service.list_evidence(investigation_id, tenant=tenant)
         existing_keys = {
             (getattr(item, "evidence_type", None), getattr(item, "source", None))
             for item in existing
@@ -239,6 +398,7 @@ class InvestigationOrchestrationService:
             service.store_evidence(
                 investigation_id,
                 "diagnostic",
+                tenant=tenant,
                 source=tool,
                 content=result,
                 metadata={"tool": tool},
@@ -257,6 +417,7 @@ class InvestigationOrchestrationService:
             service.store_evidence(
                 investigation_id,
                 "knowledge_base",
+                tenant=tenant,
                 source=chunk_id,
                 content=item,
                 metadata={
@@ -274,13 +435,20 @@ class InvestigationOrchestrationService:
                 service.store_evidence(
                     investigation_id,
                     "correlation",
+                    tenant=tenant,
                     source="incident_correlator",
                     content=correlation,
                     metadata={},
                 )
                 existing_keys.add(key)
 
-    def _persist_resume_output(self, investigation_id: str, state: dict[str, Any]) -> None:
+    def _persist_resume_output(
+        self, investigation_id: str, state: dict[str, Any], *, tenant: TenantContext
+    ) -> None:
+        if not isinstance(tenant, TenantContext):
+            raise MissingTenantContextError("tenant context is required")
+        require_tenant_id(tenant.tenant_id)
+        self.incident_service.get_investigation(investigation_id, tenant=tenant)
         report = state.get("investigation_report")
         if report is not None:
             execution_status = (state or {}).get("execution_status", "pending")
@@ -297,13 +465,14 @@ class InvestigationOrchestrationService:
             self.incident_service.persist_pending_report(
                 investigation_id,
                 report,
+                tenant=tenant,
                 status=(
                     InvestigationStatus.completed.value
                     if completed
                     else InvestigationStatus.failed.value
                 ),
             )
-        self._persist_evidence(investigation_id, state)
+        self._persist_evidence(investigation_id, state, tenant=tenant)
 
     def _mark_resume_failed(
         self,
@@ -311,32 +480,51 @@ class InvestigationOrchestrationService:
         incident_id: str | None,
         principal: Any,
         decision: str,
-        error: str,
+        error_code: str,
+        *,
+        tenant: TenantContext,
     ) -> None:
+        if not isinstance(tenant, TenantContext):
+            raise MissingTenantContextError("tenant context is required")
+        require_tenant_id(tenant.tenant_id)
         self.incident_service.update_investigation(
             investigation_id,
             workflow_status="resume_failed",
-            last_error=error[:500],
+            last_error=error_code,
+            tenant=tenant,
         )
         if incident_id:
             self.incident_service.record_incident_event(
                 incident_id,
                 "resume_failed",
+                tenant=tenant,
                 actor=getattr(principal, "subject", None),
                 metadata={
                     "investigation_id": investigation_id,
-                    "error": error[:500],
+                    "error": error_code,
                     "decision": decision,
                 },
             )
 
     def start_investigation(
-        self, incident_id: str, payload: Any, principal: Any = None
+        self,
+        incident_id: str,
+        payload: Any,
+        principal: Any = None,
+        *,
+        tenant: TenantContext,
     ) -> InvestigationStartResponse:
+        # Tenant identity is validated before any runtime, database or agent
+        # access. It is never inferred from the incident or the request body.
+        if not isinstance(tenant, TenantContext):
+            raise MissingTenantContextError("tenant context is required")
+        require_tenant_id(tenant.tenant_id)
         self._ensure_ai_available()
-        incident = self.incident_service.get_incident(incident_id)
+        incident = self.incident_service.get_incident(incident_id, tenant=tenant)
 
-        active = self.incident_service.has_active_investigation(incident_id)
+        active = self.incident_service.has_active_investigation(
+            incident_id, tenant=tenant
+        )
         if active is not None:
             raise InvalidStateTransitionError(
                 "an investigation is already active for this incident"
@@ -348,6 +536,7 @@ class InvestigationOrchestrationService:
         try:
             investigation = self.incident_service.create_investigation(
                 incident_id=incident_id,
+                tenant=tenant,
                 status=InvestigationStatus.started.value,
                 workflow_status="created",
                 thread_id=thread_id,
@@ -360,49 +549,65 @@ class InvestigationOrchestrationService:
 
         self.incident_service.update_investigation(
             investigation.id,
+            tenant=tenant,
             workflow_status="running",
             status=InvestigationStatus.running.value,
         )
 
         # Update incident lifecycle when valid.
         try:
-            self.incident_service.transition_incident(incident_id, "investigating")
+            self.incident_service.transition_incident(
+                incident_id, "investigating", tenant=tenant
+            )
         except InvalidStateTransitionError:
             pass
 
         self.incident_service.record_incident_event(
             incident_id,
             "investigation_started",
+            tenant=tenant,
             actor=getattr(principal, "subject", None),
             metadata={"investigation_id": investigation.id},
         )
 
         try:
-            investigate_kwargs: dict[str, Any] = {"thread_id": thread_id}
+            # The verified tenant is forwarded explicitly: retrieval must never
+            # have to re-derive scope from the request or from graph state.
+            investigate_kwargs: dict[str, Any] = {
+                "thread_id": thread_id,
+                "tenant": tenant,
+            }
             if _accepts_keyword(self.agent.investigate, "investigation_id"):
                 investigate_kwargs["investigation_id"] = investigation.id
             state = self.agent.investigate(request, **investigate_kwargs)
         except Exception as exc:
-            sanitized = _sanitize_error(exc)
+            # Only a stable code is persisted; the exception text never is.
+            error_code = safe_error_code(
+                exc,
+                stage="investigation_start",
+                code=INVESTIGATION_EXECUTION_FAILED,
+            )
             self.incident_service.update_investigation(
                 investigation.id,
+                tenant=tenant,
                 workflow_status="failed",
                 status=InvestigationStatus.failed.value,
-                last_error=sanitized,
+                last_error=error_code,
                 completed_at=datetime.now(timezone.utc).isoformat(),
             )
             self.incident_service.record_incident_event(
                 incident_id,
                 "investigation_failed",
+                tenant=tenant,
                 actor=getattr(principal, "subject", None),
-                metadata={"investigation_id": investigation.id, "error": sanitized},
+                metadata={"investigation_id": investigation.id, "error": error_code},
             )
             raise InvestigationStartError("investigation execution failed")
 
         planner_fields = self._planner_fields(state or {})
         if planner_fields:
             self.incident_service.update_investigation(
-                investigation.id, **planner_fields
+                investigation.id, tenant=tenant, **planner_fields
             )
 
         interrupted = "__interrupt__" in (state or {})
@@ -416,50 +621,64 @@ class InvestigationOrchestrationService:
                     self.incident_service.persist_pending_report(
                         investigation.id,
                         report,
+                        tenant=tenant,
                         status=InvestigationStatus.running.value,
                     )
-                self._persist_evidence(investigation.id, state or {})
+                self._persist_evidence(investigation.id, state or {}, tenant=tenant)
             except Exception as exc:
-                sanitized = _sanitize_error(exc)
+                error_code = safe_error_code(
+                    exc,
+                    stage="result_persistence",
+                    code=INVESTIGATION_PERSISTENCE_FAILED,
+                )
                 self.incident_service.update_investigation(
                     investigation.id,
+                    tenant=tenant,
                     workflow_status="failed",
                     status=InvestigationStatus.failed.value,
-                    last_error=sanitized,
+                    last_error=error_code,
                     completed_at=datetime.now(timezone.utc).isoformat(),
                 )
                 self.incident_service.record_incident_event(
                     incident_id,
                     "investigation_failed",
+                    tenant=tenant,
                     actor=getattr(principal, "subject", None),
                     metadata={
                         "investigation_id": investigation.id,
-                        "error": sanitized,
+                        "error": error_code,
                     },
                 )
                 raise InvestigationStartError("investigation result persistence failed")
             approval = None
-            approvals = self.incident_service.list_approvals(investigation_id=investigation.id)
+            approvals = self.incident_service.list_approvals(
+                investigation_id=investigation.id, tenant=tenant
+            )
             if approvals:
                 approval = approvals[0]
             else:
                 approval = self.incident_service.create_approval(
                     incident_id=incident_id,
+                    tenant=tenant,
                     investigation_id=investigation.id,
                     approval_type="human_review",
                 )
             self.incident_service.update_investigation(
                 investigation.id,
+                tenant=tenant,
                 workflow_status="awaiting_approval",
                 status=InvestigationStatus.running.value,
             )
             try:
-                self.incident_service.transition_incident(incident_id, "awaiting_approval")
+                self.incident_service.transition_incident(
+                    incident_id, "awaiting_approval", tenant=tenant
+                )
             except InvalidStateTransitionError:
                 pass
             self.incident_service.record_incident_event(
                 incident_id,
                 "human_review_requested",
+                tenant=tenant,
                 actor=getattr(principal, "subject", None),
                 metadata={
                     "investigation_id": investigation.id,
@@ -496,16 +715,18 @@ class InvestigationOrchestrationService:
             self.incident_service.persist_pending_report(
                 investigation.id,
                 report,
+                tenant=tenant,
                 status=(
                     InvestigationStatus.completed.value
                     if final_status == "completed"
                     else InvestigationStatus.failed.value
                 ),
             )
-        self._persist_evidence(investigation.id, state or {})
+        self._persist_evidence(investigation.id, state or {}, tenant=tenant)
         workflow_status = "completed" if final_status == "completed" else "failed"
         self.incident_service.update_investigation(
             investigation.id,
+            tenant=tenant,
             workflow_status=workflow_status,
             status=(
                 InvestigationStatus.completed.value
@@ -516,15 +737,16 @@ class InvestigationOrchestrationService:
                 None
                 if final_status == "completed"
                 else (
-                    _sanitize_error(Exception(str(error_details)))
-                    if (error_details := (state or {}).get("error_details"))
-                    else "investigation did not complete"
+                    INVESTIGATION_EXECUTION_FAILED
+                    if (state or {}).get("error_details")
+                    else INVESTIGATION_INCOMPLETE
                 )
             ),
         )
         self.incident_service.record_incident_event(
             incident_id,
             "investigation_completed" if final_status == "completed" else "investigation_failed",
+            tenant=tenant,
             actor=getattr(principal, "subject", None),
             metadata={"investigation_id": investigation.id},
         )
@@ -540,14 +762,66 @@ class InvestigationOrchestrationService:
             report_status=report_status,
         )
 
-    def get_investigation(self, investigation_id: str) -> Any:
-        return self.incident_service.get_investigation(investigation_id)
+    def get_investigation(
+        self, investigation_id: str, *, tenant: TenantContext
+    ) -> Any:
+        """Return a tenant-owned investigation or the same not-found result.
 
-    def get_approval(self, investigation_id: str) -> Any:
-        approvals = self.incident_service.list_approvals(investigation_id=investigation_id)
-        if not approvals:
+        The tenant comes only from the verified invocation context and is
+        validated before any database access. A foreign record is a not-found
+        record: the repository predicate filters it out, so no response can
+        reveal its existence.
+        """
+        if not isinstance(tenant, TenantContext):
+            raise MissingTenantContextError("tenant context is required")
+        require_tenant_id(tenant.tenant_id)
+        return self.incident_service.get_investigation(
+            investigation_id, tenant=tenant
+        )
+
+    def get_approval(
+        self, approval_id: str, *, tenant: TenantContext
+    ) -> Any:
+        """Return a tenant-owned approval by ID, or ``None``.
+
+        Foreign and nonexistent approval IDs both return ``None``. Tenant
+        identity is never derived from the approval, its parent investigation
+        or its incident.
+        """
+        if not isinstance(tenant, TenantContext):
+            raise MissingTenantContextError("tenant context is required")
+        require_tenant_id(tenant.tenant_id)
+        try:
+            return self.incident_service.get_approval(approval_id, tenant=tenant)
+        except ApprovalNotFoundError:
             return None
-        return approvals[0]
+
+    def get_approval_for_investigation(
+        self, investigation_id: str, *, tenant: TenantContext
+    ) -> Any:
+        """Return the tenant-owned approval of a tenant-owned investigation.
+
+        The investigation is loaded first with the invocation tenant, then the
+        approval list is tenant-scoped and joined to both its incident and its
+        investigation. A final explicit consistency check means an approval
+        whose investigation or incident does not match the requested parent is
+        rejected even if a lower layer ever regressed.
+        """
+        if not isinstance(tenant, TenantContext):
+            raise MissingTenantContextError("tenant context is required")
+        require_tenant_id(tenant.tenant_id)
+        investigation = self.get_investigation(investigation_id, tenant=tenant)
+        incident_id = getattr(investigation, "incident_id", None)
+        approvals = self.incident_service.list_approvals(
+            investigation_id=investigation_id, tenant=tenant
+        )
+        for approval in approvals:
+            if getattr(approval, "investigation_id", None) != investigation_id:
+                continue
+            if getattr(approval, "incident_id", None) != incident_id:
+                continue
+            return approval
+        return None
 
     def approve_investigation(
         self,
@@ -555,16 +829,35 @@ class InvestigationOrchestrationService:
         decision: str,
         reason: str | None = None,
         principal: Any = None,
+        *,
+        tenant: TenantContext,
     ) -> InvestigationApprovalResponse:
-        investigation = self.incident_service.get_investigation(investigation_id)
+        if not isinstance(tenant, TenantContext):
+            raise MissingTenantContextError("tenant context is required")
+        tenant_id = require_tenant_id(tenant.tenant_id)
+        investigation = self.incident_service.get_investigation(
+            investigation_id, tenant=tenant
+        )
         incident_id = getattr(investigation, "incident_id", None)
         if investigation.workflow_status not in {"awaiting_approval", "resume_failed"}:
             raise InvalidStateTransitionError("investigation is not awaiting approval")
 
-        approvals = self.incident_service.list_approvals(investigation_id=investigation_id)
-        if not approvals:
+        approvals = self.incident_service.list_approvals(
+            investigation_id=investigation_id, tenant=tenant
+        )
+        # Parent consistency: the approval must point at the investigation being
+        # decided and at that investigation's incident, all under one tenant.
+        approval = next(
+            (
+                item
+                for item in approvals
+                if getattr(item, "investigation_id", None) == investigation_id
+                and getattr(item, "incident_id", None) == incident_id
+            ),
+            None,
+        )
+        if approval is None:
             raise InvalidStateTransitionError("no pending approval found")
-        approval = approvals[0]
         if getattr(approval, "status", None) != "pending":
             # Allow retry of a previously recorded decision after resume failure.
             recorded_decision = (
@@ -578,6 +871,7 @@ class InvestigationOrchestrationService:
             self.incident_service.record_approval(
                 approval.id,
                 decision,
+                tenant=tenant,
                 decided_by=getattr(principal, "subject", None),
                 reason=reason,
             )
@@ -586,6 +880,7 @@ class InvestigationOrchestrationService:
             self.incident_service.record_incident_event(
                 incident_id,
                 ("approval_approved" if decision == "approved" else "approval_rejected"),
+                tenant=tenant,
                 actor=getattr(principal, "subject", None),
                 metadata={
                     "investigation_id": investigation_id,
@@ -600,19 +895,21 @@ class InvestigationOrchestrationService:
         with self.incident_service.database.transaction() as conn:
             cur = conn.execute(
                 "UPDATE investigations SET workflow_status = ?, updated_at = ? "
-                "WHERE id = ? AND workflow_status IN (?, ?)",
+                "WHERE id = ? AND tenant_id = ? AND workflow_status IN (?, ?)",
                 (
                     "resuming",
                     datetime.now(timezone.utc).isoformat(),
                     investigation_id,
+                    tenant_id,
                     "awaiting_approval",
                     "resume_failed",
                 ),
             )
             if cur.rowcount == 0:
                 row = conn.execute(
-                    "SELECT workflow_status FROM investigations WHERE id = ?",
-                    (investigation_id,),
+                    "SELECT workflow_status FROM investigations "
+                    "WHERE id = ? AND tenant_id = ?",
+                    (investigation_id, tenant_id),
                 ).fetchone()
                 status = row["workflow_status"] if row else None
                 if status == "resuming":
@@ -626,7 +923,8 @@ class InvestigationOrchestrationService:
                 incident_id,
                 principal,
                 decision,
-                "missing workflow thread id",
+                RESUME_STATE_UNAVAILABLE,
+                tenant=tenant,
             )
             raise InvestigationResumeError("missing workflow thread id")
 
@@ -634,23 +932,38 @@ class InvestigationOrchestrationService:
             resume_kwargs: dict[str, Any] = {
                 "thread_id": thread_id,
                 "decision": decision,
+                "tenant": tenant,
             }
             if _accepts_keyword(self.agent.resume, "reviewer_comment"):
                 resume_kwargs["reviewer_comment"] = reason
             state = self.agent.resume(**resume_kwargs)
         except Exception as exc:
-            sanitized = _sanitize_error(exc)
-            self._mark_resume_failed(investigation_id, incident_id, principal, decision, sanitized)
+            self._mark_resume_failed(
+                investigation_id,
+                incident_id,
+                principal,
+                decision,
+                safe_error_code(exc, stage="approval_resume", code=APPROVAL_RESUME_FAILED),
+                tenant=tenant,
+            )
             raise InvestigationResumeError("workflow resume failed")
 
         try:
             execution_status = (state or {}).get("execution_status", "pending")
             approval_status = (state or {}).get("approval_status", decision)
             report_valid, report_status = self._report_state(state or {})
-            self._persist_resume_output(investigation_id, state or {})
+            self._persist_resume_output(investigation_id, state or {}, tenant=tenant)
         except Exception as exc:
-            sanitized = _sanitize_error(exc)
-            self._mark_resume_failed(investigation_id, incident_id, principal, decision, sanitized)
+            self._mark_resume_failed(
+                investigation_id,
+                incident_id,
+                principal,
+                decision,
+                safe_error_code(
+                    exc, stage="result_persistence", code=RESUME_PERSISTENCE_FAILED
+                ),
+                tenant=tenant,
+            )
             raise InvestigationResumeError("workflow result persistence failed")
 
         completed = execution_status in {
@@ -667,7 +980,9 @@ class InvestigationOrchestrationService:
         last_error = None
         if final_workflow_status == "failed":
             if approval_status == "approved" and not report_valid:
-                last_error = _sanitize_text(
+                # Application-controlled text only: the generation status is a
+                # finite vocabulary, never exception or provider content.
+                last_error = (
                     "investigation report is not valid "
                     f"(generation_status={report_status}); approval recorded without completion"
                 )
@@ -675,6 +990,7 @@ class InvestigationOrchestrationService:
                 last_error = "investigation did not complete"
         self.incident_service.update_investigation(
             investigation_id,
+            tenant=tenant,
             workflow_status=final_workflow_status,
             status=(
                 InvestigationStatus.completed.value
@@ -686,13 +1002,16 @@ class InvestigationOrchestrationService:
 
         # Incident returns to investigating after review; never auto-resolve.
         try:
-            self.incident_service.transition_incident(incident_id, "investigating")
+            self.incident_service.transition_incident(
+                incident_id, "investigating", tenant=tenant
+            )
         except InvalidStateTransitionError:
             pass
 
         self.incident_service.record_incident_event(
             incident_id,
             "workflow_resumed",
+            tenant=tenant,
             actor=getattr(principal, "subject", None),
             metadata={"investigation_id": investigation_id},
         )
@@ -703,6 +1022,7 @@ class InvestigationOrchestrationService:
                 if final_workflow_status == "completed"
                 else "investigation_failed"
             ),
+            tenant=tenant,
             actor=getattr(principal, "subject", None),
             metadata={"investigation_id": investigation_id},
         )

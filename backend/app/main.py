@@ -53,7 +53,7 @@ def _build_orchestration(
     rag_service: Any = None,
     ai_runtime: Any = None,
 ) -> InvestigationOrchestrationService:
-    return InvestigationOrchestrationService(
+    orchestration = InvestigationOrchestrationService(
         incident_service=app.state.incident_service,
         checkpoint_db_path=getattr(app.state, "checkpoint_db_path", None),
         checkpointer=getattr(app.state, "checkpointer", None),
@@ -64,6 +64,11 @@ def _build_orchestration(
         rag_service=rag_service,
         ai_runtime=ai_runtime,
     )
+    # Explicit lifecycle ownership: the graph manager is owned by the
+    # application and closed on shutdown.
+    app.state.graph_manager = getattr(orchestration, "graph_manager", None)
+    app.state.tenant_registry = getattr(orchestration, "tenant_registry", None)
+    return orchestration
 
 
 @asynccontextmanager
@@ -124,6 +129,13 @@ async def lifespan(app: FastAPI):
                 orchestration.close()
             except Exception:
                 pass
+        graph_manager = getattr(app.state, "graph_manager", None)
+        if graph_manager is not None and graph_manager is not orchestration:
+            if hasattr(graph_manager, "close_all"):
+                try:
+                    graph_manager.close_all()
+                except Exception:
+                    pass
         runtime = getattr(app.state, "ai_runtime", None)
         if runtime is not None and hasattr(runtime, "close"):
             try:
@@ -138,6 +150,9 @@ async def lifespan(app: FastAPI):
                     database.close()
                 except Exception:
                     pass
+
+
+_SERVICE_NOT_REQUESTED = object()
 
 
 def create_app(
@@ -156,7 +171,7 @@ def create_app(
     search_engine: Any = None,
     rag_service: Any = None,
     ai_runtime: Any = None,
-    orchestration_service: InvestigationOrchestrationService | None = None,
+    orchestration_service: Any = _SERVICE_NOT_REQUESTED,
     rate_limit_requests: int | None = None,
     rate_limit_window_seconds: float | None = None,
     max_request_bytes: int | None = None,
@@ -194,15 +209,20 @@ def create_app(
             retrieval_engine,
             search_engine,
             rag_service,
-            orchestration_service,
         )
+    ) or (
+        orchestration_service is not _SERVICE_NOT_REQUESTED
+        and orchestration_service is not None
     )
     if ai_runtime is not None:
         llm_provider = llm_provider or getattr(ai_runtime, "provider", None)
         retrieval_engine = retrieval_engine or getattr(ai_runtime, "retrieval_engine", None)
         rag_service = rag_service or getattr(ai_runtime, "rag_service", None)
-    app.state.orchestration_service = orchestration_service
-    if orchestration_service is None:
+    app.state.orchestration_service = None
+    if orchestration_service is _SERVICE_NOT_REQUESTED:
+        # Default: construct the orchestration service with the authoritative
+        # tenant registry.  This enforces tenant lifecycle at initialization
+        # time: a missing, unreadable, or invalid-schema registry fails closed.
         app.state.orchestration_service = InvestigationOrchestrationService(
             incident_service=app.state.incident_service,
             checkpoint_db_path=app.state.checkpoint_db_path,
@@ -214,6 +234,24 @@ def create_app(
             rag_service=rag_service,
             ai_runtime=ai_runtime,
         )
+        app.state.graph_manager = getattr(
+            app.state.orchestration_service, "graph_manager", None
+        )
+        app.state.tenant_registry = getattr(
+            app.state.orchestration_service, "tenant_registry", None
+        )
+    elif orchestration_service is not None:
+        # Explicitly supplied service (tests, injection).  Lifecycle
+        # enforcement is the responsibility of the caller.
+        app.state.orchestration_service = orchestration_service
+        app.state.graph_manager = getattr(
+            orchestration_service, "graph_manager", None
+        )
+        app.state.tenant_registry = getattr(
+            orchestration_service, "tenant_registry", None
+        )
+    # If orchestration_service is None, no service is constructed.  Lifespan
+    # will attempt creation on startup.
     if auth_settings is None:
         auth_settings = AuthSettings()
     if host is not None:
@@ -303,4 +341,4 @@ def create_app(
     return app
 
 
-app = create_app()
+app = create_app(orchestration_service=None)

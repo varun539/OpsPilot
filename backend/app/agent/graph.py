@@ -6,6 +6,7 @@ from typing import Any
 
 from langgraph.graph import END, START, StateGraph
 
+from backend.app.agent.context import InvestigationContext
 from backend.app.agent.nodes import (
     classify_incident,
     correlate_findings,
@@ -24,6 +25,20 @@ from backend.app.agent.state import InvestigationState
 def _bind(node, **deps: Any):
     def wrapped(state: dict[str, Any]) -> dict[str, Any]:
         return node(state, **deps)
+
+    return wrapped
+
+
+def _bind_with_context(node, **deps: Any):
+    """Bind a node that also needs the invocation-local runtime context.
+
+    LangGraph injects ``runtime`` per invocation (it is not part of graph state
+    and is never checkpointed), which is how the verified tenant reaches
+    retrieval without being persisted or shared between runs.
+    """
+
+    def wrapped(state: dict[str, Any], runtime: Any) -> dict[str, Any]:
+        return node(state, runtime, **deps)
 
     return wrapped
 
@@ -47,19 +62,19 @@ def build_investigation_graph(
     rag_service: Any = None,
     checkpointer: Any = None,
 ) -> Any:
-    graph = StateGraph(InvestigationState)
+    graph = StateGraph(InvestigationState, context_schema=InvestigationContext)
     graph.add_node("validate_request", _bind(validate_request))
     graph.add_node("classify_incident", _bind(classify_incident))
     graph.add_node(
         "retrieve_knowledge",
-        _bind(retrieve_knowledge, retrieval_engine=retrieval_engine),
+        _bind_with_context(retrieve_knowledge, retrieval_engine=retrieval_engine),
     )
     graph.add_node("plan_investigation", _bind(plan_investigation, llm_provider=llm_provider))
     graph.add_node("execute_diagnostics", _bind(execute_diagnostics))
     graph.add_node("correlate_findings", _bind(correlate_findings))
     graph.add_node(
         "synthesize_report",
-        _bind(
+        _bind_with_context(
             synthesize_report,
             llm_provider=llm_provider,
             rag_service=rag_service,

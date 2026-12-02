@@ -28,6 +28,8 @@ from pydantic import (
     model_validator,
 )
 
+from backend.app.tenant_namespace import RESERVED_TENANT_METADATA_FIELDS
+
 # Severity vocabulary agreed for the synthetic knowledge base. Keep this in sync
 # with the documents in data/knowledge_base/ rather than inventing new levels.
 Severity = Literal["critical", "high", "medium", "low"]
@@ -164,6 +166,22 @@ class DocumentMetadata(BaseModel):
         description="IDs of related documents, used to build a citation graph later.",
     )
 
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_reserved_ownership_metadata(cls, data: Any) -> Any:
+        """Tenant ownership is assigned by the trusted indexer, never by a file.
+
+        ``extra="allow"`` keeps future descriptive fields, but a frontmatter key
+        that names an ownership field must fail ingestion instead of flowing
+        into chunk metadata where a writer might be tempted to honour it.
+        """
+        if isinstance(data, dict) and RESERVED_TENANT_METADATA_FIELDS.intersection(data):
+            raise ValueError(
+                "tenant ownership fields are reserved and cannot be supplied by "
+                "document metadata"
+            )
+        return data
+
     @field_validator("tags")
     @classmethod
     def _reject_blank_tags(cls, tags: list[str]) -> list[str]:
@@ -250,6 +268,14 @@ class DocumentChunk(BaseModel):
         default_factory=dict,
         description="Additional source frontmatter keys, preserved verbatim.",
     )
+
+    @field_validator("extra_metadata")
+    @classmethod
+    def _reject_reserved_ownership_extras(cls, extra: dict[str, Any]) -> dict[str, Any]:
+        """Extra metadata is untrusted and may not claim tenant ownership."""
+        if RESERVED_TENANT_METADATA_FIELDS.intersection(extra):
+            raise ValueError("tenant ownership fields are reserved")
+        return extra
 
     @model_validator(mode="after")
     def _validate_derived_fields(self) -> DocumentChunk:

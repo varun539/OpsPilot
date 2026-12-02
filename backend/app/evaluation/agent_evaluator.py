@@ -14,6 +14,7 @@ from typing import Any
 
 from backend.app.agent import InvestigationRequest, OpsPilotAgent
 from backend.app.agent.models import ALLOWED_TOOLS, MAX_TOOLS
+from backend.app.agent.thread_ownership import InMemoryThreadOwnershipResolver
 from backend.app.rag.citation_validator import CitationValidator
 from backend.app.rag.models import (
     EvidenceReference,
@@ -27,6 +28,13 @@ from .grounding import evaluate_grounding, finding_coverage
 from .metrics import abstention_counts, average, precision_recall_f1
 from .models import CaseResult, IncidentCase, SuiteResult
 from .retrieval_evaluator import build_retrieval_runtime
+from .tenant import EVALUATION_TENANT
+
+
+def _eval_resolver(thread_id: str) -> InMemoryThreadOwnershipResolver:
+    resolver = InMemoryThreadOwnershipResolver()
+    resolver.register(thread_id, EVALUATION_TENANT.tenant_id)
+    return resolver
 
 
 def _retrieved_evidence(value: Any) -> list[RetrievedEvidence]:
@@ -173,14 +181,16 @@ def _diagnostic_codes(state: dict[str, Any]) -> set[str]:
 def _run_case(case: IncidentCase, runtime: Any) -> CaseResult:
     started = time.perf_counter()
     failures: list[str] = []
+    thread_id = f"eval-{case.case_id}"
     agent = OpsPilotAgent(
         retrieval_engine=runtime.hybrid,
         rag_service=ScriptedCaseRAG(case),
         in_memory=True,
+        thread_ownership_resolver=_eval_resolver(thread_id),
     )
-    thread_id = f"eval-{case.case_id}"
     state = agent.investigate(
         InvestigationRequest.model_validate(case.request.model_dump()),
+        tenant=EVALUATION_TENANT,
         thread_id=thread_id,
         investigation_id=f"eval-{case.case_id}",
     )
@@ -190,6 +200,7 @@ def _run_case(case: IncidentCase, runtime: Any) -> CaseResult:
     resume_error = ""
     try:
         final = agent.resume(
+            tenant=EVALUATION_TENANT,
             thread_id=thread_id,
             decision=case.expected.workflow.resume_decision,
         )

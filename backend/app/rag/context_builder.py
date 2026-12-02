@@ -107,6 +107,8 @@ class ContextBuilder:
                 )
             ),
             metadata=metadata,
+            source_doc_id=str(_get("source_doc_id", "source_doc_id", "") or ""),
+            source_chunk_id=str(_get("source_chunk_id", "source_chunk_id", "") or ""),
             semantic_rank=_get("semantic_rank", "semantic_rank", None),
             bm25_rank=_get("bm25_rank", "bm25_rank", None),
             rrf_score=_get("rrf_score", "rrf_score", None),

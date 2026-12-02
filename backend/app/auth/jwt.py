@@ -39,15 +39,16 @@ def normalize_roles(raw: Any, claim_name: str) -> list[str]:
     elif isinstance(raw, (list, tuple, set)):
         values = list(raw)
     elif isinstance(raw, dict):
-        # Some providers nest roles under a key; flatten common shapes.
+        # Some providers nest roles under a known key; flatten those shapes only.
+        # An unrecognized dict shape contributes no roles at all: falling back to
+        # every value would let an unrelated field (for example a department or
+        # group named "admin") be interpreted as a role grant.
         values = []
         for key in ("roles", "groups", "values"):
             if key in raw:
                 nested = raw[key]
                 if isinstance(nested, (list, tuple, set, str)):
                     values.extend([nested] if isinstance(nested, str) else list(nested))
-        if not values:
-            values = list(raw.values())
     else:
         values = []
 

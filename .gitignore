@@ -66,3 +66,17 @@ frontend/blob-report/
 
 # Evaluation reports
 evaluation-results/
+
+# Staging-only Keycloak data and realm export (contains synthetic test credentials)
+/keycloak/
+
+# Local tooling metadata
+.kilo/
+
+# Temporary test collection and log artifacts
+/collect*.txt
+/full_run.txt
+/full_suite.log
+/phase26_*.log
+/pytest_full.log
+/test_migration*.py

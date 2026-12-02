@@ -14,6 +14,7 @@ import time
 
 import jwt
 import pytest
+from conftest import provision_tenant_database
 from fastapi.testclient import TestClient
 
 from backend.app.auth.config import AuthSettings
@@ -99,6 +100,7 @@ def _app(tmp_path, **kwargs):
     settings = kwargs.pop("auth_settings", None) or AuthSettings(
         auth_mode="development", dev_auth_enabled=True, host="127.0.0.1"
     )
+    provision_tenant_database(tmp_path / "app.sqlite")
     return create_app(
         db_path=str(tmp_path / "app.sqlite"),
         checkpoint_db_path=str(tmp_path / "checkpoints.sqlite"),
@@ -264,11 +266,14 @@ def test_verifier_is_cached_per_app_instance(tmp_path, monkeypatch) -> None:
             created.append(self)
 
         def verify(self, token: str) -> Principal:
-            return Principal(subject="cached-user", roles=["viewer"])
+            return Principal(
+                subject="cached-user", roles=["viewer"], tenant_id="tenant-cached-01"
+            )
 
     monkeypatch.setattr(dependencies, "JWTVerifier", CountingVerifier)
 
     settings = _settings()
+    provision_tenant_database(tmp_path / "app.sqlite")
     app = create_app(
         db_path=str(tmp_path / "app.sqlite"),
         checkpoint_db_path=str(tmp_path / "checkpoints.sqlite"),
@@ -287,6 +292,7 @@ def test_development_bypass_cannot_be_enabled_in_production(tmp_path) -> None:
     settings = _settings(dev_auth_enabled=True)
     errors = settings.configuration_errors()
     assert any("OPSPILOT_DEV_AUTH_ENABLED" in error for error in errors)
+    provision_tenant_database(tmp_path / "app.sqlite")
     app = create_app(
         db_path=str(tmp_path / "app.sqlite"),
         checkpoint_db_path=str(tmp_path / "checkpoints.sqlite"),
@@ -307,6 +313,7 @@ def test_development_bypass_requires_loopback_host(tmp_path) -> None:
         auth_mode="development", dev_auth_enabled=True, host="0.0.0.0"
     )
     assert settings.configuration_errors()
+    provision_tenant_database(tmp_path / "app.sqlite")
     with pytest.raises(RuntimeError):
         create_app(
             db_path=str(tmp_path / "app.sqlite"),

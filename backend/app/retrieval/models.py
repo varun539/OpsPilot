@@ -37,6 +37,11 @@ class SearchResult:
     token_count: int = 0
     source_char_start: int | None = None
     source_char_end: int | None = None
+    #: Original, un-namespaced identifiers kept for display and auditability.
+    #: ``doc_id``/``chunk_id`` remain the tenant-namespaced internal identities
+    #: used for fusion, citations and grouping.
+    source_doc_id: str = ""
+    source_chunk_id: str = ""
     metadata: dict[str, Any] = field(default_factory=dict)
 
     # ------------------------------------------------------------------ #
@@ -98,6 +103,9 @@ class HybridSearchResult:
     token_count: int = 0
     source_char_start: int | None = None
     source_char_end: int | None = None
+    #: Original, un-namespaced identifiers kept for display and auditability.
+    source_doc_id: str = ""
+    source_chunk_id: str = ""
     metadata: dict[str, Any] = field(default_factory=dict)
 
     # ------------------------------------------------------------------ #

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from backend.app.incidents.models import Approval, Incident, Investigation
 
@@ -56,3 +56,30 @@ class ApprovalQueueItem(BaseModel):
     approval: Approval
     incident: Incident
     investigation: Investigation | None = None
+
+
+class RetrievalSettingsResponse(BaseModel):
+    """Tenant retrieval configuration and effective readiness."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    tenant_id: str
+    retrieval_enabled: bool
+    updated_at: str
+    updated_by: str
+    tenant_status: str | None
+    tenant_active: bool
+    has_indexed_knowledge: bool
+    retrieval_ready: bool
+    retrieval_reason: str | None
+    global_kill_switch_open: bool
+
+
+class RetrievalSettingsUpdateRequest(BaseModel):
+    """Request to update tenant retrieval settings."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    retrieval_enabled: bool = Field(
+        ..., description="Enable or disable retrieval for this tenant", strict=True
+    )
