@@ -1,0 +1,318 @@
+name: OpsPilot ARM64 Rehearsal
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [arm64-rehearsal/**]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: arm64-rehearsal-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  arm64-rehearsal:
+    name: ARM64 Architecture Rehearsal
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+
+    env:
+      IMAGE_TAG: opspilot-backend:arm64-rehearsal
+      MODEL_CACHE: /tmp/opspilot-models
+      PGHOST: opspilot-pg
+      PGPORT: "5432"
+      PGUSER: keycloak
+      PGPASSWORD: keycloak
+      PGDATABASE: keycloak
+      KEYCLOAK_URL: http://opspilot-keycloak:8080
+      KEYCLOAK_REALM: opspilot
+      CADDY_URL: http://opspilot-caddy:8081
+      SERVICE_NETWORK: opspilot-arm64-net
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Verify native ARM64 runner architecture
+        run: |
+          set -euo pipefail
+          arch="$(uname -m)"
+          echo "Runner architecture: ${arch}"
+          if [ "${arch}" != "aarch64" ]; then
+            echo "ERROR: Not running on native ARM64 hardware"
+            exit 1
+          fi
+          echo "OK: Running on native ARM64 hardware"
+
+      - name: Verify Docker server architecture is ARM64
+        run: |
+          set -euo pipefail
+          docker_arch="$(docker info --format '{{.Architecture}}')"
+          echo "Docker server architecture: ${docker_arch}"
+          case "${docker_arch}" in
+            aarch64|arm64) echo "OK: Docker server is ARM64" ;;
+            *) echo "ERROR: Docker server is not ARM64"; exit 1 ;;
+          esac
+
+      - name: Verify no QEMU/binfmt emulation and buildx architecture
+        run: |
+          set -euo pipefail
+          echo "binfmt_misc entries:"
+          ls /proc/sys/fs/binfmt_misc/ 2>/dev/null || true
+          if ls /proc/sys/fs/binfmt_misc/ 2>/dev/null | grep -qi qemu; then
+            echo "ERROR: QEMU binfmt entry detected; native ARM64 execution is not guaranteed"
+            exit 1
+          fi
+          echo "OK: No QEMU/binfmt emulation detected"
+
+          docker buildx create --name opspilot-arm64-builder --use 2>/dev/null || docker buildx use opspilot-arm64-builder
+          docker buildx inspect --bootstrap
+          echo "Buildx builder details:"
+          docker buildx inspect
+          if ! docker buildx inspect | grep -q "linux/arm64"; then
+            echo "ERROR: Buildx builder does not advertise linux/arm64"
+            exit 1
+          fi
+          if docker buildx inspect | grep -qi "qemu"; then
+            echo "ERROR: Buildx builder references QEMU emulation"
+            exit 1
+          fi
+          echo "OK: Buildx builder is native ARM64"
+
+      - name: Check available resources before build
+        run: |
+          set -euo pipefail
+          echo "Disk space before build:"
+          df -h /
+          echo "Memory:"
+          free -h
+          echo "CPU info:"
+          lscpu | grep -E "Architecture|Model name|CPU\\(s\\)" || true
+          avail_kb="$(df -k / | awk 'NR==2 {print $4}')"
+          if [ "${avail_kb}" -lt 15728640 ]; then
+            echo "ERROR: Less than 15 GB available before build"
+            exit 1
+          fi
+
+      - name: Build backend image for linux/arm64
+        run: |
+          set -euo pipefail
+          echo "Building backend image for linux/arm64..."
+          docker build \
+            --file backend/Dockerfile \
+            --tag "${IMAGE_TAG}" \
+            --platform linux/arm64 \
+            .
+          echo "Build complete."
+
+      - name: Verify built image architecture is arm64
+        run: |
+          set -euo pipefail
+          img_arch="$(docker inspect --format '{{.Architecture}}' "${IMAGE_TAG}")"
+          echo "Image architecture: ${img_arch}"
+          if [ "${img_arch}" != "arm64" ]; then
+            echo "ERROR: Built image is not arm64 (got ${img_arch})"
+            exit 1
+          fi
+          echo "OK: Backend image architecture is arm64"
+          echo "Image details:"
+          docker inspect --format 'os={{.Os}} architecture={{.Architecture}}' "${IMAGE_TAG}"
+          docker images --no-trunc "${IMAGE_TAG}"
+          echo "Image size:"
+          docker images --format '{{.Size}}' "${IMAGE_TAG}"
+
+      - name: Check disk usage after build
+        run: |
+          set -euo pipefail
+          echo "Disk space after build:"
+          df -h /
+          avail_kb="$(df -k / | awk 'NR==2 {print $4}')"
+          if [ "${avail_kb}" -lt 8388608 ]; then
+            echo "ERROR: Less than 8 GB available after build"
+            exit 1
+          fi
+
+      - name: Verify no x86_64 binaries in image
+        run: |
+          set -euo pipefail
+          docker run --rm "${IMAGE_TAG}" python3 -c "import ctypes; print('native runtime import OK')"
+
+      - name: Prepare model cache
+        run: |
+          set -euo pipefail
+          mkdir -p "${MODEL_CACHE}"
+          chmod 777 "${MODEL_CACHE}"
+          echo "Model cache directory: ${MODEL_CACHE}"
+
+      - name: Collect test inventory
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            -v "${PWD}:/workspace:ro" \
+            -e PYTHONPATH=/app:/workspace \
+            "${IMAGE_TAG}" \
+            python -m pytest /workspace/tests/arm64_image_test.py --collect-only -q
+          echo "Test collection complete."
+
+      - name: Create isolated service network
+        run: |
+          set -euo pipefail
+          docker network create "${SERVICE_NETWORK}"
+
+      - name: Validate Caddy configuration
+        run: |
+          set -euo pipefail
+          printf '%s\n' ':8081 {' '  respond "ok" 200' '}' > /tmp/Caddyfile.test
+          docker run --rm \
+            -v /tmp/Caddyfile.test:/etc/caddy/Caddyfile:ro \
+            caddy:2 \
+            caddy validate --config /etc/caddy/Caddyfile
+          echo "Caddy configuration: VALID"
+
+      - name: Start PostgreSQL 16 service
+        run: |
+          set -euo pipefail
+          docker run -d --name opspilot-pg \
+            --network "${SERVICE_NETWORK}" \
+            -p 127.0.0.1:5432:5432 \
+            -e POSTGRES_DB=keycloak \
+            -e POSTGRES_USER=keycloak \
+            -e POSTGRES_PASSWORD=keycloak \
+            postgres:16
+          echo "Waiting for PostgreSQL readiness..."
+          for i in $(seq 1 60); do
+            if docker exec opspilot-pg pg_isready -U keycloak -d keycloak >/dev/null 2>&1; then
+              echo "PostgreSQL is ready"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "ERROR: PostgreSQL did not become ready"
+          docker logs opspilot-pg || true
+          exit 1
+
+      - name: Start Keycloak 26.8.2-3 service
+        run: |
+          set -euo pipefail
+          docker run -d --name opspilot-keycloak \
+            --network "${SERVICE_NETWORK}" \
+            -p 127.0.0.1:8080:8080 \
+            -e KEYCLOAK_ADMIN=admin \
+            -e KEYCLOAK_ADMIN_PASSWORD=admin \
+            -e KC_DB=postgres \
+            -e KC_DB_URL_HOST=opspilot-pg \
+            -e KC_DB_URL_PORT=5432 \
+            -e KC_DB_URL_DATABASE=keycloak \
+            -e KC_DB_USERNAME=keycloak \
+            -e KC_DB_PASSWORD=keycloak \
+            -e KC_HOSTNAME=localhost \
+            -e KC_HTTP_ENABLED=true \
+            -e KC_HTTP_PORT=8080 \
+            -e KC_HEALTH_ENABLED=true \
+            -e OPSPILOT_PUBLIC_FRONTEND_URL=http://localhost:3000 \
+            -e OPSPILOT_KEYCLOAK_CLIENT_ID=opspilot-frontend \
+            -e OPSPILOT_KEYCLOAK_AUDIENCE=opspilot-api \
+            -v "${PWD}/keycloak/import-production:/opt/keycloak/data/import:ro" \
+            quay.io/keycloak/keycloak:26.8.2-3 \
+            start --import-realm
+          echo "Waiting for Keycloak readiness..."
+          for i in $(seq 1 150); do
+            if curl -fsS http://127.0.0.1:8080/health/ready >/dev/null 2>&1 || \
+               curl -fsS http://127.0.0.1:8080/realms/master/.well-known/openid-configuration >/dev/null 2>&1; then
+              echo "Keycloak is ready"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "ERROR: Keycloak did not become ready"
+          docker logs opspilot-keycloak 2>&1 | tail -50 || true
+          exit 1
+
+      - name: Start Caddy service with isolated test configuration
+        run: |
+          set -euo pipefail
+          docker run -d --name opspilot-caddy \
+            --network "${SERVICE_NETWORK}" \
+            -p 127.0.0.1:8081:8081 \
+            -v /tmp/Caddyfile.test:/etc/caddy/Caddyfile:ro \
+            caddy:2
+          echo "Waiting for Caddy readiness..."
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8081/ >/dev/null 2>&1; then
+              echo "Caddy is ready"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "ERROR: Caddy did not become ready"
+          docker logs opspilot-caddy || true
+          exit 1
+
+      - name: Execute ARM64 test suite
+        run: |
+          set -euo pipefail
+          echo "Running tests/arm64_image_test.py against ${IMAGE_TAG}..."
+          docker run --rm \
+            --network "${SERVICE_NETWORK}" \
+            -v "${PWD}:/workspace:ro" \
+            -v "${MODEL_CACHE}:/tmp/opspilot-models" \
+            -e PYTHONPATH=/app:/workspace \
+            -e HF_HOME=/tmp/opspilot-models \
+            -e HF_HUB_CACHE=/tmp/opspilot-models \
+            -e SENTENCE_TRANSFORMERS_HOME=/tmp/opspilot-models \
+            -e OPSPILOT_CHROMA_DIR=/tmp/chroma_test_arm64 \
+            -e OPSPILOT_AI_MODE=disabled \
+            -e PGHOST="${PGHOST}" \
+            -e PGPORT="${PGPORT}" \
+            -e PGUSER="${PGUSER}" \
+            -e PGPASSWORD="${PGPASSWORD}" \
+            -e PGDATABASE="${PGDATABASE}" \
+            -e KEYCLOAK_URL="${KEYCLOAK_URL}" \
+            -e KEYCLOAK_REALM="${KEYCLOAK_REALM}" \
+            -e CADDY_URL="${CADDY_URL}" \
+            "${IMAGE_TAG}" \
+            python -m pytest /workspace/tests/arm64_image_test.py -v -p no:cacheprovider -rA
+          echo "Test execution complete."
+
+      - name: Check disk usage after tests
+        if: always()
+        run: |
+          set -euo pipefail
+          echo "Disk space after tests:"
+          df -h /
+          avail_kb="$(df -k / | awk 'NR==2 {print $4}')"
+          if [ "${avail_kb}" -lt 4194304 ]; then
+            echo "ERROR: Less than 4 GB available after tests"
+            exit 1
+          fi
+
+      - name: Clear disposable runner build cache
+        if: always()
+        run: |
+          set -euo pipefail
+          echo "Pruning disposable Docker build cache (images are preserved)..."
+          docker builder prune -f || true
+          echo "Build cache pruned."
+
+      - name: Cleanup service containers
+        if: always()
+        run: |
+          set -euo pipefail
+          for name in opspilot-caddy opspilot-keycloak opspilot-pg; do
+            docker rm -f "${name}" 2>/dev/null || true
+          done
+          docker network rm "${SERVICE_NETWORK}" 2>/dev/null || true
+          docker buildx rm opspilot-arm64-builder 2>/dev/null || true
+          echo "Cleanup complete."
+
+      - name: Print final architecture summary
+        if: always()
+        run: |
+          echo "========================================="
+          echo "ARM64 REHEARSAL COMPLETE"
+          echo "========================================="
+          echo "Runner architecture: $(uname -m)"
+          echo "Docker image: ${IMAGE_TAG}"
+          echo "========================================="

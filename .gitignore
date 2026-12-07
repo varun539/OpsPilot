@@ -19,6 +19,7 @@ htmlcov/
 .env.*
 !.env.example
 !.env.production.example
+!deploy/.env.keycloak.example
 
 # Private keys and certificates
 *.pem
@@ -68,7 +69,15 @@ frontend/blob-report/
 evaluation-results/
 
 # Staging-only Keycloak data and realm export (contains synthetic test credentials)
-/keycloak/
+# Matches the directory contents rather than the directory itself, so the
+# production template below can be re-included: git refuses to re-include
+# anything under a directory it has excluded outright.
+/keycloak/*
+# The production realm template is a deployable artifact, not staging state: it
+# has no users and only ${...} placeholders, and compose.production.yaml mounts
+# it, so it must be committed.
+!/keycloak/import-production/
+!/keycloak/import-production/opspilot-realm.json
 
 # Local tooling metadata
 .kilo/
