@@ -254,7 +254,7 @@ def test_chroma_persistence():
 
     try:
         client = chromadb.Client(Settings(persistent_dir=str(chroma_dir)))
-        collection = client.create_collection("test_incidents")
+        collection = client.create_collection("test_incidents", embedding_function=None)
 
         from sentence_transformers import SentenceTransformer
 
@@ -278,10 +278,16 @@ def test_chroma_persistence():
                 ids=[f"id-{i}"],
             )
 
-        results = collection.query(query_texts=["database connection"], n_results=3)
+        query_embedding = model.encode("database connection")
+        results = collection.query(
+            query_embeddings=[query_embedding.tolist()], n_results=3
+        )
         assert len(results["ids"][0]) > 0, "Should have query results"
 
-        results2 = collection.query(query_texts=["database"], n_results=5)
+        query_embedding2 = model.encode("database")
+        results2 = collection.query(
+            query_embeddings=[query_embedding2.tolist()], n_results=5
+        )
         assert len(results2["ids"][0]) > 0, "Should have second query results"
 
         print("ChromaDB persistence: PASSED")
