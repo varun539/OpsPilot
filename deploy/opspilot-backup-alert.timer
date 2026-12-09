@@ -1,0 +1,14 @@
+[Unit]
+Description=OpsPilot backup freshness watchdog timer (hourly)
+
+[Timer]
+# Hourly watchdog. Detects a missed 02:00 UTC run, a stale verified off-site
+# generation, and a persisted failure that no operator has acknowledged.
+# Explicit UTC zone.
+OnCalendar=hourly
+Persistent=true
+AccuracySec=5min
+Unit=opspilot-backup-alert.service
+
+[Install]
+WantedBy=timers.target

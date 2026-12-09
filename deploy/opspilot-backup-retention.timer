@@ -1,0 +1,14 @@
+[Unit]
+Description=OpsPilot local retention plan timer (04:00 UTC)
+
+[Timer]
+# Runs two hours after the backup window so the newest generation is complete.
+# Explicit UTC zone; adjust deliberately, not by relying on host TZ.
+OnCalendar=*-*-* 04:00:00 UTC
+Persistent=true
+RandomizedDelaySec=120
+AccuracySec=1min
+Unit=opspilot-backup-retention.service
+
+[Install]
+WantedBy=timers.target

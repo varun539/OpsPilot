@@ -1,0 +1,96 @@
+# syntax=docker/dockerfile:1
+#
+# OpsPilot backup runtime image (Phase 29M.2.3.4.1).
+#
+# Build context: repository root (same as backend/Dockerfile).
+#
+# This image exists because the scheduled one-shot backup stage has
+# requirements the public API runtime must not carry:
+#
+#   * the pinned OCI Python SDK (Object Storage + Vault/KMS);
+#   * PostgreSQL 16 client binaries (`pg_dump`, `pg_restore`) that match the
+#     `postgres:16` server in compose.production.yaml. A v15 client from the
+#     Debian base repository aborts against a v16 server, so the client comes
+#     from the PostgreSQL PGDG repository and the major version is asserted at
+#     build time.
+#
+# Python 3.13 is deliberate, not incidental: the OCI SDK declares support
+# through 3.13 (PyPI classifiers `Programming Language :: Python :: 3.10` ..
+# `3.13`, and Oracle's "SDK for Python" support matrix). It is not advertised
+# for 3.14 even though installation happens to succeed there. The API image
+# stays on 3.14 and does not install `oci`.
+#
+# ARM64: every Python dependency resolves to a published wheel
+# (`oci` is `py3-none-any`; `cryptography` and `python-pkcs11` publish
+# aarch64/cp313 wheels) and PGDG publishes `postgresql-client-16` for arm64.
+
+FROM python:3.13-slim-bookworm
+
+ENV PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PATH="/opt/venv/bin:$PATH"
+
+WORKDIR /app
+
+# PostgreSQL 16 client tools. `postgresql-client-16` is not in bookworm's
+# default suite (that ships 15.x), so add the PGDG repository explicitly and
+# remove the bootstrap tooling afterwards.
+RUN set -eux; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends ca-certificates curl gnupg; \
+    install -d /usr/share/postgresql-common/pgdg; \
+    curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc \
+        -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc; \
+    echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] \
+https://apt.postgresql.org/pub/repos/apt bookworm-pgdg main" \
+        > /etc/apt/sources.list.d/pgdg.list; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends postgresql-client-16; \
+    apt-get purge -y --auto-remove curl gnupg; \
+    rm -rf /var/lib/apt/lists/*; \
+    pg_dump --version; \
+    pg_restore --version; \
+    test "$(pg_dump --version | awk '{print $3}' | cut -d. -f1)" = "16"
+
+# Only the backup-specific dependency set. requirements.txt (FastAPI, the
+# LangGraph stack, torch) is intentionally absent.
+COPY requirements-backup-cloud.txt ./
+
+RUN python -m venv /opt/venv \
+    && pip install --upgrade pip \
+    && pip install -r requirements-backup-cloud.txt \
+    && pip check
+
+# Dedicated unprivileged user. The backup service mounts the same named
+# volumes as the backend, whose files are owned by uid/gid 10001; matching the
+# ids here keeps volume ownership consistent across both images.
+RUN groupadd --gid 10001 opspilot \
+    && useradd --uid 10001 --gid opspilot --no-create-home \
+        --home-dir /app --shell /usr/sbin/nologin opspilot \
+    && mkdir -p /var/lib/opspilot/app \
+        /var/lib/opspilot/checkpoints \
+        /var/lib/opspilot/chroma \
+        /var/lib/opspilot/backups \
+    && chown -R opspilot:opspilot /var/lib/opspilot
+
+COPY --chown=opspilot:opspilot scripts ./scripts
+
+# Fail the build if the backup stages would be missing anything at runtime.
+# `_lazy_oci()` imports lazily, so a missing SDK would otherwise only surface
+# during the first real upload.
+RUN python -c "import cryptography, oci; \
+from oci.object_storage.transfer.upload_manager import UploadManager; \
+from oci.auth.signers import InstancePrincipalsSecurityTokenSigner; \
+from oci.key_management import KmsCryptoClient; \
+print('backup runtime deps ok:', oci.__version__)" \
+    && python scripts/backup_restore.py --help >/dev/null
+
+USER opspilot
+
+# No published ports and no ENTRYPOINT: scripts/compose-backup.sh invokes
+#   docker compose --profile backup run --rm --no-deps backup \
+#       python scripts/backup_restore.py <subcommand>
+# so the command must stay overridable.
+CMD ["python", "scripts/backup_restore.py", "--help"]

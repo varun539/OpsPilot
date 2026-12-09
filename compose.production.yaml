@@ -1,0 +1,417 @@
+# OpsPilot production stack for a single OCI Always Free ARM64 host.
+#
+#   cp .env.production.example .env.production              # backend + hosts
+#   cp deploy/.env.keycloak.example deploy/.env.keycloak    # Keycloak secrets
+#   docker compose --env-file .env.production -f compose.production.yaml up -d --build
+#
+# The Next.js frontend is NOT part of this stack: it is hosted on Netlify and
+# reaches api.<domain> through Caddy. Do not add a frontend service here.
+#
+# Secret separation: the backend only ever loads `.env.production`. Keycloak
+# and PostgreSQL credentials live in `deploy/.env.keycloak`, which no other
+# service reads. The backend therefore cannot read the Keycloak bootstrap
+# password or the database password.
+#
+# Single-writer contract: exactly one backend container and one Uvicorn worker.
+# SQLite (application + LangGraph checkpoints) and local ChromaDB cannot be
+# replicated. Do not add replicas or workers.
+#
+# Port policy: Caddy publishes 80/443 on all interfaces (the public edge) and
+# 8444 on host loopback only (the SSH-tunnel-only Keycloak administration
+# listener). PostgreSQL, Keycloak 8080 and its management port 9000, and the
+# backend are never published.
+#
+# Why `127.0.0.1:8444:8444` and not a `remote_ip` matcher: Docker's
+# published-port NAT rewrites the peer address, so a tunneled request reaches
+# Caddy with the bridge gateway as its source. The loopback bind is what keeps
+# the admin listener off every public interface; the separate listener in
+# deploy/Caddyfile is what keeps the administration surface off the public
+# hostname.
+#
+# ARM64 note: every image below publishes an arm64 manifest, but this stack has
+# never been built or run on aarch64. Validate with
+#   docker buildx build --platform linux/arm64 ./backend
+# on an arm64 host before provisioning.
+
+name: opspilot-production
+
+services:
+  caddy:
+    image: caddy:2
+    init: true
+    environment:
+      OPSPILOT_API_HOST: ${OPSPILOT_API_HOST:?set OPSPILOT_API_HOST}
+      OPSPILOT_AUTH_HOST: ${OPSPILOT_AUTH_HOST:?set OPSPILOT_AUTH_HOST}
+      OPSPILOT_ACME_EMAIL: ${OPSPILOT_ACME_EMAIL:?set OPSPILOT_ACME_EMAIL}
+      # Hostname of the private, loopback-published administration listener.
+      OPSPILOT_AUTH_ADMIN_HOST: ${OPSPILOT_AUTH_ADMIN_HOST:?set OPSPILOT_AUTH_ADMIN_HOST}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+      # Keycloak administration listener. Loopback only, on purpose: it is
+      # reachable exclusively through an SSH tunnel to the host. Never change
+      # this to "8444:8444" or "0.0.0.0:8444:8444".
+      - "127.0.0.1:8444:8444"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      backend:
+        condition: service_healthy
+      keycloak:
+        condition: service_started
+    networks:
+      - edge
+    restart: unless-stopped
+    stop_grace_period: 15s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      # Required to bind :80 and :443.
+      - NET_BIND_SERVICE
+    mem_limit: 256m
+    cpus: 0.50
+    pids_limit: 200
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.8.2
+    # `start` (never `start-dev`) with --import-realm. Realm placeholder
+    # substitution such as ${OPSPILOT_PUBLIC_FRONTEND_URL} is resolved only in
+    # this mode, so the import file stays domain independent.
+    command: ["start", "--import-realm"]
+    init: true
+    env_file:
+      # KC_DB_PASSWORD and the bootstrap administrator live here and nowhere
+      # else. `required: true` fails the start instead of booting without them.
+      # postgres reads the same file: both containers are the identity tier and
+      # share one trust boundary, while the backend reads neither value.
+      - path: ./deploy/.env.keycloak
+        required: true
+    environment:
+      # --- Database -------------------------------------------------------
+      KC_DB: postgres
+      KC_DB_URL_HOST: postgres
+      KC_DB_URL_PORT: "5432"
+      # Must match POSTGRES_DB / POSTGRES_USER in deploy/.env.keycloak.
+      KC_DB_URL_DATABASE: keycloak
+      KC_DB_USERNAME: keycloak
+
+      # --- Hostname v2 ----------------------------------------------------
+      # A full URL pins the advertised issuer; with hostname v2
+      # KC_HOSTNAME_STRICT is ignored, which is why this stack does not set it.
+      # Backend OPSPILOT_AUTH_ISSUER must equal this plus /realms/<realm>.
+      KC_HOSTNAME: ${OPSPILOT_PUBLIC_AUTH_URL:?set OPSPILOT_PUBLIC_AUTH_URL}
+      # Separate address for the administration console, reached only through
+      # the private listener published on 127.0.0.1:8444. Must be a full URL
+      # (scheme + host + port) and its host must equal OPSPILOT_AUTH_ADMIN_HOST.
+      #
+      # This only changes the URLs Keycloak advertises for the console: it does
+      # NOT restrict the administration REST API on the public hostname. That
+      # restriction is enforced in deploy/Caddyfile, which denies the
+      # administration paths on the public listener outright rather than
+      # relying on this setting.
+      KC_HOSTNAME_ADMIN: ${OPSPILOT_PUBLIC_AUTH_ADMIN_URL:?set OPSPILOT_PUBLIC_AUTH_ADMIN_URL}
+      KC_PROXY_HEADERS: xforwarded
+      # Plain HTTP is used only between Caddy and this container on the private
+      # edge network. Caddy terminates TLS and sets X-Forwarded-Proto.
+      KC_HTTP_ENABLED: "true"
+      KC_HTTP_PORT: "8080"
+      KC_HEALTH_ENABLED: "true"
+      # The management listener stays on the internal network: never published,
+      # never routed by Caddy.
+      KC_METRICS_ENABLED: "false"
+      KC_LOG_LEVEL: info
+
+      # --- Realm import placeholders --------------------------------------
+      # Read by keycloak/import-production/opspilot-realm.json.
+      # Every ${...} name below must exist here or the realm imports with an
+      # unresolved literal placeholder.
+      OPSPILOT_PUBLIC_FRONTEND_URL: ${OPSPILOT_PUBLIC_FRONTEND_URL:?set OPSPILOT_PUBLIC_FRONTEND_URL}
+      OPSPILOT_KEYCLOAK_CLIENT_ID: ${OPSPILOT_KEYCLOAK_CLIENT_ID:?set OPSPILOT_KEYCLOAK_CLIENT_ID}
+      OPSPILOT_KEYCLOAK_AUDIENCE: ${OPSPILOT_KEYCLOAK_AUDIENCE:?set OPSPILOT_KEYCLOAK_AUDIENCE}
+
+      # JVM sizing: the default heap heuristic would claim far too much on a
+      # 12 GB host shared with PyTorch.
+      JAVA_OPTS_APPEND: >-
+        -XX:MaxRAMPercentage=70
+        -XX:InitialRAMPercentage=35
+        -XX:+ExitOnOutOfMemoryError
+    volumes:
+      # Production-only template. The staging realm lives in ./keycloak/import
+      # and is never mounted here, so a staging import cannot leak a
+      # development realm or demo user into production.
+      - ./keycloak/import-production:/opt/keycloak/data/import:ro
+    expose:
+      - "8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - edge
+      - internal
+    healthcheck:
+      # bash /dev/tcp only: the UBI-based image guarantees neither curl nor grep.
+      test: ["CMD-SHELL", "exec 3<>/dev/tcp/127.0.0.1/8080"]
+      interval: 30s
+      timeout: 5s
+      start_period: 120s
+      retries: 10
+    restart: unless-stopped
+    stop_grace_period: 60s
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 1536m
+    cpus: 1.00
+    pids_limit: 512
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  postgres:
+    image: postgres:16
+    init: true
+    env_file:
+      # POSTGRES_DB / POSTGRES_USER / POSTGRES_PASSWORD.
+      - path: ./deploy/.env.keycloak
+        required: true
+    environment:
+      PGDATA: /var/lib/postgresql/data/pgdata
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    command:
+      - postgres
+      # Keycloak's working set is small; cap the cache so the host keeps
+      # memory for PyTorch and the JVM.
+      - -c
+      - shared_buffers=256MB
+      - -c
+      - max_connections=60
+      - -c
+      - log_min_duration_statement=1000
+    expose:
+      - "5432"
+    networks:
+      # Internal only: no edge attachment, so it is unreachable from outside
+      # Docker and from the host's public interface.
+      - internal
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      start_period: 20s
+      retries: 10
+    restart: unless-stopped
+    stop_grace_period: 60s
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    cpus: 0.50
+    pids_limit: 256
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  checkpoint-permissions-init:
+    # Named volumes are created root-owned; the backend runs as uid 10001 and
+    # must own its checkpoint directory before first start.
+    image: alpine:3
+    user: "0:0"
+    init: true
+    # One-shot chown: it needs the volume, never the network.
+    network_mode: none
+    volumes:
+      - opspilot-checkpoint-data:/var/lib/opspilot/checkpoints
+    command:
+      - /bin/sh
+      - -c
+      - >-
+        mkdir -p /var/lib/opspilot/checkpoints &&
+        chown -R 10001:10001 /var/lib/opspilot/checkpoints &&
+        chmod 0700 /var/lib/opspilot/checkpoints &&
+        echo "checkpoint permissions initialized"
+    restart: "no"
+
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    image: opspilot-backend:production
+    init: true
+    env_file:
+      # Backend configuration only. Never add Keycloak or PostgreSQL secrets
+      # to this file.
+      - path: .env.production
+        required: true
+    environment:
+      # Persistent storage layout. Declared here (not in the env file) so the
+      # volume contract cannot drift from the Compose volumes below.
+      OPSPILOT_APP_DB: /var/lib/opspilot/app/opspilot_app.sqlite
+      OPSPILOT_CHECKPOINT_DB: /var/lib/opspilot/checkpoints/opspilot_checkpoints.sqlite
+      OPSPILOT_CHROMA_DIR: /var/lib/opspilot/chroma
+      HF_HOME: /var/lib/opspilot/models
+      SENTENCE_TRANSFORMERS_HOME: /var/lib/opspilot/models
+      ANONYMIZED_TELEMETRY: "False"
+      PYTHONUNBUFFERED: "1"
+      # /docs, /redoc and /openapi.json stay off on a public host.
+      OPSPILOT_ENABLE_API_DOCS: "false"
+    volumes:
+      - opspilot-app-data:/var/lib/opspilot/app
+      - opspilot-checkpoint-data:/var/lib/opspilot/checkpoints
+      - opspilot-chroma-data:/var/lib/opspilot/chroma
+      - opspilot-model-cache:/var/lib/opspilot/models
+      - opspilot-backups:/var/lib/opspilot/backups
+    expose:
+      - "8000"
+    extra_hosts:
+      # The backend verifies tokens against the public HTTPS issuer over the
+      # edge network, so JWKS stays HTTPS end to end and no plain-HTTP escape
+      # hatch is needed. Pinning the auth host to the host gateway avoids a
+      # hairpin through the VM's own public IP.
+      - "${OPSPILOT_AUTH_HOST:?set OPSPILOT_AUTH_HOST}:host-gateway"
+    depends_on:
+      checkpoint-permissions-init:
+        condition: service_completed_successfully
+      # Keycloak only has to be listening: the backend fetches JWKS lazily on
+      # the first authenticated request and fails closed until it can.
+      keycloak:
+        condition: service_started
+    networks:
+      - edge
+      - internal
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3).read()",
+        ]
+      interval: 30s
+      timeout: 5s
+      start_period: 40s
+      retries: 3
+    restart: unless-stopped
+    stop_grace_period: 30s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: 3g
+    cpus: 1.50
+    pids_limit: 512
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  backup:
+    # One-shot backup/verify/retention stage container.
+    #
+    # WHY THIS SERVICE EXISTS: the persistent data lives in Docker named
+    # volumes, so those paths do not exist on the host. Host scripts must not
+    # reach into /var/lib/docker/volumes; instead this service mounts exactly
+    # the same named volumes as the backend and is started per stage with
+    #   docker compose --profile backup run --rm --no-deps backup <command>
+    # The `backup` profile keeps it out of a normal `docker compose up -d`.
+    #
+    # It is the ONLY place that reads application data and writes the private
+    # backup destination. It uses a dedicated image (Python 3.13 + pinned OCI
+    # SDK + PostgreSQL 16 client tools) rather than the API image, so the
+    # public FastAPI runtime never carries cloud SDK dependencies and the
+    # `pg_dump` client always matches the `postgres:16` server. See
+    # backend/Dockerfile.backup. It speaks to PostgreSQL over the internal
+    # network, so the Keycloak dump does not need a published host port.
+    build:
+      context: .
+      dockerfile: backend/Dockerfile.backup
+    image: opspilot-backup:production
+    profiles: ["backup"]
+    init: true
+    env_file:
+      # Backend runtime configuration (data paths, no identity secrets) plus
+      # the backup-only secrets: encryption key, OCI/Vault configuration and
+      # the Keycloak PostgreSQL password. This file is 0600 and git-ignored;
+      # see deploy/.env.backup.example. Optional so a normal stack start does
+      # not require it.
+      - path: .env.production
+        required: true
+      - path: ./deploy/.env.backup
+        required: false
+    environment:
+      # Same persistent layout as the backend. These are container paths; the
+      # named volumes below are what make them real.
+      OPSPILOT_APP_DB: /var/lib/opspilot/app/opspilot_app.sqlite
+      OPSPILOT_CHECKPOINT_DB: /var/lib/opspilot/checkpoints/opspilot_checkpoints.sqlite
+      OPSPILOT_CHECKPOINT_DIR: /var/lib/opspilot/checkpoints
+      OPSPILOT_CHROMA_DIR: /var/lib/opspilot/chroma
+      OPSPILOT_BACKUP_MODE: production
+      OPSPILOT_PRODUCTION: "1"
+      # Reachable on the internal network only; never a published host port.
+      OPSPILOT_KEYCLOAK_PG_HOST: postgres
+      OPSPILOT_KEYCLOAK_PG_PORT: "5432"
+      OPSPILOT_KEYCLOAK_PG_USER: keycloak
+      OPSPILOT_KEYCLOAK_PG_DATABASE: keycloak
+      # Off-site backend. There is no silent fallback: production uses OCI.
+      OPSPILOT_BACKUP_REMOTE_ADAPTER: oci
+      PYTHONUNBUFFERED: "1"
+    volumes:
+      # Application and checkpoint SQLite are opened read-write by the SQLite
+      # backup API, which needs write access to the -wal/-shm files even with
+      # the backend stopped. Chroma is copied with plain reads.
+      - opspilot-app-data:/var/lib/opspilot/app
+      - opspilot-checkpoint-data:/var/lib/opspilot/checkpoints
+      - opspilot-chroma-data:/var/lib/opspilot/chroma:ro
+      # The private backup destination: generations, encrypted archives,
+      # receipts and the sanitized status record.
+      - opspilot-backups:/var/lib/opspilot/backups
+    networks:
+      # internal: PostgreSQL for pg_dump. edge: egress to OCI Object Storage
+      # and Vault. Nothing is published.
+      - internal
+      - edge
+    restart: "no"
+    stop_grace_period: 30s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: 2g
+    cpus: 1.00
+    pids_limit: 256
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+networks:
+  # Public-facing hop: Caddy, Keycloak, backend.
+  edge:
+  # No default route: nothing attached here can reach the internet directly.
+  internal:
+    internal: true
+
+volumes:
+  # One volume per data class. Do not nest or reuse these mounts.
+  opspilot-app-data:
+  opspilot-checkpoint-data:
+  opspilot-chroma-data:
+  opspilot-model-cache:
+  opspilot-backups:
+  postgres-data:
+  caddy-data:
+  caddy-config:

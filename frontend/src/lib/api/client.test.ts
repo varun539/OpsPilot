@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   ApiError,
@@ -71,5 +71,29 @@ describe("api client", () => {
     await expect(apiRequest("/api/v1/incidents")).rejects.toBeInstanceOf(ApiError);
     expect(onUnauthorized).toHaveBeenCalledTimes(1);
     setUnauthorizedHandler(null);
+  });
+});
+
+describe("API_BASE_URL", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it("is empty instead of falling back to localhost when the build value is missing", async () => {
+    vi.stubEnv("NEXT_PUBLIC_OPSPILOT_API_URL", "");
+    vi.resetModules();
+
+    const { API_BASE_URL } = await import("./client");
+
+    expect(API_BASE_URL).toBe("");
+  });
+
+  it("strips trailing slashes from an explicit origin", async () => {
+    vi.stubEnv("NEXT_PUBLIC_OPSPILOT_API_URL", "https://api.example.com/");
+    vi.resetModules();
+
+    const { API_BASE_URL } = await import("./client");
+
+    expect(API_BASE_URL).toBe("https://api.example.com");
   });
 });

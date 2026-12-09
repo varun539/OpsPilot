@@ -43,10 +43,12 @@ provisioning is included.
 | Component | Version | Base image |
 | --- | --- | --- |
 | Backend | Python 3.14.2 | `python:3.14.2-slim-bookworm` |
+| Backup runtime | Python 3.13 | `python:3.13-slim-bookworm` |
 | Frontend build/runtime | Node.js 24.22 | `node:24.22-bookworm-slim` |
 | Next.js | 16.4.6 | — |
 
-Both Dockerfiles are multi-stage:
+The API and frontend Dockerfiles are multi-stage; the backup image is a
+single-stage runtime:
 
 - **Backend** (`backend/Dockerfile`): a builder stage installs
   `requirements.txt`, CPU-only PyTorch from the PyTorch CPU wheel index, and
@@ -57,6 +59,18 @@ Both Dockerfiles are multi-stage:
   `backend.app.main` so broken production imports fail the build. The
   embedding stack makes the image ≈2.73 GB (≈465 MB without it); no model
   weights are baked in.
+- **Backup** (`backend/Dockerfile.backup`): Python 3.13 because the OCI SDK
+declares support only through 3.13 (PyPI classifiers and Oracle's support
+matrix; 3.14 is not advertised even though `pip install` succeeds there). It
+installs `requirements-backup-cloud.txt` (`oci==2.194.0`,
+`cryptography==50.0.2` and their pinned transitive closure) into `/opt/venv`
+and `postgresql-client-16` from the PGDG repository, so
+`pg_dump`/`pg_restore` match the `postgres:16` server. Build-time checks fail
+the image if the SDK imports or the client major version is wrong. It runs as
+uid/gid 10001 (matching the backend image so named-volume ownership is
+consistent), publishes no ports, and has no `ENTRYPOINT` because the host
+orchestrator supplies the subcommand. The public API image does not install
+`oci`.
 - **Frontend** (`frontend/Dockerfile`): `npm ci` from the committed lockfile,
   then `next build` with `NEXT_STANDALONE=1`, which enables
   `output: "standalone"` only for the image build (`next start` does not support
@@ -131,6 +145,7 @@ Backend variables are read from the process environment (the app does not load
 | `OPSPILOT_LLM_TIMEOUT/MAX_OUTPUT_TOKENS` | no | Bounded request limits |
 | `OPSPILOT_LLM_BASE_URL` | no | HTTPS override for Groq/OpenRouter only |
 | `OPSPILOT_APP_DB`, `OPSPILOT_CHECKPOINT_DB`, `OPSPILOT_CHROMA_DIR` | set by Compose | Storage paths |
+| `OPSPILOT_ENABLE_API_DOCS` | no; keep unset or `false` | Opt-in interactive docs; production always answers 404 |
 
 Frontend variables are **build-time**; they are compiled into the browser
 bundle and cannot be changed by restarting the container. See
@@ -148,6 +163,21 @@ bundle and cannot be changed by restarting the container. See
 
 There is no server-side runtime override for `NEXT_PUBLIC_*` values. Changing
 the API URL or OIDC configuration requires rebuilding the frontend image.
+
+### API documentation routes
+
+`/docs`, `/redoc` and `/openapi.json` publish the complete API surface, so they
+are opt-in and fail-closed:
+
+- The three routes only exist when `OPSPILOT_ENABLE_API_DOCS` is set to a
+  recognized truthy value (`true`, `1`, `yes`, `on`) **and** the process runs
+  with `OPSPILOT_AUTH_MODE=development` on a loopback `OPSPILOT_HOST`. A
+  production process never serves them, even when the flag is set, and neither
+  does a development process bound to a public address.
+- An unset value is disabled. So is any unrecognized value: a typo or a
+  mangled shell expansion can never enable the routes.
+- Local use: run in explicit development mode and set
+  `OPSPILOT_ENABLE_API_DOCS=true`. Never set it on a public host.
 
 ## 6. Secrets
 
@@ -173,18 +203,25 @@ reach:
 
 These values are build arguments. Compose takes them from the shell
 environment (or a Compose `.env` file in the repository root, which is a
-different file from the backend `.env.production`). A production frontend that
-is missing the OIDC authority/client ID will render the fail-closed
-configuration screen, so build it explicitly:
+different file from the backend `.env.production`). There is no localhost
+fallback for the API URL: a build missing the API URL, OIDC authority or client
+ID renders the fail-closed configuration screen instead of silently shipping a
+bundle that points at the user's own machine. Build it explicitly:
 
 ```bash
 export NEXT_PUBLIC_OPSPILOT_API_URL=https://api.example.com
-export NEXT_PUBLIC_OPSPILOT_OIDC_AUTHORITY=https://issuer.example.com/
-export NEXT_PUBLIC_OPSPILOT_OIDC_CLIENT_ID=opspilot-dashboard
+# No trailing slash: the authority becomes the OIDC `iss` value that the
+# backend compares character for character.
+export NEXT_PUBLIC_OPSPILOT_OIDC_AUTHORITY=https://auth.example.com/realms/opspilot
+export NEXT_PUBLIC_OPSPILOT_OIDC_CLIENT_ID=opspilot-frontend
 export NEXT_PUBLIC_OPSPILOT_OIDC_REDIRECT_URI=https://app.example.com/auth/callback
 export NEXT_PUBLIC_OPSPILOT_ROLES_CLAIM=roles
 docker compose build frontend
 ```
+
+The client ID must match the Keycloak client created by
+`keycloak/import-production/opspilot-realm.json` (default `opspilot-frontend`).
+The authority must match `OPSPILOT_AUTH_ISSUER` exactly.
 
 Set `OPSPILOT_CORS_ORIGINS` to the exact dashboard origin, for example
 `http://localhost:3000` locally or `https://app.example.com` behind a proxy.
@@ -217,6 +254,128 @@ Production behavior is unchanged and fail-closed:
 used explicit development authentication; production identity-provider
 integration remains unverified against a real issuer.
 
+### Keycloak administration access (private control plane)
+
+Keycloak serves two different surfaces, and only one of them is public. The
+administration console and the administration REST API are **not** reachable
+through the public authentication hostname.
+
+| Surface | Address | Listener | Exposure |
+| --- | --- | --- | --- |
+| OIDC: discovery, JWKS, authorize, token, login, account console | `https://auth.example.com` | Caddy `:443` -> `keycloak:8080` | public |
+| Administration console and admin REST API | `https://admin-auth.example.com:8444` | Caddy `:8444` -> `keycloak:8080` | host loopback only, SSH tunnel |
+
+Configuration:
+
+- `KC_HOSTNAME=https://auth.example.com` — unchanged public issuer base.
+  `OPSPILOT_AUTH_ISSUER` stays `https://auth.example.com/realms/opspilot`.
+- `KC_HOSTNAME_ADMIN=https://admin-auth.example.com:8444` — full URL; its host
+  must equal `OPSPILOT_AUTH_ADMIN_HOST` and its port must equal the published
+  port.
+- `KC_PROXY_HEADERS=xforwarded` — the admin listener forwards
+  `X-Forwarded-Host`/`-Proto`, so Keycloak builds the console URLs on
+  `https://admin-auth.example.com:8444`.
+- `compose.production.yaml` publishes the admin listener as
+  `127.0.0.1:8444:8444`. Never publish it as `8444:8444` or
+  `0.0.0.0:8444:8444`.
+- Keycloak's HTTP port 8080 and its management port are not published at all,
+  and neither listener proxies them.
+
+**`KC_HOSTNAME_ADMIN` is not an access control.** Keycloak's hostname
+documentation states that it does not restrict the administration REST API on
+the frontend hostname; it only changes the URLs the console uses. The
+restriction is enforced in `deploy/Caddyfile`: the public listener answers
+`/admin`, `/admin/*`, `/realms/master`, `/realms/master/*`,
+`/resources/master` and `/resources/master/*` with a deliberate `404`, and then
+forwards only an allowlist (`/realms/*`, `/.well-known/*`, `/resources/*`,
+`/robots.txt`). Everything else is answered at the edge and never reaches
+Keycloak. Path matching runs on the decoded, dot-segment-cleaned, slash-merged
+path, so encoded separators, `..` traversal and doubled slashes normalise to a
+denied path before the matcher is evaluated.
+
+**Why not a `remote_ip` rule.** The host publishes 80/443 through Docker's
+published-port NAT, so the peer address Caddy observes is the Docker bridge
+gateway, not the client. A loopback allowlist on the shared listener matches
+nothing (the defect in the previous template) and can never be the boundary.
+The boundary is the loopback *bind* plus the separate listener.
+
+#### Administrator procedure
+
+1. Open the tunnel from the administrator workstation:
+
+```bash
+ssh -N -L 8444:127.0.0.1:8444 <admin-user>@<server-address>
+```
+
+2. Map the admin hostname to the tunnel on the workstation. The name must not
+   resolve to a public address that serves administration content:
+
+```text
+# Linux / macOS: /etc/hosts
+127.0.0.1 admin-auth.example.com
+
+# Windows: C:\Windows\System32\drivers\etc\hosts (edit as Administrator)
+127.0.0.1 admin-auth.example.com
+```
+
+Chrome resolves the hosts file before DNS; if a browser profile uses a custom
+resolver, start it with
+`--host-resolver-rules="MAP admin-auth.example.com 127.0.0.1"` instead.
+
+3. Browse `https://admin-auth.example.com:8444/admin/`.
+
+Closing the tunnel closes the access path. Because the port is bound to the
+server's loopback only, there is no direct public alternative — connecting to
+the public IP on 8444 is refused. That is the intended behaviour.
+
+#### Certificates
+
+ACME cannot be used for `admin-auth.example.com:8444`: HTTP-01 needs a public
+`:80` route for that host and TLS-ALPN needs a public `:443`, and publishing
+either would defeat the private listener. `deploy/Caddyfile` therefore sets
+`tls internal`, and Caddy issues from its own local CA.
+
+Trust that CA once, on the administrator workstation:
+
+```bash
+docker compose -f compose.production.yaml cp \
+  caddy:/data/caddy/pki/authorities/local/root.crt ./caddy-local-root.crt
+```
+
+Import `caddy-local-root.crt` into the workstation trust store (Windows:
+`certmgr.msc` -> Trusted Root Certification Authorities; macOS: Keychain ->
+System; Linux: `/usr/local/share/ca-certificates` plus
+`update-ca-certificates`). Without the import the browser warns about the
+certificate on a hostname that is only reachable through the tunnel. A publicly
+trusted certificate obtained with a DNS-01 challenge is a valid alternative,
+but it needs a Caddy build with a DNS provider plugin and a DNS token, and it
+has not been set up here. Public DNS alone does not make the admin service
+reachable.
+
+Residual notes:
+
+- Caddy still answers the automatic HTTP->HTTPS redirect for the admin hostname
+  on `:80`, pointing at the non-published `8444`. It redirects; it never serves
+  console content.
+- The admin hostname is not a `:443` site. A request for it on the public TLS
+  port matches no route, receives Caddy's empty default response, and is never
+  proxied to Keycloak.
+- Requests to the private listener with any other `Host` likewise match no
+  route and never reach Keycloak.
+- The local CA leaf certificate is short-lived and renewed automatically in the
+  `caddy-data` volume; the imported root CA does not change.
+
+#### Validation status
+
+Validated locally: `caddy validate` passes, the adapted configuration shows
+`:443` for api/auth and a separate `:8444` listener with an internal
+certificate issuer, and `tests/test_keycloak_admin_surface.py` drives the real
+`deploy/Caddyfile` in the pinned `caddy:2` image against a mock upstream.
+
+Not validated: a real Keycloak on an OCI host, the console loading through the
+tunnel, browser trust of the local CA, the tunnel itself, and certificate
+renewal. These need the VM and are listed in §15.
+
 ## 9. Health checks, lifecycle and logs
 
 - Backend: `GET /health` (no auth, no external calls, no database work, no
@@ -245,22 +404,41 @@ real deployment.
 
 ## 10. Backup and restore
 
-`scripts/compose-backup.sh` implements a short maintenance-window backup:
+`scripts/compose-backup.sh` is the host orchestrator for a short
+maintenance-window backup. It never touches volume paths directly: the data
+lives in Docker named volumes, so every data-touching stage runs in the one-shot
+`backup` Compose service, which mounts the same volumes as the backend and
+reaches PostgreSQL over the internal network. That service uses the dedicated
+`backend/Dockerfile.backup` image (Python 3.13, pinned OCI SDK, PostgreSQL 16
+client tools); it does not reuse the API image.
 
-1. Stop the backend so ChromaDB is quiescent.
-2. Copy both SQLite databases with the SQLite backup API (consistent snapshot)
-   and verify `PRAGMA integrity_check`.
-3. Copy the Chroma directory and write a manifest.
-4. Copy the backup out of the `opspilot-backups` volume to `./backups/<stamp>`.
-5. Restart the backend and wait for health.
+1. Acquire the host single-run guard (`flock`) — a second run exits `3`.
+2. Preflight: measure real source bytes, size staging + verification space, apply
+   the 70% warning / 85% critical thresholds, check the encryption key.
+3. Refuse to start if the `postgres` service is not running (the Keycloak dump
+   is mandatory) or if the backend is not running (post-restart health could not
+   be confirmed).
+4. Stop **only** the backend so ChromaDB is quiescent.
+5. Capture both SQLite databases, per-tenant checkpoint databases and Chroma with
+   `PRAGMA integrity_check` and a SHA-256 manifest, dump Keycloak PostgreSQL and
+   validate it with `pg_restore --list`, then create the AES-256-GCM archive.
+6. Verify the generation from its manifest.
+7. Restart the backend and wait for its health check (an `EXIT` trap restarts it
+   on every failure path).
+8. Upload the encrypted archive, verify remote metadata and perform a full
+   read-back hash, then write a sanitized status record.
+
+Retention never runs as a side effect of a backup.
 
 Commands:
 
 ```bash
-./scripts/compose-backup.sh backup
-./scripts/compose-backup.sh verify ./backups/<stamp>
-./scripts/compose-backup.sh restore ./backups/<stamp>          # refuses existing data
-./scripts/compose-backup.sh restore ./backups/<stamp> --force
+./scripts/compose-backup.sh backup          # full documented pipeline
+./scripts/compose-backup.sh preflight
+./scripts/compose-backup.sh status          # freshness + alerts, exit 1 if stale
+./scripts/compose-backup.sh plan-retention  # dry-run only
+./scripts/compose-backup.sh verify   /var/lib/opspilot/backups/generations/<stamp>
+./scripts/compose-backup.sh restore  /var/lib/opspilot/backups/generations/<stamp> [--force]
 ```
 
 Restore behavior:
@@ -274,16 +452,34 @@ Restore behavior:
 - SQLite WAL/SHM files are never copied blindly while the app is running; the
   offline window and the backup API make the snapshot consistent.
 - Restore keeps application and checkpoint databases separate.
+- Per-tenant LangGraph checkpoint databases (`<sha256(tenant_id)>*.sqlite` under
+  the checkpoint root) are captured with the SQLite backup API and recorded in
+  the manifest. Restoring them into a live deployment has not been rehearsed.
+- The Keycloak PostgreSQL dump is part of the production backup and is validated
+  before the run can succeed. A Keycloak **restore** path exists in the CLI but
+  has not been exercised against a real PostgreSQL instance.
+- Off-host upload, encryption, retention planning and scheduling are implemented
+  in code and covered by offline tests, but have **not** run against real OCI,
+  Vault or a real timer. See `docs/backup-operations.md` and
+  `docs/oci-offsite-storage.md`. The system is **not** disaster-recovery ready:
+  no real off-site copy exists yet.
 
 Set `COMPOSE="docker compose -p <project>"` to operate on an isolated stack.
 The wrapper only touches the selected Compose project and never removes volumes.
 
-Verified locally against an isolated Compose project: backup succeeded,
-`verify` reported `integrity_check=ok` for both databases and 5 Chroma files,
-restore without `--force` was refused without modifying data, and restore with
-`--force` removed a post-backup incident while preserving the completed
-investigation, its approval record, the checkpoint database and the Chroma
-record (read back with ChromaDB after restore).
+The original offline-window script was verified against an isolated Compose
+project: backup succeeded, `verify` reported `integrity_check=ok` for both
+databases and 5 Chroma files, restore without `--force` was refused without
+modifying data, and restore with `--force` removed a post-backup incident while
+preserving the completed investigation, its approval record, the checkpoint
+database and the Chroma record (read back with ChromaDB after restore).
+
+Phase 29M.2.3.4 changed the orchestration and path model, so that historical
+result does **not** certify the scheduled pipeline. The new pipeline has been
+exercised only with fake Compose commands, temporary paths and mocked remote
+clients — no real scheduled backup has been run. See
+`docs/backup-operations.md` for the unit names, schedule (02:00 UTC), single-run
+lock, thresholds, alerts and the explicit list of unvalidated steps.
 
 ## 11. Local commands
 
@@ -402,8 +598,57 @@ These are container builds and local Docker runs. Nothing was deployed to a
 public host. No successful live LLM call was made: no free-tier provider key
 was configured, so provider behavior is covered only by mocked tests.
 
-## 15. What this phase does not include
+## 15. Production deployment package (reviewed, not deployed)
 
-No public cloud deployment, DNS or certificate provisioning, Kubernetes,
-Redis, Celery, PostgreSQL migration, new auth providers, new agent/RAG
-features, frontend redesign, or payment integration.
+A single-host production template is checked in alongside the local Compose
+package:
+
+- `compose.production.yaml` — Caddy edge, Keycloak (PostgreSQL), PostgreSQL and
+  one backend container. The Next.js frontend is **not** part of this stack; it
+  is hosted separately and reaches `api.<domain>` through Caddy.
+- `deploy/Caddyfile` — TLS termination for the API and the public Keycloak OIDC
+  surface, plus the loopback-published administration listener on port 8444
+  (see the administration-access subsection in §8).
+- `deploy/.env.keycloak.example` — Keycloak/PostgreSQL credentials template.
+  Only those two services read the resulting file; the backend never does.
+- `.env.production.example` — backend configuration plus the non-secret public
+  hostnames used by Compose interpolation.
+- `keycloak/import-production/opspilot-realm.json` — realm template with
+  `${...}` placeholders, no users and no secrets.
+
+**None of this has been provisioned, deployed or validated on real
+infrastructure.** It is a reviewed template only.
+
+Known open blockers (do not treat as working features):
+
+1. **Keycloak administration access.** The template now keeps the
+   administration surface entirely off the public hostname (default-deny
+   allowlist plus an explicit `404` for `/admin*`, `/realms/master*` and
+   `/resources/master*`) and serves it from a separate listener published only
+   as `127.0.0.1:8444:8444`. Enforced by the reverse proxy, not by
+   `KC_HOSTNAME_ADMIN`. Still open: no end-to-end run against a real Keycloak
+   on the OCI host, no browser validation of the SSH tunnel, and no decision
+   recorded yet on trusting Caddy's local CA versus a DNS-01 certificate. The
+   public `/admin` denial is covered by routing tests against a mock upstream,
+   not by a live console test.
+2. **Backup and disaster recovery.** See §10 and `docs/backup-operations.md`.
+   Per-tenant checkpoints and the Keycloak PostgreSQL dump are now captured by
+   the scheduled pipeline, and the host/container path mismatch is resolved by
+   running data stages in a dedicated one-shot `backup` service. Still open: no
+   real off-site upload, no Vault/IAM validation, no version-aware retention
+   against a bucket, and no timer has been enabled or run on a real host. The
+   backup runtime image is now defined and dependency-validated offline, but it
+   has not been built or pushed. The system is **not** disaster-recovery ready.
+3. **ARM64 host build.** The images referenced by `compose.production.yaml`
+   publish arm64 manifests, but this stack has not been built or run on an
+   aarch64 host.
+4. **Live OIDC against the production realm.** No production Keycloak instance
+   has been reached; issuer/audience/JWKS behavior is covered only by
+   synthetic-token tests.
+
+## 16. What this phase does not include
+
+No public cloud deployment, DNS or certificate provisioning, OCI resource
+creation, image publication, Kubernetes, Redis, Celery, PostgreSQL migration of
+application data, new auth providers, new agent/RAG features, frontend
+redesign, or payment integration.

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+import os
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -154,6 +156,39 @@ async def lifespan(app: FastAPI):
 
 _SERVICE_NOT_REQUESTED = object()
 
+_API_DOCS_ENABLE_VALUES = frozenset({"1", "true", "yes", "on"})
+_API_DOCS_DISABLE_VALUES = frozenset({"", "0", "false", "no", "off"})
+
+logger = logging.getLogger(__name__)
+
+
+def api_docs_enabled(settings: AuthSettings) -> bool:
+    """Return whether the API documentation routes may be served.
+
+    Publishing ``/docs``, ``/redoc`` and ``/openapi.json`` exposes the complete
+    API surface, so documentation is opt-in and fail-closed:
+
+    * It is only served when the operator explicitly sets
+      ``OPSPILOT_ENABLE_API_DOCS`` to a truthy value *and* the process runs in
+      explicit loopback development mode. Production never publishes the API
+      surface, whatever the flag says, and a development process bound to a
+      public address is treated the same way.
+    * An unset value is disabled. So is any value outside the recognized
+      truthy/falsey sets (for example a typo or a stray shell expansion):
+      malformed configuration never enables the routes.
+    """
+    raw = os.getenv("OPSPILOT_ENABLE_API_DOCS")
+    normalized = "" if raw is None else raw.strip().lower()
+    if normalized in _API_DOCS_DISABLE_VALUES:
+        return False
+    if normalized not in _API_DOCS_ENABLE_VALUES:
+        logger.warning(
+            "ignoring malformed OPSPILOT_ENABLE_API_DOCS (expected one of "
+            "true/false/1/0/yes/no/on/off): API documentation stays disabled"
+        )
+        return False
+    return settings.auth_mode == "development" and settings.is_loopback_host()
+
 
 def create_app(
     *,
@@ -175,16 +210,42 @@ def create_app(
     rate_limit_requests: int | None = None,
     rate_limit_window_seconds: float | None = None,
     max_request_bytes: int | None = None,
+    enable_api_docs: bool | None = None,
 ) -> FastAPI:
+    # Authentication settings are resolved before the application is built:
+    # whether the documentation routes exist depends on the resolved mode, not
+    # on a partially configured object.
+    if auth_settings is None:
+        auth_settings = AuthSettings()
+    if host is not None:
+        auth_settings.host = host
+    if (
+        auth_settings.auth_mode == "development"
+        and auth_settings.dev_auth_enabled
+        and not auth_settings.is_loopback_host()
+    ):
+        raise RuntimeError("development authentication cannot be enabled on a public bind address")
+
+    # Documentation is opt-in and is never served in production. An explicit
+    # ``enable_api_docs=True`` requests the routes but cannot lift the
+    # production or public-bind restrictions.
+    development_and_loopback = (
+        auth_settings.auth_mode == "development" and auth_settings.is_loopback_host()
+    )
+    if enable_api_docs is None:
+        docs_enabled = api_docs_enabled(auth_settings)
+    else:
+        docs_enabled = bool(enable_api_docs) and development_and_loopback
     app = FastAPI(
         title="OpsPilot API",
         description="Agentic AI Support and Incident Investigation System",
         version="0.1.0",
         lifespan=lifespan,
-        docs_url="/docs",
-        redoc_url="/redoc",
-        openapi_url="/openapi.json",
+        docs_url="/docs" if docs_enabled else None,
+        redoc_url="/redoc" if docs_enabled else None,
+        openapi_url="/openapi.json" if docs_enabled else None,
     )
+    app.state.api_docs_enabled = docs_enabled
 
     app.state.db_path = db_path
     if db_path is None:
@@ -252,16 +313,6 @@ def create_app(
         )
     # If orchestration_service is None, no service is constructed.  Lifespan
     # will attempt creation on startup.
-    if auth_settings is None:
-        auth_settings = AuthSettings()
-    if host is not None:
-        auth_settings.host = host
-    if (
-        auth_settings.auth_mode == "development"
-        and auth_settings.dev_auth_enabled
-        and not auth_settings.is_loopback_host()
-    ):
-        raise RuntimeError("development authentication cannot be enabled on a public bind address")
     app.state.auth_settings = auth_settings
 
     # Request body ceiling. Added before CORS so CORS stays the outermost

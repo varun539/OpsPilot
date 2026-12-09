@@ -5,7 +5,12 @@ function value(raw: string | undefined): string {
 }
 
 export const authConfig = {
-  apiUrl: value(process.env.NEXT_PUBLIC_OPSPILOT_API_URL) || "http://127.0.0.1:8000",
+  // No localhost fallback: these values are compiled in at build time, so a
+  // missing value is a build configuration error. Falling back to localhost
+  // would silently ship a production bundle that tries to reach the user's own
+  // machine. An empty value instead surfaces the fail-closed configuration
+  // screen.
+  apiUrl: value(process.env.NEXT_PUBLIC_OPSPILOT_API_URL),
   authority: value(process.env.NEXT_PUBLIC_OPSPILOT_OIDC_AUTHORITY),
   clientId: value(process.env.NEXT_PUBLIC_OPSPILOT_OIDC_CLIENT_ID),
   redirectUri:
@@ -16,7 +21,11 @@ export const authConfig = {
   devAuth: value(process.env.NEXT_PUBLIC_OPSPILOT_DEV_AUTH).toLowerCase() === "true",
 };
 
-export const oidcConfigured = Boolean(authConfig.authority && authConfig.clientId);
+export const apiConfigured = Boolean(authConfig.apiUrl);
+
+export const oidcConfigured = Boolean(
+  apiConfigured && authConfig.authority && authConfig.clientId,
+);
 
 /**
  * Local development mode mirrors the backend's loopback-only bypass. It is

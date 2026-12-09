@@ -29,7 +29,9 @@ COPY . .
 
 # Public, browser-visible build-time configuration. Never pass secrets here:
 # every value below ends up inside the client bundle.
-ARG NEXT_PUBLIC_OPSPILOT_API_URL=http://127.0.0.1:8000
+# No default API URL: a build that forgets the argument must fail visibly in
+# the browser (configuration screen) instead of shipping localhost to users.
+ARG NEXT_PUBLIC_OPSPILOT_API_URL=
 ARG NEXT_PUBLIC_OPSPILOT_OIDC_AUTHORITY=
 ARG NEXT_PUBLIC_OPSPILOT_OIDC_CLIENT_ID=
 ARG NEXT_PUBLIC_OPSPILOT_OIDC_REDIRECT_URI=
