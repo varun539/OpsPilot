@@ -43,7 +43,6 @@ jobs:
     env:
       IMAGE_TAG: opspilot-backup:arm64-ci
       PLATFORM: linux/arm64
-      FACTS_FILE: ${{ runner.temp }}/arm64-backup-facts.env
 
     steps:
       - name: Checkout repository
@@ -52,6 +51,7 @@ jobs:
       - name: Prove native ARM64 runner, Docker daemon and BuildKit
         run: |
           set -euo pipefail
+          FACTS_FILE="${RUNNER_TEMP:-/tmp}/arm64-backup-facts.env"
           : > "${FACTS_FILE}"
 
           # --- Runner architecture must be genuinely ARM64 ----------------
@@ -112,12 +112,14 @@ jobs:
             --file backend/Dockerfile.backup \
             --tag "${IMAGE_TAG}" \
             .
+          FACTS_FILE="${RUNNER_TEMP:-/tmp}/arm64-backup-facts.env"
           echo "build_result=passed" >> "${FACTS_FILE}"
           echo "OK: Backup image built (${IMAGE_TAG})"
 
       - name: Validate built image metadata
         run: |
           set -euo pipefail
+          FACTS_FILE="${RUNNER_TEMP:-/tmp}/arm64-backup-facts.env"
           img_os="$(docker inspect --format '{{.Os}}' "${IMAGE_TAG}")"
           img_arch="$(docker inspect --format '{{.Architecture}}' "${IMAGE_TAG}")"
           img_user="$(docker inspect --format '{{.Config.User}}' "${IMAGE_TAG}")"
@@ -143,6 +145,7 @@ jobs:
       - name: Smoke-test backup image natively in container
         run: |
           set -euo pipefail
+          FACTS_FILE="${RUNNER_TEMP:-/tmp}/arm64-backup-facts.env"
 
           # The image must actually run on this ARM64 runner (no emulation):
           # uname and Python's machine must both report aarch64.
@@ -249,6 +252,7 @@ jobs:
         if: always()
         run: |
           set -uo pipefail
+          FACTS_FILE="${RUNNER_TEMP:-/tmp}/arm64-backup-facts.env"
           facts() { grep "^$1=" "${FACTS_FILE}" 2>/dev/null | tail -n1 | cut -d= -f2- || true; }
           not_collected="not collected (earlier step failed)"
           {
