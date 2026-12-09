@@ -1,0 +1,292 @@
+name: OpsPilot ARM64 Backup Image
+
+# Phase 29M.3.3.2: native ARM64 validation of the backup runtime image.
+#
+# This workflow proves that backend/Dockerfile.backup builds and runs
+# natively on ARM64 (the production target in compose.production.yaml).
+# It builds the image locally on an ubuntu-24.04-arm runner and runs actual
+# container commands. It never publishes the image, never contacts OCI
+# Object Storage or Vault/KMS, and needs no credentials or environment.
+#
+# It does NOT replace the OpsPilot ARM64 Rehearsal workflow, which validates
+# the backend API image and the full rehearsal stack.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "backend/Dockerfile.backup"
+      - "requirements-backup-cloud.txt"
+      - "scripts/backup_restore.py"
+      - ".github/workflows/arm64-backup-image.yml"
+  pull_request:
+    paths:
+      - "backend/Dockerfile.backup"
+      - "requirements-backup-cloud.txt"
+      - "scripts/backup_restore.py"
+      - ".github/workflows/arm64-backup-image.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: arm64-backup-image-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  arm64-backup-image:
+    name: Native ARM64 backup image build and validation
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+
+    env:
+      IMAGE_TAG: opspilot-backup:arm64-ci
+      PLATFORM: linux/arm64
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Prove native ARM64 runner, Docker daemon and BuildKit
+        run: |
+          set -euo pipefail
+          FACTS_FILE="${RUNNER_TEMP:-/tmp}/arm64-backup-facts.env"
+          : > "${FACTS_FILE}"
+
+          # --- Runner architecture must be genuinely ARM64 ----------------
+          runner_arch="$(uname -m)"
+          echo "Runner architecture (uname -m): ${runner_arch}"
+          echo "runner_arch=${runner_arch}" >> "${FACTS_FILE}"
+          if [ "${runner_arch}" != "aarch64" ]; then
+            echo "ERROR: Runner is not native ARM64 (uname -m = ${runner_arch}, expected aarch64)"
+            exit 1
+          fi
+
+          # --- Docker daemon architecture must be ARM64 -------------------
+          docker_arch="$(docker info --format '{{.Architecture}}')"
+          echo "Docker daemon architecture: ${docker_arch}"
+          echo "docker_arch=${docker_arch}" >> "${FACTS_FILE}"
+          case "${docker_arch}" in
+            aarch64|arm64) echo "OK: Docker daemon is ARM64" ;;
+            *)
+              echo "ERROR: Docker daemon is not ARM64 (got ${docker_arch})"
+              exit 1
+              ;;
+          esac
+
+          # --- No QEMU/binfmt emulation -----------------------------------
+          echo "binfmt_misc entries:"
+          ls /proc/sys/fs/binfmt_misc/ 2>/dev/null || true
+          if ls /proc/sys/fs/binfmt_misc/ 2>/dev/null | grep -qi qemu; then
+            echo "ERROR: QEMU binfmt entry detected; this would not be a native ARM64 build"
+            exit 1
+          fi
+          echo "OK: No QEMU/binfmt emulation detected"
+          echo "emulation=none" >> "${FACTS_FILE}"
+
+          # --- BuildKit builder must natively support linux/arm64 ---------
+          echo "Buildx builders:"
+          docker buildx ls
+          docker buildx inspect --bootstrap >/dev/null
+          builder_inspect="$(docker buildx inspect)"
+          echo "${builder_inspect}"
+          if ! echo "${builder_inspect}" | grep -q "linux/arm64"; then
+            echo "ERROR: BuildKit builder does not advertise linux/arm64"
+            exit 1
+          fi
+          if echo "${builder_inspect}" | grep -qi qemu; then
+            echo "ERROR: BuildKit builder references QEMU emulation"
+            exit 1
+          fi
+          echo "OK: BuildKit builder supports linux/arm64 natively"
+          echo "buildkit_platforms=linux/arm64" >> "${FACTS_FILE}"
+          echo "OK: Runner, Docker daemon and BuildKit are natively ARM64"
+
+      - name: Build backup image for linux/arm64
+        run: |
+          set -euo pipefail
+          echo "Building backend/Dockerfile.backup for ${PLATFORM} (native, never pushed)..."
+          docker build \
+            --platform "${PLATFORM}" \
+            --file backend/Dockerfile.backup \
+            --tag "${IMAGE_TAG}" \
+            .
+          FACTS_FILE="${RUNNER_TEMP:-/tmp}/arm64-backup-facts.env"
+          echo "build_result=passed" >> "${FACTS_FILE}"
+          echo "OK: Backup image built (${IMAGE_TAG})"
+
+      - name: Validate built image metadata
+        run: |
+          set -euo pipefail
+          FACTS_FILE="${RUNNER_TEMP:-/tmp}/arm64-backup-facts.env"
+          img_os="$(docker inspect --format '{{.Os}}' "${IMAGE_TAG}")"
+          img_arch="$(docker inspect --format '{{.Architecture}}' "${IMAGE_TAG}")"
+          img_user="$(docker inspect --format '{{.Config.User}}' "${IMAGE_TAG}")"
+          img_size_bytes="$(docker inspect --format '{{.Size}}' "${IMAGE_TAG}")"
+          img_size_human="$(docker images --format '{{.Size}}' "${IMAGE_TAG}" | head -n1)"
+
+          echo "image_os=${img_os}" >> "${FACTS_FILE}"
+          echo "image_arch=${img_arch}" >> "${FACTS_FILE}"
+          echo "image_user=${img_user}" >> "${FACTS_FILE}"
+          echo "image_size_bytes=${img_size_bytes}" >> "${FACTS_FILE}"
+          echo "image_size=${img_size_human}" >> "${FACTS_FILE}"
+
+          if [ "${img_os}" != "linux" ]; then
+            echo "ERROR: Image OS is ${img_os}, expected linux"
+            exit 1
+          fi
+          if [ "${img_arch}" != "arm64" ]; then
+            echo "ERROR: Image architecture is ${img_arch}, expected arm64"
+            exit 1
+          fi
+          echo "OK: Image OS=linux, architecture=arm64, size=${img_size_human}"
+
+      - name: Smoke-test backup image natively in container
+        run: |
+          set -euo pipefail
+          FACTS_FILE="${RUNNER_TEMP:-/tmp}/arm64-backup-facts.env"
+
+          # The image must actually run on this ARM64 runner (no emulation):
+          # uname and Python's machine must both report aarch64.
+          container_arch="$(docker run --rm --platform "${PLATFORM}" "${IMAGE_TAG}" uname -m)"
+          echo "Container architecture (uname -m): ${container_arch}"
+          echo "container_arch=${container_arch}" >> "${FACTS_FILE}"
+          if [ "${container_arch}" != "aarch64" ]; then
+            echo "ERROR: Container did not run natively as aarch64 (got ${container_arch})"
+            exit 1
+          fi
+
+          # Runtime user must be the unprivileged UID 10001, verified from
+          # inside the running container (not just Dockerfile text).
+          runtime_uid="$(docker run --rm --platform "${PLATFORM}" "${IMAGE_TAG}" \
+            python3 -c 'import os; print(os.getuid())')"
+          echo "Runtime UID (from inside container): ${runtime_uid}"
+          echo "runtime_uid=${runtime_uid}" >> "${FACTS_FILE}"
+          if [ "${runtime_uid}" != "10001" ]; then
+            echo "ERROR: Runtime UID is ${runtime_uid}, expected 10001"
+            exit 1
+          fi
+
+          # Python 3.13 + OCI SDK + cryptography, including the Object
+          # Storage and Vault/KMS import surfaces scripts/backup_restore.py
+          # uses. Classes are imported only; nothing is instantiated, no
+          # credentials are read and no network call is made.
+          docker run --rm --platform "${PLATFORM}" "${IMAGE_TAG}" \
+            python3 - <<'PY'
+          import platform
+          import sys
+
+          import cryptography
+          import oci
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM  # noqa: F401
+          from oci.auth.signers import InstancePrincipalsSecurityTokenSigner  # noqa: F401
+          from oci.key_management import KmsCryptoClient  # noqa: F401
+          from oci.key_management.models import (
+              DecryptDataDetails,
+              GenerateKeyDetails,
+              KeyShape,
+          )
+          from oci.object_storage import ObjectStorageClient  # noqa: F401
+          from oci.object_storage.transfer.upload_manager import UploadManager  # noqa: F401
+
+          major, minor = sys.version_info[:2]
+          assert (major, minor) == (3, 13), f"expected Python 3.13, got {sys.version}"
+          assert platform.machine() == "aarch64", f"expected aarch64, got {platform.machine()}"
+          print(f"python_version={platform.python_version()}")
+          print(f"oci_version={oci.__version__}")
+          print(f"cryptography_version={cryptography.__version__}")
+          PY
+
+          versions="$(docker run --rm --platform "${PLATFORM}" "${IMAGE_TAG}" \
+            python3 -c 'import platform, cryptography, oci; print(platform.python_version()); print(oci.__version__); print(cryptography.__version__)')"
+          python_version="$(echo "${versions}" | sed -n '1p')"
+          oci_version="$(echo "${versions}" | sed -n '2p')"
+          cryptography_version="$(echo "${versions}" | sed -n '3p')"
+          echo "python_version=${python_version}" >> "${FACTS_FILE}"
+          echo "oci_version=${oci_version}" >> "${FACTS_FILE}"
+          echo "cryptography_version=${cryptography_version}" >> "${FACTS_FILE}"
+          case "${python_version}" in
+            3.13.*) echo "OK: Python ${python_version}" ;;
+            *)
+              echo "ERROR: Python version is ${python_version}, expected 3.13.x"
+              exit 1
+              ;;
+          esac
+
+          # Installed distributions must be self-consistent.
+          docker run --rm --platform "${PLATFORM}" "${IMAGE_TAG}" python -m pip check
+          echo "OK: pip check passed"
+          echo "pip_check=passed" >> "${FACTS_FILE}"
+
+          # PostgreSQL client tools must be major version 16 (PGDG), to match
+          # the postgres:16 server in compose.production.yaml.
+          pg_dump_version="$(docker run --rm --platform "${PLATFORM}" "${IMAGE_TAG}" pg_dump --version)"
+          pg_restore_version="$(docker run --rm --platform "${PLATFORM}" "${IMAGE_TAG}" pg_restore --version)"
+          echo "pg_dump: ${pg_dump_version}"
+          echo "pg_restore: ${pg_restore_version}"
+          echo "pg_dump_version=${pg_dump_version}" >> "${FACTS_FILE}"
+          echo "pg_restore_version=${pg_restore_version}" >> "${FACTS_FILE}"
+          pg_dump_major="$(echo "${pg_dump_version}" | awk '{print $3}' | cut -d. -f1)"
+          pg_restore_major="$(echo "${pg_restore_version}" | awk '{print $3}' | cut -d. -f1)"
+          if [ "${pg_dump_major}" != "16" ]; then
+            echo "ERROR: pg_dump major version is ${pg_dump_major}, expected 16 (${pg_dump_version})"
+            exit 1
+          fi
+          if [ "${pg_restore_major}" != "16" ]; then
+            echo "ERROR: pg_restore major version is ${pg_restore_major}, expected 16 (${pg_restore_version})"
+            exit 1
+          fi
+          echo "OK: pg_dump and pg_restore are PostgreSQL 16 clients"
+
+          # The backup entrypoint itself must work in the image.
+          docker run --rm --platform "${PLATFORM}" "${IMAGE_TAG}" \
+            python scripts/backup_restore.py --help >/dev/null
+          echo "OK: python scripts/backup_restore.py --help succeeded"
+          echo "backup_help=passed" >> "${FACTS_FILE}"
+
+          echo "smoke_result=passed" >> "${FACTS_FILE}"
+          echo "OK: All in-container smoke tests passed"
+
+      - name: Write job summary
+        if: always()
+        run: |
+          set -uo pipefail
+          FACTS_FILE="${RUNNER_TEMP:-/tmp}/arm64-backup-facts.env"
+          fact() {
+            local value
+            value="$(grep "^$1=" "${FACTS_FILE}" 2>/dev/null | tail -n1 | cut -d= -f2- || true)"
+            if [ -z "${value}" ]; then value="$2"; fi
+            printf '%s' "${value}"
+          }
+          MISSING="not-collected"
+          {
+            echo "## OpsPilot ARM64 Backup Image - native validation"
+            echo ""
+            echo "| Field | Value |"
+            echo "|---|---|"
+            echo "| Runner architecture (uname -m) | $(fact runner_arch "${MISSING}") |"
+            echo "| Docker daemon architecture | $(fact docker_arch "${MISSING}") |"
+            echo "| Emulation | $(fact emulation "${MISSING}") |"
+            echo "| BuildKit platforms | $(fact buildkit_platforms "${MISSING}") |"
+            echo "| Image | ${IMAGE_TAG} (built locally, never pushed) |"
+            echo "| Image OS | $(fact image_os "${MISSING}") |"
+            echo "| Image architecture | $(fact image_arch "${MISSING}") |"
+            echo "| Container architecture (uname -m) | $(fact container_arch "${MISSING}") |"
+            echo "| Python version | $(fact python_version "${MISSING}") |"
+            echo "| OCI SDK version | $(fact oci_version "${MISSING}") |"
+            echo "| cryptography version | $(fact cryptography_version "${MISSING}") |"
+            echo "| pg_dump --version | $(fact pg_dump_version "${MISSING}") |"
+            echo "| pg_restore --version | $(fact pg_restore_version "${MISSING}") |"
+            echo "| Runtime UID | $(fact runtime_uid "${MISSING}") |"
+            echo "| Image user (config) | $(fact image_user "${MISSING}") |"
+            echo "| Image size | $(fact image_size "${MISSING}") ($(fact image_size_bytes "${MISSING}") bytes) |"
+            echo "| Build result | $(fact build_result failed) |"
+            echo "| pip check | $(fact pip_check not-run) |"
+            echo "| backup_restore.py --help | $(fact backup_help not-run) |"
+            echo "| Smoke-test result | $(fact smoke_result failed) |"
+            echo ""
+            echo "Built from backend/Dockerfile.backup on ubuntu-24.04-arm with --platform linux/arm64."
+            echo "No image was published; no OCI, Vault/KMS or production credentials were used."
+          } >> "${GITHUB_STEP_SUMMARY}"
+          echo "Wrote job summary to GITHUB_STEP_SUMMARY"
