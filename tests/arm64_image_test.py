@@ -16,6 +16,7 @@ from pathlib import Path
 
 import chromadb
 import numpy as np
+import pytest
 from chromadb.config import Settings
 
 
@@ -424,6 +425,10 @@ def _wait_for_http(url: str, timeout: float = 120.0) -> bytes:
     raise RuntimeError(f"service not ready at {url}: {last_exc}")
 
 
+@pytest.mark.skipif(
+    "KEYCLOAK_URL" not in os.environ,
+    reason="Keycloak service is only started by the ARM64 rehearsal",
+)
 def test_keycloak_oidc_endpoints():
     """Verify Keycloak OIDC discovery and JWKS endpoints."""
     base_url = os.environ.get("KEYCLOAK_URL", "http://127.0.0.1:8080").rstrip("/")
@@ -459,6 +464,10 @@ def _postgres_handshake(host: str, port: int, timeout: float = 10.0) -> None:
             raise RuntimeError(f"unexpected PostgreSQL response: {data!r}")
 
 
+@pytest.mark.skipif(
+    "PGHOST" not in os.environ,
+    reason="PostgreSQL service is only started by the ARM64 rehearsal",
+)
 def test_postgresql_startup():
     """Verify PostgreSQL 16 is reachable and accepts connections on ARM64."""
     host = os.environ.get("PGHOST", "127.0.0.1")
@@ -477,6 +486,10 @@ def test_postgresql_startup():
     raise RuntimeError(f"PostgreSQL not ready at {host}:{port}: {last_exc}")
 
 
+@pytest.mark.skipif(
+    "CADDY_URL" not in os.environ,
+    reason="Caddy service is only started by the ARM64 rehearsal",
+)
 def test_caddy_arm64():
     """Verify Caddy is reachable and serves traffic on ARM64."""
     url = os.environ.get("CADDY_URL", "http://127.0.0.1:8081").rstrip("/")
