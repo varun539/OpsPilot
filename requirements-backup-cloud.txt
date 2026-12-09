@@ -1,0 +1,74 @@
+# Dependencies for the dedicated backup runtime (Phase 29M.2.3.4.1/29M.2.3.4.2).
+#
+# Installed in backend/Dockerfile.backup, which the `backup` Compose service
+# (profile `backup`) builds. They are deliberately NOT installed in the public
+# API image (backend/Dockerfile -> requirements.txt): the API never uploads to
+# Object Storage or unwraps Vault keys.
+#
+# Local backup, verify, restore, retention planning and status reporting work
+# without these packages. The OCI adapter imports the SDK lazily and fails
+# closed when it is missing, so an off-site upload can never silently
+# "succeed" without the SDK.
+#
+# ---------------------------------------------------------------------------
+# Exact pins (Phase 29M.2.3.4.2)
+# ---------------------------------------------------------------------------
+# Every entry below is an exact `==` pin. Earlier revisions used ranges
+# (`oci>=2.125.0,<3`, `cryptography>=42.0,<51.0`), which let two builds of the
+# same Dockerfile install different code. The OCI SDK pulls a wide, mostly
+# unbounded transitive set, so pinning only the two direct dependencies would
+# not have been reproducible either.
+#
+# The set was resolved and then re-installed from a clean Python 3.13 venv with
+# `pip install --only-binary=:all:` (no sdist builds), and verified with
+# `pip check` plus the runtime imports the backup script performs. Resolved
+# versions: oci 2.194.0, cryptography 50.0.2.
+#
+# No `--hash` lines on purpose: the backup image is built for both amd64 and
+# arm64, whose wheels differ, and the runtime hashes would have to be
+# regenerated per architecture. Reproducibility comes from the exact pins and
+# from installing wheels only.
+#
+# To bump a version: change it here, re-resolve the transitive set in a clean
+# Python 3.13 venv, then rebuild backend/Dockerfile.backup (its build-time
+# import check fails if the runtime cannot import the SDK).
+
+# --- Direct dependencies ---------------------------------------------------
+# cryptography provides AES-256-GCM for the mandatory encryption stage. The
+# 50.0.2 pin is the version validated under Python 3.13 and is inside the OCI
+# SDK's `cryptography<51.0.0` bound, which is why the transitive pin below
+# cannot drift upward on its own.
+cryptography==50.0.2
+
+# OCI Python SDK: Object Storage (versioned listing, exact-version deletion)
+# and Vault/KMS (data-encryption-key generation and unwrapping).
+# Pure-Python wheel (py3-none-any); upstream classifiers cover 3.6 .. 3.13.
+oci==2.194.0
+
+# --- Transitive dependencies (resolved closure, do not bump independently) --
+# All of these are unconditional `Requires-Dist` entries of oci 2.194.0
+# (`python_version >= "3.10"` branch) or of their own dependencies; none come
+# from an extra. They are pinned so the closure is fixed, not because the
+# backup script imports them directly.
+aiohappyeyeballs==2.7.1        # aiohttp
+aiohttp==3.14.5                # oci (async client)
+aiosignal==1.4.0               # aiohttp
+asn1crypto==1.5.1              # python-pkcs11
+attrs==26.1.0                  # aiohttp
+certifi==2026.11.20            # oci, requests-style TLS roots
+cffi==2.1.1                    # cryptography
+circuitbreaker==2.2.0          # oci (retry breaker)
+crc32c==2.8                    # oci (Object Storage checksums)
+frozenlist==1.8.0              # aiohttp
+idna==3.21                     # aiohttp, yarl
+multidict==7.2.1               # aiohttp, yarl
+propcache==0.5.4               # aiohttp, yarl
+pyOpenSSL==26.5.1              # oci
+pycparser==3.12                # cffi
+PyJWT==2.15.1                  # oci (instance/OKE auth)
+python-dateutil==2.9.0.post0   # oci
+python-pkcs11==0.9.4           # oci (HSM sessions)
+pytz==2026.6                   # oci
+six==1.17.0                    # python-dateutil
+urllib3==2.8.0                 # oci
+yarl==1.25.1                   # aiohttp

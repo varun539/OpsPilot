@@ -1,0 +1,56 @@
+[Unit]
+# Local retention PLANNING only. This unit is deliberately dry-run: it never
+# deletes a generation. Destructive retention is a separate manual command with
+# its own explicit gates (see docs/backup-operations.md).
+Description=OpsPilot local backup retention plan (dry-run)
+Documentation=file:/opt/opspilot/docs/backup-operations.md
+Wants=network-online.target docker.service
+After=network-online.target docker.service
+ConditionPathExists=/opt/opspilot/scripts/compose-backup.sh
+# Never run at the same time as a backup: both take the same host lock, and a
+# retention pass on a half-written generation is exactly what must not happen.
+After=opspilot-backup.service
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+WorkingDirectory=/opt/opspilot
+EnvironmentFile=-/etc/opspilot/backup.env
+Environment=OPSPILOT_BACKUP_STATE_DIR=/var/lib/opspilot-backup
+StateDirectory=opspilot-backup
+StateDirectoryMode=0700
+UMask=0077
+# Dry-run plan. Local only: it reads manifests and receipts inside the
+# opspilot-backups volume and performs no network access.
+# NOTE: the version-aware REMOTE retention plan is intentionally NOT scheduled
+# here. `compose-backup.sh plan-remote-retention` contacts Object Storage and
+# has not been validated against a real bucket yet, so it stays a manual
+# command.
+ExecStart=/opt/opspilot/scripts/compose-backup.sh plan-retention
+TimeoutStartSec=600
+TimeoutStopSec=60
+Restart=no
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=opspilot-backup-retention
+
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+LockPersonality=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+ReadWritePaths=/var/lib/opspilot-backup
+
+[Install]
+WantedBy=multi-user.target

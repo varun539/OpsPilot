@@ -5,9 +5,14 @@
  * normalizes FastAPI error envelopes, and never logs tokens.
  */
 
-export const API_BASE_URL = (
-  process.env.NEXT_PUBLIC_OPSPILOT_API_URL ?? "http://127.0.0.1:8000"
-).replace(/\/+$/, "");
+// No localhost fallback. NEXT_PUBLIC_* values are compiled in at build time,
+// so a missing URL must fail visibly (the app renders the configuration
+// screen) instead of silently shipping requests to the user's own machine.
+// When the variable is absent this is an empty string and requests are
+// relative to the frontend origin, which cannot reach a local backend.
+export const API_BASE_URL = (process.env.NEXT_PUBLIC_OPSPILOT_API_URL ?? "")
+  .trim()
+  .replace(/\/+$/, "");
 
 export class ApiError extends Error {
   readonly status: number;

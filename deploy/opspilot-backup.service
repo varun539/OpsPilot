@@ -1,0 +1,69 @@
+[Unit]
+# Daily off-site backup. Runs the host orchestrator, which drives the one-shot
+# `backup` Compose service. This unit never touches volume paths directly:
+# the data only exists inside containers (see docs/backup-operations.md).
+Description=OpsPilot off-site backup (Compose orchestration)
+Documentation=file:/opt/opspilot/docs/backup-operations.md
+Documentation=file:/opt/opspilot/docs/oci-offsite-storage.md
+Wants=network-online.target docker.service
+After=network-online.target docker.service
+ConditionPathExists=/opt/opspilot/scripts/compose-backup.sh
+# A failed run activates the alert check, which re-reads the persisted status
+# record and reports staleness and stage failures through journald.
+OnFailure=opspilot-backup-alert.service
+
+[Service]
+Type=oneshot
+# SECURITY CONSEQUENCE: this service controls the Docker daemon, which is
+# equivalent to root on the host. That is why it runs as root *and* is
+# hardened here, instead of adding an application user to the docker group.
+# Do not "fix" this by granting an unprivileged user docker access.
+User=root
+Group=root
+WorkingDirectory=/opt/opspilot
+# Optional operator overrides (non-secret only). Secrets belong in the
+# container env file deploy/.env.backup, never in a unit or this file.
+EnvironmentFile=-/etc/opspilot/backup.env
+Environment=OPSPILOT_BACKUP_STATE_DIR=/var/lib/opspilot-backup
+Environment=OPSPILOT_OCI_BACKUP_PREFIX=opspilot-backups
+# Host single-run guard, stage logs and the failure-reason record live here.
+StateDirectory=opspilot-backup
+StateDirectoryMode=0700
+# Restrictive default for anything the script or the CLI creates on the host.
+UMask=0077
+ExecStart=/opt/opspilot/scripts/compose-backup.sh backup
+# 30 minute hard bound for the whole pipeline (capture + verify + encrypt +
+# upload + read-back + restart). The script also rejects a second concurrent
+# run through its flock guard instead of queueing.
+TimeoutStartSec=1800
+TimeoutStopSec=180
+KillMode=mixed
+Restart=no
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=opspilot-backup
+
+# --- hardening -----------------------------------------------------------
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectClock=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+LockPersonality=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+# Only the state directory is host-writable. There is deliberately NO
+# ReadWritePaths entry for /var/lib/opspilot/...: those are container paths and
+# the host cannot access them.
+ReadWritePaths=/var/lib/opspilot-backup
+
+[Install]
+WantedBy=multi-user.target

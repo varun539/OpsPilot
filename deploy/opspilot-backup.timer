@@ -1,0 +1,23 @@
+[Unit]
+Description=OpsPilot daily off-site backup timer (02:00 UTC)
+
+[Timer]
+# Schedule: one complete off-site backup per day, 02:00 UTC.
+# The timezone is explicit ("UTC"). systemd calendar events are NOT affected by
+# the host timezone when a zone suffix is present, so this schedule does not
+# drift with the host clock configuration. Change the suffix deliberately if a
+# different local window is required.
+# Configurable: edit this unit (or use a drop-in in
+# /etc/systemd/system/opspilot-backup.timer.d/) and run:
+#   systemctl daemon-reload && systemctl restart opspilot-backup.timer
+OnCalendar=*-*-* 02:00:00 UTC
+# Catch up once after downtime instead of skipping the day entirely.
+Persistent=true
+# Spread the load against Object Storage / Vault without breaking the daily
+# cadence.
+RandomizedDelaySec=300
+AccuracySec=1min
+Unit=opspilot-backup.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,55 @@
+[Unit]
+# Failure handler and freshness watchdog.
+#
+# It re-reads the sanitized status record and exits non-zero when any warning or
+# critical alert is active (failed stage, stale verified off-site generation,
+# missed schedule, backend restart failure, low disk). journald is the minimum
+# reliable notification channel: a failed unit is visible in
+#   systemctl --failed
+#   journalctl -u opspilot-backup-alert.service -n 100
+# No external notifier is configured, so no webhook/SMTP credential exists in
+# this deployment.
+Description=OpsPilot backup status and freshness alert check
+Documentation=file:/opt/opspilot/docs/backup-operations.md
+Wants=network-online.target docker.service
+After=network-online.target docker.service
+ConditionPathExists=/opt/opspilot/scripts/compose-backup.sh
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+WorkingDirectory=/opt/opspilot
+EnvironmentFile=-/etc/opspilot/backup.env
+Environment=OPSPILOT_BACKUP_STATE_DIR=/var/lib/opspilot-backup
+Environment=OPSPILOT_BACKUP_FRESHNESS_HOURS=26
+StateDirectory=opspilot-backup
+StateDirectoryMode=0700
+UMask=0077
+ExecStart=/opt/opspilot/scripts/compose-backup.sh status
+TimeoutStartSec=300
+TimeoutStopSec=30
+Restart=no
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=opspilot-backup-alert
+
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+LockPersonality=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+ReadWritePaths=/var/lib/opspilot-backup
+
+[Install]
+WantedBy=multi-user.target

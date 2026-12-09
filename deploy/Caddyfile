@@ -1,0 +1,156 @@
+# OpsPilot production reverse proxy.
+#
+# Three listeners, two of them edge-visible:
+#
+#   {$OPSPILOT_API_HOST}:443        -> backend:8000            (public API)
+#   {$OPSPILOT_AUTH_HOST}:443       -> keycloak:8080           (public OIDC only)
+#   {$OPSPILOT_AUTH_ADMIN_HOST}:8444 -> keycloak:8080          (full admin surface)
+#
+# The Next.js frontend is hosted separately on Netlify and never reaches this
+# host.
+#
+# Hostnames come from the environment so the same file works for any domain:
+#   OPSPILOT_API_HOST        e.g. api.example.com
+#   OPSPILOT_AUTH_HOST       e.g. auth.example.com
+#   OPSPILOT_AUTH_ADMIN_HOST e.g. admin-auth.example.com
+#   OPSPILOT_ACME_EMAIL      ACME account contact (certificate expiry notices)
+#
+# ---------------------------------------------------------------------------
+# Administration access model
+# ---------------------------------------------------------------------------
+# The Keycloak administration console and the administration REST API are NOT
+# on the public authentication hostname at all. They live on a dedicated
+# listener (container port 8444) that compose.production.yaml publishes only as
+# 127.0.0.1:8444:8444, and administrators reach it through an SSH tunnel.
+#
+# Consequences, by design:
+#   * No public route serves /admin, /admin/*, /realms/master,
+#     /realms/master/*, /resources/master or /resources/master/*. The public
+#     listener denies them unconditionally - there is no source-IP exception
+#     anywhere in this file.
+#   * Docker port publishing rewrites the source address, so `remote_ip` can
+#     never be the boundary: a tunneled connection arrives with the bridge
+#     gateway as its peer. The boundary is the published bind address
+#     (127.0.0.1) plus the separate listener, not a matcher.
+#   * The public listener is a default-deny allowlist: only the OIDC surface of
+#     the `opspilot` realm is proxied, and everything else is answered here
+#     rather than forwarded, so a path this file does not name cannot reach
+#     Keycloak.
+#   * Keycloak's management interface is never published and never proxied by
+#     either listener.
+#
+# See docs/deployment.md "Keycloak administration access" for the operator
+# procedure (tunnel command, local hostname resolution, certificate trust).
+#
+# Status note: this file is a reviewed production template. It is validated by
+# `caddy validate` and by the routing tests in
+# tests/test_keycloak_admin_surface.py against a mock upstream, but it has not
+# been exercised against a real Keycloak on the target host. See the residual
+# risks listed in docs/deployment.md.
+{
+	email {$OPSPILOT_ACME_EMAIL}
+}
+
+{$OPSPILOT_API_HOST} {
+	encode zstd gzip
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "no-referrer"
+		-Server
+	}
+	reverse_proxy backend:8000
+}
+
+{$OPSPILOT_AUTH_HOST} {
+	# The public contract is the OIDC surface of the application realm and the
+	# assets its login page needs. Everything else Keycloak serves - the root
+	# welcome page, the administration REST API, the administration console and
+	# the master realm - is not exposed publicly.
+	#
+	# Why a `route` block: the order below is the security boundary. The deny
+	# rule for the administration surface must run before the OIDC allowlist,
+	# and terminal handlers must not be reordered by the Caddyfile adapter.
+	#
+	# Why no `remote_ip` anywhere: the host publishes 80/443 through Docker's
+	# NAT, so the peer address Caddy observes is the bridge gateway, not the
+	# client. Any loopback allowlist here would either match nothing or (worse)
+	# be mistaken for an access control. The public listener therefore has no
+	# administration exception at all; the private listener below is the only
+	# administration path.
+	route {
+		header {
+			Strict-Transport-Security "max-age=31536000; includeSubDomains"
+			X-Content-Type-Options "nosniff"
+			Referrer-Policy "no-referrer"
+			-Server
+		}
+		encode zstd gzip
+
+		# --- Administration surface: denied ------------------------------
+		# Namespaced administration endpoints, the master realm (whose OIDC
+		# endpoints broker console login) and the legacy /resources/master
+		# asset prefix. Path matching in Caddy is performed on the decoded,
+		# dot-segment-cleaned, slash-merged path, so /admin/../admin,
+		# /%61dmin, /admin%2frealms and //admin/realms all normalize to a
+		# denied path before this matcher is evaluated.
+		@adminPaths path /admin /admin/* /realms/master /realms/master/* /resources/master /resources/master/*
+		respond @adminPaths "Not Found" 404
+
+		# --- Public OIDC surface: allowlist ------------------------------
+		# /realms/<realm>/*   discovery, authorize, token, jwks, login,
+		#                     login-actions, logout, account console
+		# /.well-known/*      discovery aliases
+		# /resources/*        login theme assets (5-character resource
+		#                     version prefix, e.g. /resources/3pd0g/login/...)
+		# /robots.txt         crawler policy
+		#
+		# Nothing else is forwarded: anything not named here falls through to
+		# the terminal 404 below instead of reaching Keycloak.
+		@oidcSurface path /realms/* /.well-known/* /resources/* /robots.txt
+		reverse_proxy @oidcSurface keycloak:8080
+
+		# Default deny. The root welcome page, /admin*, /realms/master*,
+		# /resources/master* and any future Keycloak path are answered here.
+		respond "Not Found" 404
+	}
+}
+
+{$OPSPILOT_AUTH_ADMIN_HOST}:8444 {
+	# Private administration listener.
+	#
+	# Reachability is controlled entirely by the Compose port mapping
+	# `127.0.0.1:8444:8444` (see compose.production.yaml) plus the SSH tunnel
+	# described in docs/deployment.md. This listener is never published on a
+	# public interface, so no public client can complete a connection to it.
+	#
+	# Why `tls internal`: automatic ACME cannot succeed for this address -
+	# HTTP-01 needs a public :80 route for the host and TLS-ALPN needs :443,
+	# and publishing either would defeat the point of the private listener.
+	# Caddy therefore issues from its own local CA and the administrator
+	# trusts that CA (or pins the certificate) on the workstation; see the
+	# certificate section in docs/deployment.md. The certificate is only ever
+	# presented over a tunneled connection.
+	tls internal
+
+	encode zstd gzip
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "no-referrer"
+		-Server
+	}
+
+	# The whole Keycloak surface is proxied here because the console needs all
+	# of it: /admin/master/console/* and the /admin/realms/* REST API it calls,
+	# the /realms/master/* login flow it redirects into, /resources/* assets,
+	# and the realm OIDC endpoints it uses for its own session. Caddy only
+	# proxies requests whose Host matches this site address; a request with any
+	# other Host on this port matches no route, gets Caddy's empty default
+	# response, and never reaches Keycloak.
+	#
+	# Forwarded headers (X-Forwarded-For/Proto/Host) are set by default, which
+	# KC_PROXY_HEADERS=xforwarded expects so Keycloak can build admin URLs on
+	# https://<admin host>:8444.
+	reverse_proxy keycloak:8080
+}
