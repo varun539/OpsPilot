@@ -1,0 +1,1327 @@
+name: Publish to OCIR
+
+# Phase 29M.3.3.3.1 — immutable ARM64 image delivery to Oracle Cloud
+# Infrastructure Container Registry (OCIR).
+#
+# Safety contract (do not weaken):
+#   * Triggered ONLY by workflow_dispatch. There is deliberately no push,
+#     pull_request, schedule or tag trigger: push-to-main and PRs validate
+#     in the existing CI / ARM64 rehearsal workflows and can never publish.
+#   * Publishing requires an explicit `publish` input set to true AND a
+#     dispatch against `main` at its current tip. The default (false) is a
+#     full local validation run that publishes nothing.
+#   * Images are tagged `sha-<full-git-sha>` only. `latest` is never
+#     published and an existing commit tag is never overwritten.
+#   * The authoritative deployment reference is `repository@sha256:<digest>`
+#     from the release manifest artifact produced by a successful run.
+#
+# Configuration (repository variables / secrets; see docs/ocir-publishing.md):
+#   variables.OCIR_REGISTRY   e.g. ocir.<region-id>.oci.oraclecloud.com
+#                              or <region-key>.ocir.io
+#   variables.OCIR_NAMESPACE  tenancy Object Storage namespace
+#   secrets.OCIR_USERNAME     <tenancy-namespace>/<oci-username>
+#   secrets.OCIR_AUTH_TOKEN   OCI auth token (never printed or logged)
+#
+# The publish path fails closed when any of these is missing. The
+# non-publishing validation path needs no registry configuration at all.
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Publish immutable images to OCIR (only honoured on main)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# Serialize publishing: at most one OCIR publish workflow at a time for this
+# repository, and a queued run is never cancelled by a newer dispatch.
+concurrency:
+  group: publish-ocir
+  cancel-in-progress: false
+
+jobs:
+  publish-ocir:
+    name: Build, validate and (optionally) publish ARM64 images to OCIR
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+
+    env:
+      PLATFORM: linux/arm64
+      BACKEND_LOCAL_TAG: opspilot-backend:ocir-pipeline
+      BACKUP_LOCAL_TAG: opspilot-backup:ocir-pipeline
+      # NOTE: OCIR_USERNAME and OCIR_AUTH_TOKEN are deliberately NOT set at
+      # job level. Each is injected only into the single step that needs it
+      # (the login/preflight step for the username, the login step for the
+      # token), so no unrelated step inherits credential values and nothing
+      # can echo them into logs, artifacts or the step summary.
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Resolve publication decision (fail closed)
+        id: resolve
+        env:
+          REQUESTED_PUBLISH: ${{ inputs.publish }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          echo "Event: ${EVENT_NAME}; ref: ${REF_TYPE}/${REF_NAME}; sha: ${SHA}"
+          echo "Requested publish: ${REQUESTED_PUBLISH}"
+
+          commit_tag="sha-${SHA}"
+          {
+            echo "commit_sha=${SHA}"
+            echo "commit_tag=${commit_tag}"
+          } >> "${GITHUB_OUTPUT}"
+
+          # Anything other than an explicit workflow_dispatch with
+          # publish=true against main is a validation-only run.
+          if [ "${EVENT_NAME}" != "workflow_dispatch" ] || [ "${REQUESTED_PUBLISH}" != "true" ]; then
+            echo "publish=false" >> "${GITHUB_OUTPUT}"
+            echo "mode=validate-only" >> "${GITHUB_OUTPUT}"
+            echo "Validation-only run: nothing will be published. Dispatch manually against main with publish=true to publish."
+            exit 0
+          fi
+
+          if [ "${REF_TYPE}" != "branch" ] || [ "${REF_NAME}" != "main" ]; then
+            echo "ERROR: publishing is only permitted from the main branch (dispatched from ${REF_TYPE}/${REF_NAME})."
+            exit 1
+          fi
+
+          # The dispatched commit must be the current tip of origin/main, so a
+          # stale queued dispatch cannot publish superseded code.
+          git fetch --no-tags origin main
+          main_tip="$(git rev-parse origin/main)"
+          if [ "${SHA}" != "${main_tip}" ]; then
+            echo "ERROR: dispatched commit ${SHA} is not the current tip of main (${main_tip}). Re-dispatch from main."
+            exit 1
+          fi
+
+          echo "publish=true" >> "${GITHUB_OUTPUT}"
+          echo "mode=publish" >> "${GITHUB_OUTPUT}"
+          echo "Publish approved: workflow_dispatch against main tip with publish=true."
+
+      - name: Prove native ARM64 runner, Docker daemon and BuildKit
+        run: |
+          set -euo pipefail
+          FACTS_FILE="${RUNNER_TEMP:-/tmp}/ocir-pipeline-facts.env"
+          : > "${FACTS_FILE}"
+
+          runner_arch="$(uname -m)"
+          echo "Runner architecture (uname -m): ${runner_arch}"
+          echo "runner_arch=${runner_arch}" >> "${FACTS_FILE}"
+          if [ "${runner_arch}" != "aarch64" ]; then
+            echo "ERROR: runner is not native ARM64 (uname -m = ${runner_arch})"
+            exit 1
+          fi
+
+          docker_arch="$(docker info --format '{{.Architecture}}')"
+          echo "Docker daemon architecture: ${docker_arch}"
+          echo "docker_arch=${docker_arch}" >> "${FACTS_FILE}"
+          case "${docker_arch}" in
+            aarch64|arm64) ;;
+            *) echo "ERROR: Docker daemon is not ARM64 (got ${docker_arch})"; exit 1 ;;
+          esac
+
+          if ls /proc/sys/fs/binfmt_misc/ 2>/dev/null | grep -qi qemu; then
+            echo "ERROR: QEMU binfmt emulation detected; this build would not be native ARM64"
+            exit 1
+          fi
+          echo "emulation=none" >> "${FACTS_FILE}"
+
+          docker buildx inspect --bootstrap >/dev/null
+          builder_inspect="$(docker buildx inspect)"
+          echo "${builder_inspect}"
+          if ! echo "${builder_inspect}" | grep -q "linux/arm64"; then
+            echo "ERROR: BuildKit builder does not advertise linux/arm64"
+            exit 1
+          fi
+          if echo "${builder_inspect}" | grep -qi qemu; then
+            echo "ERROR: BuildKit builder references QEMU emulation"
+            exit 1
+          fi
+          echo "buildkit_platforms=linux/arm64" >> "${FACTS_FILE}"
+          echo "OK: native ARM64 runner, Docker daemon and BuildKit confirmed"
+
+      - name: Validate OCIR publishing configuration (publish runs only)
+        if: steps.resolve.outputs.publish == 'true'
+        id: ocir-config
+        env:
+          OCIR_REGISTRY: ${{ vars.OCIR_REGISTRY }}
+          OCIR_NAMESPACE: ${{ vars.OCIR_NAMESPACE }}
+          # Presence booleans only: the secret values themselves are not
+          # exposed to this step at all.
+          OCIR_USERNAME_PRESENT: ${{ secrets.OCIR_USERNAME != '' }}
+          OCIR_AUTH_TOKEN_PRESENT: ${{ secrets.OCIR_AUTH_TOKEN != '' }}
+        run: |
+          set -euo pipefail
+          missing=0
+          for name in OCIR_REGISTRY OCIR_NAMESPACE OCIR_USERNAME_PRESENT OCIR_AUTH_TOKEN_PRESENT; do
+            value="${!name:-}"
+            if [ -z "${value}" ] || [ "${value}" = "false" ]; then
+              echo "ERROR: required ${name} is not configured (repository variable/secret). Publishing fails closed."
+              missing=1
+            fi
+          done
+          if [ "${missing}" -ne 0 ]; then
+            exit 1
+          fi
+          case "${OCIR_REGISTRY}" in
+            */*|*@*|*:*)
+              echo "ERROR: OCIR_REGISTRY must be a bare registry host (no path, digest or port), e.g. ocir.<region-id>.oci.oraclecloud.com"
+              exit 1
+              ;;
+          esac
+          case "${OCIR_REGISTRY}" in
+            *.ocir.io|*.oci.oraclecloud.com) ;;
+            *)
+              echo "ERROR: OCIR_REGISTRY does not look like an OCIR regional endpoint (*.ocir.io or *.oci.oraclecloud.com): ${OCIR_REGISTRY}"
+              exit 1
+              ;;
+          esac
+          case "${OCIR_NAMESPACE}" in
+            */*|*@*) echo "ERROR: OCIR_NAMESPACE must be the bare tenancy namespace"; exit 1 ;;
+          esac
+          backend_repo="${OCIR_REGISTRY}/${OCIR_NAMESPACE}/opspilot/backend"
+          backup_repo="${OCIR_REGISTRY}/${OCIR_NAMESPACE}/opspilot/backup"
+          {
+            echo "backend_repo=${backend_repo}"
+            echo "backup_repo=${backup_repo}"
+          } >> "${GITHUB_OUTPUT}"
+          echo "Registry configuration present. Backend repository: ${backend_repo}; backup repository: ${backup_repo}."
+          echo "OK: OCIR publishing configuration validated (secret values not displayed)"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+        with:
+          platforms: linux/arm64
+
+      - name: Build backend and backup images for linux/arm64 (local validation)
+        env:
+          COMMIT_TAG: ${{ steps.resolve.outputs.commit_tag }}
+          COMMIT_SHA: ${{ steps.resolve.outputs.commit_sha }}
+        run: |
+          set -euo pipefail
+          FACTS_FILE="${RUNNER_TEMP:-/tmp}/ocir-pipeline-facts.env"
+
+          # Provenance labels record the exact source revision inside each
+          # image. No `latest` or floating tag is ever applied here.
+          common_labels=(
+            --label "org.opencontainers.image.revision=${COMMIT_SHA}"
+            --label "org.opencontainers.image.source=https://github.com/varun539/OpsPilot"
+            --label "org.opencontainers.image.title=OpsPilot"
+          )
+
+          echo "Building backend image for ${PLATFORM}..."
+          docker buildx build \
+            --platform "${PLATFORM}" \
+            --file backend/Dockerfile \
+            --tag "${BACKEND_LOCAL_TAG}" \
+            --load \
+            "${common_labels[@]}" \
+            .
+          echo "build_backend=passed" >> "${FACTS_FILE}"
+
+          echo "Building backup image for ${PLATFORM}..."
+          docker buildx build \
+            --platform "${PLATFORM}" \
+            --file backend/Dockerfile.backup \
+            --tag "${BACKUP_LOCAL_TAG}" \
+            --load \
+            "${common_labels[@]}" \
+            .
+          echo "build_backup=passed" >> "${FACTS_FILE}"
+          echo "OK: both images built natively for linux/arm64 (local tags only, nothing pushed)"
+
+      - name: Validate built image architecture and metadata
+        run: |
+          set -euo pipefail
+          FACTS_FILE="${RUNNER_TEMP:-/tmp}/ocir-pipeline-facts.env"
+          for image_tag in "${BACKEND_LOCAL_TAG}" "${BACKUP_LOCAL_TAG}"; do
+            img_os="$(docker inspect --format '{{.Os}}' "${image_tag}")"
+            img_arch="$(docker inspect --format '{{.Architecture}}' "${image_tag}")"
+            img_size="$(docker inspect --format '{{.Size}}' "${image_tag}")"
+            echo "Image ${image_tag}: os=${img_os} arch=${img_arch} size_bytes=${img_size}"
+            if [ "${img_os}" != "linux" ] || [ "${img_arch}" != "arm64" ]; then
+              echo "ERROR: ${image_tag} is ${img_os}/${img_arch}, expected linux/arm64"
+              exit 1
+            fi
+          done
+          echo "arch_validation=passed" >> "${FACTS_FILE}"
+          echo "OK: both images are linux/arm64"
+
+      - name: Smoke-test backend image (native ARM64)
+        run: |
+          set -euo pipefail
+          FACTS_FILE="${RUNNER_TEMP:-/tmp}/ocir-pipeline-facts.env"
+
+          container_arch="$(docker run --rm --platform "${PLATFORM}" "${BACKEND_LOCAL_TAG}" uname -m)"
+          echo "Container architecture (uname -m): ${container_arch}"
+          if [ "${container_arch}" != "aarch64" ]; then
+            echo "ERROR: backend container did not run natively as aarch64 (got ${container_arch})"
+            exit 1
+          fi
+
+          runtime_uid="$(docker run --rm --platform "${PLATFORM}" "${BACKEND_LOCAL_TAG}" python3 -c 'import os; print(os.getuid())')"
+          echo "Runtime UID (from inside container): ${runtime_uid}"
+          if [ "${runtime_uid}" != "10001" ]; then
+            echo "ERROR: runtime UID is ${runtime_uid}, expected 10001"
+            exit 1
+          fi
+
+          # Start the published-candidate image exactly as production does
+          # (single Uvicorn worker via the image CMD/default env), but with
+          # throwaway database paths and no published port beyond loopback.
+          # OPSPILOT_AUTH_MODE=development is the documented local-smoke mode:
+          # no issuer, audience or JWKS is configured, so the run proves the
+          # image boots and serves /health without any identity provider.
+          # It never reconfigures the production image defaults.
+          smoke_name="opspilot-backend-smoke"
+          smoke_tmp="$(mktemp -d)"
+          chmod 777 "${smoke_tmp}"
+          cleanup() { docker rm -f "${smoke_name}" >/dev/null 2>&1 || true; }
+          trap cleanup EXIT
+          docker run -d --name "${smoke_name}" \
+            --platform "${PLATFORM}" \
+            -p 127.0.0.1:18000:8000 \
+            -e OPSPILOT_AUTH_MODE=development \
+            -e OPSPILOT_HOST=127.0.0.1 \
+            -e OPSPILOT_APP_DB=/tmp/smoke-app.sqlite \
+            -e OPSPILOT_CHECKPOINT_DB=/tmp/smoke-checkpoints.sqlite \
+            -e OPSPILOT_CHROMA_DIR=/tmp/smoke-chroma \
+            "${BACKEND_LOCAL_TAG}" >/dev/null
+
+          healthy=""
+          for _ in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:18000/health >/dev/null 2>&1; then
+              healthy=1
+              break
+            fi
+            sleep 2
+          done
+          if [ -z "${healthy}" ]; then
+            echo "ERROR: backend /health did not respond within 120s"
+            docker logs "${smoke_name}" 2>&1 | tail -n 100 || true
+            exit 1
+          fi
+          echo "backend_health=passed" >> "${FACTS_FILE}"
+          echo "OK: backend image boots natively and serves /health"
+
+      - name: Smoke-test backup image (native ARM64)
+        run: |
+          set -euo pipefail
+          FACTS_FILE="${RUNNER_TEMP:-/tmp}/ocir-pipeline-facts.env"
+
+          container_arch="$(docker run --rm --platform "${PLATFORM}" "${BACKUP_LOCAL_TAG}" uname -m)"
+          echo "Container architecture (uname -m): ${container_arch}"
+          if [ "${container_arch}" != "aarch64" ]; then
+            echo "ERROR: backup container did not run natively as aarch64 (got ${container_arch})"
+            exit 1
+          fi
+
+          runtime_uid="$(docker run --rm --platform "${PLATFORM}" "${BACKUP_LOCAL_TAG}" python3 -c 'import os; print(os.getuid())')"
+          echo "Runtime UID (from inside container): ${runtime_uid}"
+          if [ "${runtime_uid}" != "10001" ]; then
+            echo "ERROR: runtime UID is ${runtime_uid}, expected 10001"
+            exit 1
+          fi
+
+          # `-i` is required: without an attached stdin the heredoc is not
+          # fed into the container, python3 would read EOF and the step could
+          # pass while executing nothing. Any ImportError or AssertionError
+          # makes python3 exit non-zero and fails this step.
+          docker run --rm -i --platform "${PLATFORM}" "${BACKUP_LOCAL_TAG}" \
+            python3 - <<'PY'
+          import platform
+          import sys
+
+          import cryptography
+          import oci
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          from oci.auth.signers import InstancePrincipalsSecurityTokenSigner
+          from oci.key_management import KmsCryptoClient
+          from oci.object_storage import ObjectStorageClient
+          from oci.object_storage.transfer.upload_manager import UploadManager
+
+          major, minor = sys.version_info[:2]
+          assert (major, minor) == (3, 13), f"expected Python 3.13, got {sys.version}"
+          print(f"OK: python_version={platform.python_version()}")
+
+          machine = platform.machine()
+          assert machine == "aarch64", f"expected aarch64, got {machine}"
+          print(f"OK: arm64_runtime_arch={machine}")
+
+          assert AESGCM is not None
+          print(f"OK: cryptography={cryptography.__version__} with AESGCM")
+
+          assert oci.__version__
+          print(f"OK: oci_sdk={oci.__version__}")
+
+          assert ObjectStorageClient is not None
+          assert UploadManager is not None
+          print("OK: ObjectStorageClient and UploadManager")
+
+          assert KmsCryptoClient is not None
+          print("OK: KmsCryptoClient")
+
+          assert InstancePrincipalsSecurityTokenSigner is not None
+          print("OK: InstancePrincipalsSecurityTokenSigner")
+          PY
+          docker run --rm --platform "${PLATFORM}" "${BACKUP_LOCAL_TAG}" python -m pip check
+          pg_dump_version="$(docker run --rm --platform "${PLATFORM}" "${BACKUP_LOCAL_TAG}" pg_dump --version)"
+          pg_restore_version="$(docker run --rm --platform "${PLATFORM}" "${BACKUP_LOCAL_TAG}" pg_restore --version)"
+          echo "pg_dump: ${pg_dump_version}"
+          echo "pg_restore: ${pg_restore_version}"
+          if [ "$(echo "${pg_dump_version}" | awk '{print $3}' | cut -d. -f1)" != "16" ]; then
+            echo "ERROR: pg_dump is not a PostgreSQL 16 client (${pg_dump_version})"
+            exit 1
+          fi
+          if [ "$(echo "${pg_restore_version}" | awk '{print $3}' | cut -d. -f1)" != "16" ]; then
+            echo "ERROR: pg_restore is not a PostgreSQL 16 client (${pg_restore_version})"
+            exit 1
+          fi
+          docker run --rm --platform "${PLATFORM}" "${BACKUP_LOCAL_TAG}" \
+            python scripts/backup_restore.py --help >/dev/null
+          echo "backup_smoke=passed" >> "${FACTS_FILE}"
+          echo "OK: backup image runtime, OCI SDK imports, pg_dump/pg_restore 16 and --help all passed"
+
+      - name: Log in to OCIR and check for an existing commit tag (publish runs only)
+        if: steps.resolve.outputs.publish == 'true'
+        id: ocir-preflight
+        env:
+          OCIR_REGISTRY: ${{ vars.OCIR_REGISTRY }}
+          OCIR_NAMESPACE: ${{ vars.OCIR_NAMESPACE }}
+          # Credentials are scoped to this step only. --password-stdin keeps
+          # the token out of argv and logs.
+          OCIR_USERNAME: ${{ secrets.OCIR_USERNAME }}
+          OCIR_AUTH_TOKEN: ${{ secrets.OCIR_AUTH_TOKEN }}
+          COMMIT_TAG: ${{ steps.resolve.outputs.commit_tag }}
+          COMMIT_SHA: ${{ steps.resolve.outputs.commit_sha }}
+        run: |
+          set -euo pipefail
+          # --password-stdin: the token is read from stdin and never appears
+          # in argv, logs or files. GitHub masks the secret regardless.
+          printf '%s' "${OCIR_AUTH_TOKEN}" | docker login "${OCIR_REGISTRY}" \
+            --username "${OCIR_USERNAME}" --password-stdin >/dev/null
+          echo "OK: logged in to OCIR (credentials not displayed)"
+
+          backend_repo="${OCIR_REGISTRY}/${OCIR_NAMESPACE}/opspilot/backend"
+          backup_repo="${OCIR_REGISTRY}/${OCIR_NAMESPACE}/opspilot/backup"
+          {
+            echo "backend_repo=${backend_repo}"
+            echo "backup_repo=${backup_repo}"
+          } >> "${GITHUB_OUTPUT}"
+
+          # Refuse unexpected overwrites: if either commit tag already exists
+          # remotely, record its digest and provenance label and stop. A
+          # re-run never silently replaces an immutable publication; the
+          # operator must verify the existing digest (release manifest from
+          # the original run) before deciding anything further.
+          #
+          # The existence check is fail-closed. `docker manifest inspect`
+          # returns non-zero for a missing tag AND for auth failures, network
+          # errors and registry 5xx, so its exit status alone can never be
+          # read as "the tag does not exist". Only a clearly identified
+          # missing-manifest response is treated as absence. A generic 404,
+          # NAME_UNKNOWN (missing repository), auth failure (401/403),
+          # timeout, 5xx or any unrecognised output aborts publishing because
+          # the remote state is unknown — never because the tag is assumed free.
+          tag_state() {
+            local repo="$1"
+            local output=""
+            local status=0
+            local normalized=""
+
+            output="$(docker manifest inspect "${repo}:${COMMIT_TAG}" 2>&1)" || status=$?
+            if [ "${status}" -eq 0 ]; then
+              printf '%s' "existing"
+              return 0
+            fi
+
+            normalized="$(printf '%s' "${output}" | tr '[:upper:]' '[:lower:]')"
+
+            # Authentication/authorisation problems are never "absent".
+            case "${normalized}" in
+              *"401"*|*"403"*|*"unauthorized"*|*"forbidden"*|*"denied"*|*"authentication required"*|*"insufficient_scope"*|*"no basic auth credentials"*|*"invalid username"*)
+                echo "ERROR: OCIR denied the pre-publish manifest check for ${repo}:${COMMIT_TAG}; the tag state is unknown, so publishing is refused." >&2
+                printf '%s\n' "${output}" >&2
+                return 2
+                ;;
+            esac
+
+            # A missing repository (NAME_UNKNOWN) is not a missing tag: the
+            # commit tag may simply be unreachable because the repository
+            # itself does not exist or is invisible to this identity.
+            case "${normalized}" in
+              *"name_unknown"*|*"name unknown"*|*"repository name not known"*|*"repository not known"*|*"unknown repository"*|*"repository does not exist"*|*"repository not found"*)
+                echo "ERROR: OCIR reports the repository itself as unknown for ${repo}; that is not proof that ${COMMIT_TAG} is absent, so publishing is refused." >&2
+                printf '%s\n' "${output}" >&2
+                return 4
+                ;;
+            esac
+
+            # A bare/generic 404 (page not found, 404 Not Found, plain '404')
+            # is ambiguous and never counts as an absent manifest.
+            case "${normalized}" in
+              *"404 page not found"*|*"page not found"*|*"404 not found"*|*"http 404"*|*"status: 404"*|*"status 404"*)
+                echo "ERROR: OCIR returned a generic 404 for ${repo}:${COMMIT_TAG} without a manifest-specific message; the tag state is unknown, so publishing is refused." >&2
+                printf '%s\n' "${output}" >&2
+                return 3
+                ;;
+            esac
+
+            # Only a clearly identified missing-manifest response proves the
+            # tag is free. A generic '404' substring is deliberately not
+            # accepted.
+            case "${normalized}" in
+              *"no such manifest"*|*"manifest unknown"*|*"manifest_unknown"*|*"manifest not found"*|*"manifest for "*"not found"*)
+                printf '%s' "absent"
+                return 0
+                ;;
+            esac
+
+            # Server errors, timeouts, TLS/DNS failures and unrecognised
+            # output all fail closed.
+            echo "ERROR: could not determine whether ${repo}:${COMMIT_TAG} exists (server error, timeout, network error or unrecognised response); an inconclusive check is never treated as a missing tag." >&2
+            printf '%s\n' "${output}" >&2
+            return 3
+          }
+
+          for repo in "${backend_repo}" "${backup_repo}"; do
+            state=""
+            if ! state="$(tag_state "${repo}")"; then
+              echo "ERROR: pre-publish existence check for ${repo}:${COMMIT_TAG} was inconclusive; nothing will be pushed."
+              exit 1
+            fi
+            case "${state}" in
+              absent)
+                echo "OK: ${repo}:${COMMIT_TAG} does not exist yet (explicit manifest-not-found response)"
+                ;;
+              existing)
+                echo "ERROR: tag ${COMMIT_TAG} already exists for ${repo}; immutable publications are never overwritten."
+                echo "Inspect the existing image (digest + org.opencontainers.image.revision label) and compare it with the original release manifest before proceeding."
+                existing=1
+                ;;
+              *)
+                echo "ERROR: unexpected tag state '${state}' for ${repo}:${COMMIT_TAG}; refusing to publish."
+                exit 1
+                ;;
+            esac
+          done
+          if [ -n "${existing:-}" ]; then
+            exit 1
+          fi
+          echo "OK: neither commit tag exists in OCIR; publication may proceed"
+          echo "commit_tag_available=true" >> "${GITHUB_OUTPUT}"
+
+      - name: Publish backend and backup images to OCIR (publish runs only)
+        if: steps.resolve.outputs.publish == 'true'
+        id: publish
+        env:
+          COMMIT_TAG: ${{ steps.resolve.outputs.commit_tag }}
+          COMMIT_SHA: ${{ steps.resolve.outputs.commit_sha }}
+          BACKEND_REPO: ${{ steps.ocir-preflight.outputs.backend_repo }}
+          BACKUP_REPO: ${{ steps.ocir-preflight.outputs.backup_repo }}
+        run: |
+          set -euo pipefail
+          FACTS_FILE="${RUNNER_TEMP:-/tmp}/ocir-pipeline-facts.env"
+          PUBLICATION_FILE="release-manifest/partial-publication.json"
+          mkdir -p "$(dirname "${PUBLICATION_FILE}")"
+          build_timestamp="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          echo "build_timestamp=${build_timestamp}" >> "${FACTS_FILE}"
+
+          # Re-tag the already-validated local images with their immutable
+          # commit tag. The locally validated bytes are exactly what is
+          # pushed; `latest` is never created or pushed.
+          docker tag "${BACKEND_LOCAL_TAG}" "${BACKEND_REPO}:${COMMIT_TAG}"
+          docker tag "${BACKUP_LOCAL_TAG}" "${BACKUP_REPO}:${COMMIT_TAG}"
+
+          # Push logs are captured to a file and replayed on stderr; stdout
+          # carries nothing but the validated digest. Without this split, the
+          # progress stream would be captured by the caller's command
+          # substitution alongside the digest.
+          #
+          # Exit codes: 1 = push failed, 2 = push reported success but no valid
+          # digest was present in its output (the pushed digest is unknown).
+          push_with_digest() {
+            local repo="$1"
+            local output_file="$2"
+            local digest=""
+
+            if ! docker push "${repo}:${COMMIT_TAG}" > "${output_file}" 2>&1; then
+              echo "ERROR: docker push failed for ${repo}:${COMMIT_TAG}" >&2
+              cat "${output_file}" >&2 || true
+              return 1
+            fi
+            cat "${output_file}" >&2 || true
+
+            digest="$(grep -Eo 'digest: sha256:[a-f0-9]{64}' "${output_file}" | tail -n1 | awk '{print $2}' || true)"
+            if [[ ! "${digest}" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+              echo "ERROR: push of ${repo}:${COMMIT_TAG} reported success but no valid 'digest: sha256:<64 hex>' line was found; the pushed digest is unrecorded" >&2
+              return 2
+            fi
+            printf '%s' "${digest}"
+          }
+
+          # Persist a successful digest immediately: everything after this
+          # point can fail, and an already published image must still be
+          # recorded in the run facts, step outputs and partial record.
+          record_published() {
+            local label="$1"
+            local repo="$2"
+            local digest="$3"
+            local ref="${repo}@${digest}"
+
+            {
+              echo "${label}_digest=${digest}"
+              echo "${label}_ref=${ref}"
+              echo "${label}_published_at=${build_timestamp}"
+              echo "${label}_publication=published"
+            } >> "${FACTS_FILE}"
+            {
+              echo "${label}_digest=${digest}"
+              echo "${label}_ref=${ref}"
+            } >> "${GITHUB_OUTPUT}"
+            echo "Published ${repo}:${COMMIT_TAG} -> ${digest}"
+          }
+
+          # Record an attempted publication whose final registry state cannot
+          # be confirmed. A push that exited non-zero may still have written
+          # a manifest before failing (timeout, dropped connection, proxy),
+          # and a push that reported success without a usable digest line
+          # definitely reached the registry. Both are `unknown`; neither is
+          # ever reported as "not published".
+          record_publication_unknown() {
+            local label="$1"
+            echo "${label}_publication=unknown" >> "${FACTS_FILE}"
+          }
+
+          # Rewrite the partial-publication record so the state of every
+          # image is durable even when the job stops mid-flight. Published
+          # immutable images are never deleted, retagged or overwritten to
+          # recover from a failure.
+          write_publication_record() {
+            local status="$1"
+            local failed_image="$2"
+
+            echo "publication_status=${status}" >> "${FACTS_FILE}"
+            if [ -n "${failed_image}" ]; then
+              echo "publication_failed_image=${failed_image}" >> "${FACTS_FILE}"
+            fi
+
+            PUBLICATION_STATUS="${status}" \
+            PUBLICATION_FAILED_IMAGE="${failed_image}" \
+            PUBLICATION_BUILD_TIMESTAMP="${build_timestamp}" \
+            PUBLICATION_FILE="${PUBLICATION_FILE}" \
+            PUBLICATION_FACTS_FILE="${FACTS_FILE}" \
+            python3 - <<'PY'
+          import json
+          import os
+          import re
+
+          DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+          VALID_STATES = ("published", "unknown", "not_attempted")
+
+          facts = {}
+          try:
+              with open(os.environ["PUBLICATION_FACTS_FILE"], encoding="utf-8") as fh:
+                  for line in fh:
+                      if "=" in line:
+                          key, value = line.rstrip("\n").split("=", 1)
+                          facts[key] = value
+          except OSError:
+              facts = {}
+
+          tag = os.environ.get("COMMIT_TAG", "")
+          images = {}
+          for label in ("backend", "backup"):
+              repo = os.environ.get(f"{label.upper()}_REPO", "")
+              digest = facts.get(f"{label}_digest", "")
+              if not DIGEST_RE.match(digest):
+                  digest = ""
+              # Publication state is explicit per image. Absence of a digest
+              # is only meaningful together with whether a push was tried:
+              #   published     -> push succeeded and a valid digest was captured
+              #   not_attempted -> this workflow never tried to push the image
+              #   unknown       -> a push was tried, but the final registry
+              #                    state cannot be confirmed from this run
+              state = facts.get(f"{label}_publication", "not_attempted")
+              if state not in VALID_STATES:
+                  state = "unknown"
+              if state == "published" and not digest:
+                  state = "unknown"
+              # Only a confirmed publication may carry a digest reference.
+              if state != "published":
+                  digest = ""
+              images[label] = {
+                  "repository": repo,
+                  "tag": tag,
+                  "digest": digest,
+                  "reference": f"{repo}@{digest}" if digest else "",
+                  "pushed_at": facts.get(f"{label}_published_at", ""),
+                  "published": state == "published",
+                  "publication_state": state,
+              }
+
+          status = os.environ["PUBLICATION_STATUS"]
+          record = {
+              "schema_version": 1,
+              "kind": "opspilot-ocir-partial-publication",
+              "status": status,
+              "failed_image": os.environ.get("PUBLICATION_FAILED_IMAGE", ""),
+              "source": {
+                  "repository": "https://github.com/varun539/OpsPilot",
+                  "commit_sha": os.environ.get("COMMIT_SHA", ""),
+                  "commit_tag": tag,
+              },
+              "platform": "linux/arm64",
+              "build_timestamp": os.environ.get("PUBLICATION_BUILD_TIMESTAMP", ""),
+              "reconciliation_required": status != "complete",
+              "images": images,
+              "note": (
+                  "Immutable images that were already published are never deleted, "
+                  "retagged or overwritten to recover from this failure. Reconcile "
+                  "using the partial-publication procedure in docs/ocir-publishing.md."
+              ),
+          }
+          with open(os.environ["PUBLICATION_FILE"], "w", encoding="utf-8") as fh:
+              json.dump(record, fh, indent=2, sort_keys=True)
+              fh.write("\n")
+          print(f"publication record: {status} (failed_image={record['failed_image'] or 'none'})")
+          PY
+          }
+
+          push_status=0
+          backend_digest="$(push_with_digest "${BACKEND_REPO}" "${RUNNER_TEMP}/backend-push.log")" || push_status=$?
+          if [ "${push_status}" -ne 0 ]; then
+            record_publication_unknown "backend"
+            if [ "${push_status}" -eq 2 ]; then
+              write_publication_record "failed-digest-unknown" "backend"
+            else
+              write_publication_record "failed" "backend"
+            fi
+            echo "ERROR: backend publication did not complete; stopping before the backup push. Reconcile ${BACKEND_REPO}:${COMMIT_TAG} before retrying (docs/ocir-publishing.md)." >&2
+            exit 1
+          fi
+          record_published "backend" "${BACKEND_REPO}" "${backend_digest}"
+          write_publication_record "partial" ""
+
+          push_status=0
+          backup_digest="$(push_with_digest "${BACKUP_REPO}" "${RUNNER_TEMP}/backup-push.log")" || push_status=$?
+          if [ "${push_status}" -ne 0 ]; then
+            record_publication_unknown "backup"
+            if [ "${push_status}" -eq 2 ]; then
+              write_publication_record "failed-digest-unknown" "backup"
+            else
+              write_publication_record "failed" "backup"
+            fi
+            echo "ERROR: PARTIAL PUBLICATION — backend ${BACKEND_REPO}@${backend_digest} is published and will NOT be overwritten, deleted or retagged; the backup image's final registry state is unknown (not confirmed published). Follow the reconciliation procedure in docs/ocir-publishing.md before any retry." >&2
+            exit 1
+          fi
+          record_published "backup" "${BACKUP_REPO}" "${backup_digest}"
+          write_publication_record "complete" ""
+
+      - name: Verify published images by digest and smoke-test the remote digests (publish runs only)
+        if: steps.resolve.outputs.publish == 'true'
+        env:
+          COMMIT_TAG: ${{ steps.resolve.outputs.commit_tag }}
+          COMMIT_SHA: ${{ steps.resolve.outputs.commit_sha }}
+          BACKEND_REPO: ${{ steps.ocir-preflight.outputs.backend_repo }}
+          BACKUP_REPO: ${{ steps.ocir-preflight.outputs.backup_repo }}
+          BACKEND_DIGEST: ${{ steps.publish.outputs.backend_digest }}
+          BACKUP_DIGEST: ${{ steps.publish.outputs.backup_digest }}
+        run: |
+          set -euo pipefail
+          FACTS_FILE="${RUNNER_TEMP:-/tmp}/ocir-pipeline-facts.env"
+
+          # Every assertion below is fail-closed: a missing, ambiguous or
+          # unparseable remote result fails the step instead of being skipped.
+          # Both images must resolve by their captured digest, their immutable
+          # commit tag must still point at that digest, and the image metadata
+          # must carry linux/arm64 plus the exact source commit revision.
+          verify_remote_reference() {
+            local repo="$1"
+            local digest="$2"
+            local label="$3"
+
+            if [ -z "${digest}" ]; then
+              echo "ERROR: no digest was captured for the published ${label} image; refusing to verify an unrecorded publication"
+              exit 1
+            fi
+            case "${digest}" in
+              sha256:*) ;;
+              *) echo "ERROR: ${label} digest '${digest}' is not a sha256 digest"; exit 1 ;;
+            esac
+
+            if ! docker manifest inspect "${repo}@${digest}" >/dev/null 2>&1; then
+              echo "ERROR: ${repo}@${digest} (${label}) is not resolvable in OCIR after push"
+              exit 1
+            fi
+            echo "OK: ${label} resolves by digest ${digest}"
+
+            local tag_digest=""
+            # Parse the top-level digest line regardless of indentation or
+            # list markers; `sha256:` is required, so a renamed/odd output
+            # yields an empty value and the fail-closed branch below fires.
+            tag_digest="$(docker buildx imagetools inspect "${repo}:${COMMIT_TAG}" 2>/dev/null \
+              | awk '{for (i = 1; i <= NF; i++) if (tolower($i) == "digest:" && $(i+1) ~ /^sha256:/) {print $(i+1); exit}}' || true)"
+            if [ -z "${tag_digest}" ]; then
+              echo "ERROR: could not parse a digest for ${repo}:${COMMIT_TAG}; the immutable tag cannot be verified, so publication is not accepted"
+              docker buildx imagetools inspect "${repo}:${COMMIT_TAG}" || true
+              exit 1
+            fi
+            if [ "${tag_digest}" != "${digest}" ]; then
+              echo "ERROR: ${repo}:${COMMIT_TAG} resolves to ${tag_digest}, but ${digest} was pushed"
+              exit 1
+            fi
+            echo "OK: ${label} immutable tag ${COMMIT_TAG} resolves to ${digest}"
+          }
+
+          assert_remote_metadata() {
+            local repo="$1"
+            local digest="$2"
+            local label="$3"
+            local ref="${repo}@${digest}"
+            local img_os img_arch revision
+
+            img_os="$(docker inspect --format '{{.Os}}' "${ref}")"
+            img_arch="$(docker inspect --format '{{.Architecture}}' "${ref}")"
+            if [ "${img_os}" != "linux" ] || [ "${img_arch}" != "arm64" ]; then
+              echo "ERROR: published ${label} image is ${img_os}/${img_arch}, expected linux/arm64"
+              exit 1
+            fi
+            revision="$(docker inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "${ref}")"
+            if [ "${revision}" != "${COMMIT_SHA}" ]; then
+              echo "ERROR: published ${label} revision label is '${revision}', expected source commit ${COMMIT_SHA}"
+              exit 1
+            fi
+            echo "OK: ${label} metadata is linux/arm64 with revision ${revision}"
+          }
+
+          verify_remote_reference "${BACKEND_REPO}" "${BACKEND_DIGEST}" "backend"
+          verify_remote_reference "${BACKUP_REPO}" "${BACKUP_DIGEST}" "backup"
+          echo "remote_digest_verify=passed" >> "${FACTS_FILE}"
+
+          # Pull and smoke-test the published digests themselves (not the
+          # local tags) on this native ARM64 runner.
+          docker pull --platform "${PLATFORM}" "${BACKEND_REPO}@${BACKEND_DIGEST}" >/dev/null
+          docker pull --platform "${PLATFORM}" "${BACKUP_REPO}@${BACKUP_DIGEST}" >/dev/null
+          assert_remote_metadata "${BACKEND_REPO}" "${BACKEND_DIGEST}" "backend"
+          assert_remote_metadata "${BACKUP_REPO}" "${BACKUP_DIGEST}" "backup"
+          echo "remote_metadata_verify=passed" >> "${FACTS_FILE}"
+
+          remote_arch="$(docker run --rm --platform "${PLATFORM}" "${BACKEND_REPO}@${BACKEND_DIGEST}" uname -m)"
+          if [ "${remote_arch}" != "aarch64" ]; then
+            echo "ERROR: published backend digest did not run as native aarch64 (got ${remote_arch})"
+            exit 1
+          fi
+
+          smoke_name="opspilot-backend-remote-smoke"
+          cleanup() { docker rm -f "${smoke_name}" >/dev/null 2>&1 || true; }
+          trap cleanup EXIT
+          docker run -d --name "${smoke_name}" \
+            --platform "${PLATFORM}" \
+            -p 127.0.0.1:18000:8000 \
+            -e OPSPILOT_AUTH_MODE=development \
+            -e OPSPILOT_HOST=127.0.0.1 \
+            -e OPSPILOT_APP_DB=/tmp/smoke-app.sqlite \
+            -e OPSPILOT_CHECKPOINT_DB=/tmp/smoke-checkpoints.sqlite \
+            -e OPSPILOT_CHROMA_DIR=/tmp/smoke-chroma \
+            "${BACKEND_REPO}@${BACKEND_DIGEST}" >/dev/null
+          healthy=""
+          for _ in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:18000/health >/dev/null 2>&1; then
+              healthy=1
+              break
+            fi
+            sleep 2
+          done
+          if [ -z "${healthy}" ]; then
+            echo "ERROR: published backend digest /health did not respond within 120s"
+            docker logs "${smoke_name}" 2>&1 | tail -n 100 || true
+            exit 1
+          fi
+          echo "OK: published backend digest boots natively and serves /health"
+
+          # Backup image: same runtime assertions as the local smoke test, run
+          # against the published digest. `-i` attaches stdin so the heredoc
+          # program actually executes inside the container.
+          backup_arch="$(docker run --rm --platform "${PLATFORM}" "${BACKUP_REPO}@${BACKUP_DIGEST}" uname -m)"
+          if [ "${backup_arch}" != "aarch64" ]; then
+            echo "ERROR: published backup digest did not run as native aarch64 (got ${backup_arch})"
+            exit 1
+          fi
+          backup_uid="$(docker run --rm --platform "${PLATFORM}" "${BACKUP_REPO}@${BACKUP_DIGEST}" python3 -c 'import os; print(os.getuid())')"
+          if [ "${backup_uid}" != "10001" ]; then
+            echo "ERROR: published backup runtime UID is ${backup_uid}, expected 10001"
+            exit 1
+          fi
+          docker run --rm -i --platform "${PLATFORM}" "${BACKUP_REPO}@${BACKUP_DIGEST}" \
+            python3 - <<'PY'
+          import platform
+          import sys
+
+          import cryptography
+          import oci
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          from oci.auth.signers import InstancePrincipalsSecurityTokenSigner
+          from oci.key_management import KmsCryptoClient
+          from oci.object_storage import ObjectStorageClient
+          from oci.object_storage.transfer.upload_manager import UploadManager
+
+          major, minor = sys.version_info[:2]
+          assert (major, minor) == (3, 13), f"expected Python 3.13, got {sys.version}"
+          print(f"OK: python_version={platform.python_version()}")
+          assert platform.machine() == "aarch64", f"expected aarch64, got {platform.machine()}"
+          print(f"OK: arm64_runtime_arch={platform.machine()}")
+          assert AESGCM is not None
+          print(f"OK: cryptography={cryptography.__version__} with AESGCM")
+          assert oci.__version__
+          print(f"OK: oci_sdk={oci.__version__}")
+          assert ObjectStorageClient is not None and UploadManager is not None
+          print("OK: ObjectStorageClient and UploadManager")
+          assert KmsCryptoClient is not None
+          print("OK: KmsCryptoClient")
+          assert InstancePrincipalsSecurityTokenSigner is not None
+          print("OK: InstancePrincipalsSecurityTokenSigner")
+          PY
+          docker run --rm --platform "${PLATFORM}" "${BACKUP_REPO}@${BACKUP_DIGEST}" python -m pip check
+          pg_dump_version="$(docker run --rm --platform "${PLATFORM}" "${BACKUP_REPO}@${BACKUP_DIGEST}" pg_dump --version)"
+          pg_restore_version="$(docker run --rm --platform "${PLATFORM}" "${BACKUP_REPO}@${BACKUP_DIGEST}" pg_restore --version)"
+          if [ "$(echo "${pg_dump_version}" | awk '{print $3}' | cut -d. -f1)" != "16" ]; then
+            echo "ERROR: published backup pg_dump is not a PostgreSQL 16 client (${pg_dump_version})"
+            exit 1
+          fi
+          if [ "$(echo "${pg_restore_version}" | awk '{print $3}' | cut -d. -f1)" != "16" ]; then
+            echo "ERROR: published backup pg_restore is not a PostgreSQL 16 client (${pg_restore_version})"
+            exit 1
+          fi
+          docker run --rm --platform "${PLATFORM}" "${BACKUP_REPO}@${BACKUP_DIGEST}" \
+            python scripts/backup_restore.py --help >/dev/null
+
+          docker rm -f "${smoke_name}" >/dev/null 2>&1 || true
+          trap - EXIT
+          echo "remote_smoke=passed" >> "${FACTS_FILE}"
+          echo "remote_verify=passed" >> "${FACTS_FILE}"
+          echo "OK: both published digests verified by digest, tag, revision label and ARM64 runtime smoke"
+
+      # NOTE on provenance/SBOM: this workflow deliberately uses plain
+      # `docker buildx build --load` + `docker push` over the validated local
+      # images so that (a) the exact smoke-tested bytes are what get pushed
+      # and (b) the pushed digest is captured unambiguously from push output.
+      # BuildKit attestations (provenance/SBOM) are therefore NOT generated by
+      # this flow and no signing is claimed. See docs/ocir-publishing.md for
+      # what a future attestation-enabled variant would change. The release
+      # manifest below records the provenance that is actually available:
+      # source commit, immutable tag, digests, platform and validation results.
+
+      - name: Generate release manifest and workflow summary
+        if: always()
+        env:
+          MODE: ${{ steps.resolve.outputs.mode }}
+          PUBLISH: ${{ steps.resolve.outputs.publish }}
+          COMMIT_SHA: ${{ steps.resolve.outputs.commit_sha }}
+          COMMIT_TAG: ${{ steps.resolve.outputs.commit_tag }}
+          BACKEND_REPO: ${{ steps.ocir-preflight.outputs.backend_repo }}
+          BACKUP_REPO: ${{ steps.ocir-preflight.outputs.backup_repo }}
+          BACKEND_DIGEST: ${{ steps.publish.outputs.backend_digest }}
+          BACKUP_DIGEST: ${{ steps.publish.outputs.backup_digest }}
+        run: |
+          set -euo pipefail
+          FACTS_FILE="${RUNNER_TEMP:-/tmp}/ocir-pipeline-facts.env"
+          fact() {
+            local value
+            value="$(grep "^$1=" "${FACTS_FILE}" 2>/dev/null | tail -n1 | cut -d= -f2- || true)"
+            if [ -z "${value}" ]; then value="$2"; fi
+            printf '%s' "${value}"
+          }
+          MISSING="not-collected"
+          build_timestamp="${BUILD_TIMESTAMP:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}"
+
+          mkdir -p release-manifest
+          BUILD_TIMESTAMP="${build_timestamp}" python3 - <<PY
+          import json, os, re
+          facts = {}
+          facts_path = os.path.join(os.environ.get("RUNNER_TEMP", "/tmp"), "ocir-pipeline-facts.env")
+          try:
+              with open(facts_path, encoding="utf-8") as facts_fh:
+                  for line in facts_fh:
+                      if "=" in line:
+                          k, v = line.rstrip("\n").split("=", 1)
+                          facts[k] = v
+          except OSError:
+              # A run that failed before any facts were recorded still gets a
+              # manifest with explicit 'not-collected' validation values.
+              facts = {}
+          publish = os.environ.get("PUBLISH", "") == "true"
+          # Prefer the durably recorded facts over step env: outputs from a
+          # step that failed mid-publish are not guaranteed to be propagated.
+          backend_digest = facts.get("backend_digest") or os.environ.get("BACKEND_DIGEST", "")
+          backup_digest = facts.get("backup_digest") or os.environ.get("BACKUP_DIGEST", "")
+
+          partial_path = os.path.join("release-manifest", "partial-publication.json")
+          partial = {}
+          if os.path.exists(partial_path):
+              try:
+                  with open(partial_path, encoding="utf-8") as partial_fh:
+                      partial = json.load(partial_fh)
+              except ValueError:
+                  partial = {}
+
+          if not publish:
+              publication_status = "not-attempted"
+          else:
+              publication_status = partial.get("status", "not-started")
+          reconciliation_required = publication_status in (
+              "partial",
+              "failed",
+              "failed-digest-unknown",
+          )
+
+          # Only a well-formed sha256 digest may be published as a reference.
+          digest_re = re.compile(r"^sha256:[0-9a-f]{64}$")
+          digests = {
+              "backend": backend_digest if digest_re.match(backend_digest or "") else "",
+              "backup": backup_digest if digest_re.match(backup_digest or "") else "",
+          }
+
+          # Per-image publication state comes from the durable partial record
+          # when present. A digest alone is never read as "published": a push
+          # that was attempted but could not be confirmed stays `unknown` and
+          # a failed push is never reported as "not published".
+          partial_images = partial.get("images", {}) if isinstance(partial, dict) else {}
+          image_states = {}
+          for label in ("backend", "backup"):
+              recorded = partial_images.get(label, {}) if isinstance(partial_images, dict) else {}
+              state = recorded.get("publication_state")
+              if state not in ("published", "unknown", "not_attempted"):
+                  if recorded.get("published") is True and digests[label]:
+                      state = "published"
+                  elif recorded:
+                      state = "unknown"
+                  else:
+                      state = "published" if digests[label] else "not_attempted"
+              if state == "published" and not digests[label]:
+                  state = "unknown"
+              if not publish:
+                  state = "not_attempted"
+              image_states[label] = state
+
+          # Publication result: both immutable images were pushed with a
+          # captured digest. This says nothing about deployability.
+          publication_complete = publish and all(
+              state == "published" for state in image_states.values()
+          )
+          published = publication_complete
+
+          # Remote verification is only true when the digest/tag/metadata
+          # checks AND the ARM64 runtime smoke tests all passed against the
+          # registry copies. Each phase records its own fact.
+          remote_digest_verify = facts.get("remote_digest_verify") == "passed"
+          remote_metadata_verify = facts.get("remote_metadata_verify") == "passed"
+          remote_smoke = facts.get("remote_smoke") == "passed"
+          remote_verified = bool(
+              publish
+              and publication_complete
+              and all(digests.values())
+              and remote_digest_verify
+              and remote_metadata_verify
+              and remote_smoke
+          )
+
+          # Deployment readiness is strictly stronger than publication.
+          deployable = bool(remote_verified and all(digests.values()))
+          if not publish:
+              deployment_state = "not-attempted"
+          elif not publication_complete:
+              deployment_state = "publication-incomplete"
+          elif not remote_verified:
+              deployment_state = "published-not-verified"
+          else:
+              deployment_state = "deployable"
+
+          blockers = []
+          if not publish:
+              blockers.append("this run did not publish any image")
+          else:
+              for label in ("backend", "backup"):
+                  if image_states[label] != "published":
+                      blockers.append(
+                          f"{label} publication state is {image_states[label]}"
+                      )
+                  elif not digests[label]:
+                      blockers.append(f"{label} has no valid captured digest")
+              if not remote_verified:
+                  blockers.append(
+                      "remote digest, metadata and ARM64 smoke verification did not all pass"
+                  )
+
+          manifest = {
+              "schema_version": 1,
+              "kind": "opspilot-ocir-release",
+              "mode": os.environ.get("MODE", "validate-only"),
+              # `published` is the publication result only. It does NOT mean
+              # the images were verified remotely or are safe to deploy.
+              "published": published,
+              "publish_mode": publish,
+              "remote_verified": remote_verified,
+              "deployable": deployable,
+              "deployment_readiness": {
+                  "state": deployment_state,
+                  "published": published,
+                  "remote_verified": remote_verified,
+                  "deployable": deployable,
+                  "blockers": blockers,
+              },
+              "publication": {
+                  "status": publication_status,
+                  "failed_image": partial.get("failed_image", ""),
+                  "partial_record": partial_path if partial else "",
+                  "reconciliation_required": reconciliation_required,
+                  "immutable_images_never_overwritten": True,
+              },
+              "source": {
+                  "repository": "https://github.com/varun539/OpsPilot",
+                  "commit_sha": os.environ.get("COMMIT_SHA", ""),
+                  "commit_tag": os.environ.get("COMMIT_TAG", ""),
+              },
+              "platform": "linux/arm64",
+              "build_timestamp": facts.get("build_timestamp") or os.environ.get("BUILD_TIMESTAMP", ""),
+              "images": {
+                  "backend": {
+                      "repository": os.environ.get("BACKEND_REPO", ""),
+                      "tag": os.environ.get("COMMIT_TAG", ""),
+                      "digest": digests["backend"],
+                      "reference": (
+                          f"{os.environ.get('BACKEND_REPO','')}@{digests['backend']}"
+                          if digests["backend"] else ""
+                      ),
+                      "published": image_states["backend"] == "published",
+                      "publication_state": image_states["backend"],
+                  },
+                  "backup": {
+                      "repository": os.environ.get("BACKUP_REPO", ""),
+                      "tag": os.environ.get("COMMIT_TAG", ""),
+                      "digest": digests["backup"],
+                      "reference": (
+                          f"{os.environ.get('BACKUP_REPO','')}@{digests['backup']}"
+                          if digests["backup"] else ""
+                      ),
+                      "published": image_states["backup"] == "published",
+                      "publication_state": image_states["backup"],
+                  },
+              },
+              "provenance": {
+                  "runner": "ubuntu-24.04-arm (native ARM64)",
+                  "labels": {
+                      "org.opencontainers.image.revision": os.environ.get("COMMIT_SHA", ""),
+                      "org.opencontainers.image.source": "https://github.com/varun539/OpsPilot",
+                  },
+                  "buildkit_provenance": "not-generated (plain buildx --load + docker push flow; see docs/ocir-publishing.md)",
+                  "sbom": "not-generated (plain buildx --load + docker push flow; see docs/ocir-publishing.md)",
+                  "image_signing": "not implemented; no signing is claimed",
+              },
+              "validation": {
+                  "runner_arch": facts.get("runner_arch", "not-collected"),
+                  "docker_arch": facts.get("docker_arch", "not-collected"),
+                  "emulation": facts.get("emulation", "not-collected"),
+                  "buildkit_platforms": facts.get("buildkit_platforms", "not-collected"),
+                  "backend_build": facts.get("build_backend", "not-collected"),
+                  "backup_build": facts.get("build_backup", "not-collected"),
+                  "architecture": facts.get("arch_validation", "not-collected"),
+                  "backend_health": facts.get("backend_health", "not-collected"),
+                  "backup_smoke": facts.get("backup_smoke", "not-collected"),
+                  "remote_digest_verify": facts.get("remote_digest_verify", "not-collected"),
+                  "remote_metadata_verify": facts.get("remote_metadata_verify", "not-collected"),
+                  "remote_smoke": facts.get("remote_smoke", "not-collected"),
+                  "remote_verify": facts.get("remote_verify", "not-collected"),
+              },
+              "workflow": {
+                  "run_id": os.environ.get("GITHUB_RUN_ID", ""),
+                  "run_attempt": os.environ.get("GITHUB_RUN_ATTEMPT", ""),
+                  "event_name": os.environ.get("GITHUB_EVENT_NAME", ""),
+                  "ref": os.environ.get("GITHUB_REF", ""),
+              },
+          }
+          with open("release-manifest/release-manifest.json", "w", encoding="utf-8") as fh:
+              json.dump(manifest, fh, indent=2, sort_keys=True)
+              fh.write("\n")
+          print("wrote release-manifest/release-manifest.json")
+          PY
+
+          echo "generated_at=${build_timestamp}" >> "${FACTS_FILE}"
+
+          # Publication result and deployment readiness are read back from the
+          # generated manifest so the step summary can never disagree with the
+          # machine-readable artifact.
+          {
+            read -r readiness_state
+            read -r readiness_published
+            read -r readiness_remote
+            read -r readiness_deployable
+            read -r readiness_backend_state
+            read -r readiness_backup_state
+          } <<< "$(python3 -c '
+          import json
+          with open("release-manifest/release-manifest.json", encoding="utf-8") as fh:
+              manifest = json.load(fh)
+          readiness = manifest["deployment_readiness"]
+          images = manifest["images"]
+          print(readiness["state"])
+          print(str(bool(manifest.get("published"))).lower())
+          print(str(bool(manifest.get("remote_verified"))).lower())
+          print(str(bool(manifest.get("deployable"))).lower())
+          print(images["backend"]["publication_state"])
+          print(images["backup"]["publication_state"])
+          ')"
+
+          # Publication outcome section of the job summary. The outcome is
+          # derived from the generated manifest's per-image publication_state
+          # (passed in below), never from whether a digest string happens to be
+          # present: an attempted push with no captured digest is `unknown`,
+          # which is neither confirmed published nor confirmed unpublished.
+          # $1 backend state, $2 backup state, $3 remote_verified,
+          # $4 deployable, $5 publication status.
+          write_publication_summary() {
+            local backend_state="$1"
+            local backup_state="$2"
+            local remote_verified="$3"
+            local deployable="$4"
+            local publication_status="$5"
+            local backend_digest backup_digest
+            backend_digest="$(fact backend_digest '')"
+            backup_digest="$(fact backup_digest '')"
+
+            if [ "${backend_state}" = "unknown" ] || [ "${backup_state}" = "unknown" ]; then
+              echo "### PUBLICATION STATE UNKNOWN — DO NOT ASSUME UNPUBLISHED"
+              echo ""
+              echo "A push was attempted in this run, so the image may exist in OCIR even though no valid digest was captured. Its final registry state is **unknown**: this run can neither confirm the publication nor prove the image is absent."
+              echo "Do **not** assume the image is unpublished and do **not** retry the push blindly. Reconcile against the registry first using the partial-publication procedure in docs/ocir-publishing.md. The immutable tag \`${COMMIT_TAG}\` must never be deleted, retagged or overwritten."
+            elif [ "${backend_state}" = "not_attempted" ] && [ "${backup_state}" = "not_attempted" ]; then
+              echo "No publication was attempted in this run. No digest reference exists yet."
+              echo "To publish: merge this pipeline to \`main\`, configure the OCIR repository variables/secrets (docs/ocir-publishing.md), then dispatch this workflow against \`main\` with \`publish=true\`."
+              return 0
+            elif [ "${remote_verified}" = "true" ] && [ "${deployable}" = "true" ]; then
+              echo "### Published digest references (authoritative — remote verification passed)"
+              echo ""
+            else
+              echo "### PUBLISHED — NOT VERIFIED — DO NOT DEPLOY"
+              echo ""
+              echo "The digest(s) below were captured from a push, but remote digest, metadata and ARM64 smoke verification did **not** all pass in this run. They are **not** authoritative deployment references and must not be pinned into production."
+            fi
+            echo ""
+            local label state repo digest display
+            for label in backend backup; do
+              case "${label}" in
+                backend)
+                  state="${backend_state}"
+                  repo="${BACKEND_REPO}"
+                  digest="${backend_digest}"
+                  display="Backend"
+                  ;;
+                backup)
+                  state="${backup_state}"
+                  repo="${BACKUP_REPO}"
+                  digest="${backup_digest}"
+                  display="Backup"
+                  ;;
+              esac
+              case "${state}" in
+                published)
+                  echo "- ${display}: \`${repo}@${digest}\` (publication: published)"
+                  ;;
+                unknown)
+                  echo "- ${display}: \`${repo}:${COMMIT_TAG}\` — final registry state unknown, no confirmed digest (publication: unknown; may or may not exist in the registry)"
+                  ;;
+                *)
+                  echo "- ${display}: no push attempted (publication: not_attempted)"
+                  ;;
+              esac
+            done
+            echo ""
+            if [ "${remote_verified}" = "true" ] && [ "${deployable}" = "true" ]; then
+              echo "These \`repository@sha256:<digest>\` references passed remote verification and are ready for production pinning (phase 29M.3.3.3.2). A tag alone is not sufficient."
+            else
+              echo "Do **not** treat these references as deployment-ready. Only pin \`repository@sha256:<digest>\` values from a run whose manifest reports \`remote_verified: true\` and \`deployable: true\`."
+            fi
+          }
+
+          {
+            echo "## OpsPilot OCIR pipeline"
+            echo ""
+            echo "| Field | Value |"
+            echo "|---|---|"
+            echo "| Mode | ${MODE:-validate-only} |"
+            echo "| Publish mode | ${PUBLISH:-false} |"
+            echo "| Source commit | ${COMMIT_SHA} |"
+            echo "| Immutable tag | ${COMMIT_TAG} |"
+            echo "| Platform | linux/arm64 (native ubuntu-24.04-arm) |"
+            echo "| Build timestamp (UTC) | ${build_timestamp} |"
+            echo "| Backend build | $(fact build_backend failed) |"
+            echo "| Backup build | $(fact build_backup failed) |"
+            echo "| Architecture validation | $(fact arch_validation not-run) |"
+            echo "| Backend /health smoke | $(fact backend_health not-run) |"
+            echo "| Backup smoke | $(fact backup_smoke not-run) |"
+            echo "| Remote digest verification | $(fact remote_digest_verify not-run) |"
+            echo "| Remote metadata (arch + revision) | $(fact remote_metadata_verify not-run) |"
+            echo "| Remote ARM64 smoke | $(fact remote_smoke not-run) |"
+            echo "| Remote verify + smoke | $(fact remote_verify not-run) |"
+            if [ "${PUBLISH:-false}" = "true" ]; then
+              publication_status="$(fact publication_status not-started)"
+            else
+              publication_status="not-attempted"
+            fi
+            echo "| Publication status | ${publication_status} |"
+            echo "| Images published (both) | ${readiness_published} |"
+            echo "| Remote verified | ${readiness_remote} |"
+            echo "| Deployable | ${readiness_deployable} |"
+            echo "| Deployment state | ${readiness_state} |"
+            echo ""
+            write_publication_summary \
+              "${readiness_backend_state}" \
+              "${readiness_backup_state}" \
+              "${readiness_remote}" \
+              "${readiness_deployable}" \
+              "${publication_status}"
+            if [ "${publication_status}" = "failed" ] || [ "${publication_status}" = "partial" ] || [ "${publication_status}" = "failed-digest-unknown" ]; then
+              echo ""
+              echo "### PARTIAL PUBLICATION — reconciliation required"
+              echo ""
+              echo "This run did not publish both images (status: \`${publication_status}\`, failed image: \`$(fact publication_failed_image none)\`)."
+              echo "Anything already pushed keeps its immutable \`${COMMIT_TAG}\` tag and must **not** be deleted, retagged, overwritten or force-pushed."
+              echo "Reconcile using the partial-publication procedure in docs/ocir-publishing.md; the record is in the \`partial-publication.json\` artifact entry."
+            fi
+            echo ""
+            echo "BuildKit provenance/SBOM: not generated by this flow. Image signing: not implemented."
+            echo "Full release manifest: \`release-manifest.json\` workflow artifact."
+          } >> "${GITHUB_STEP_SUMMARY}"
+          echo "Wrote release manifest and job summary"
+
+      - name: Upload release manifest and publication record artifact
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ocir-release-manifest-${{ steps.resolve.outputs.commit_sha }}
+          path: |
+            release-manifest/release-manifest.json
+            release-manifest/partial-publication.json
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Log out of OCIR (publish runs only)
+        if: always() && steps.resolve.outputs.publish == 'true'
+        env:
+          OCIR_REGISTRY: ${{ vars.OCIR_REGISTRY }}
+        run: |
+          set -uo pipefail
+          # Best-effort credential cleanup: removes the registry entry added
+          # by docker login so no credential remains on the ephemeral runner.
+          docker logout "${OCIR_REGISTRY}" >/dev/null 2>&1 || true
+          echo "Logged out of OCIR"
