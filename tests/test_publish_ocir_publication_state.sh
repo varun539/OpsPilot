@@ -74,7 +74,7 @@ extract_publication_summary() {
 # The manifest generator starts at its heredoc invocation and ends at 'PY'.
 extract_manifest_generator() {
   awk '
-    /python3 - <<PY$/ { if ($0 ~ /BUILD_TIMESTAMP=/) { inside = 1; next } }
+    /python3 - <<.PY.$/ { if ($0 ~ /BUILD_TIMESTAMP=/) { inside = 1; next } }
     inside && /^          PY$/ { exit }
     inside { print }
   ' "${WORKFLOW}" | sed 's/^          //'
@@ -87,6 +87,12 @@ summary_src="$(extract_publication_summary)"
 if [ -z "${write_record_src}" ] || [ -z "${manifest_src}" ] || [ -z "${summary_src}" ]; then
   echo "ERROR: could not extract helpers from ${WORKFLOW}" >&2
   exit 1
+fi
+
+if grep -Fq "          BUILD_TIMESTAMP=\"\${build_timestamp}\" python3 - <<'PY'" "${WORKFLOW}"; then
+  pass "manifest generator uses a quoted heredoc"
+else
+  fail "manifest generator must use a quoted heredoc to prevent shell expansion"
 fi
 
 MANIFEST_GENERATOR="${WORKDIR}/manifest_generator.py"
