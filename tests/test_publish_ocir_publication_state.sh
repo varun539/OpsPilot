@@ -60,6 +60,17 @@ extract_write_publication_record() {
   ' "${WORKFLOW}" | sed 's/^          //'
 }
 
+# write_publication_summary() closes with a single 10-space-indented '}'.
+extract_publication_summary() {
+  awk '
+    /^          write_publication_summary\(\) \{/ { inside = 1 }
+    inside {
+      print
+      if ($0 ~ /^          \}$/) exit
+    }
+  ' "${WORKFLOW}" | sed 's/^          //'
+}
+
 # The manifest generator starts at its heredoc invocation and ends at 'PY'.
 extract_manifest_generator() {
   awk '
@@ -71,8 +82,9 @@ extract_manifest_generator() {
 
 write_record_src="$(extract_write_publication_record)"
 manifest_src="$(extract_manifest_generator)"
+summary_src="$(extract_publication_summary)"
 
-if [ -z "${write_record_src}" ] || [ -z "${manifest_src}" ]; then
+if [ -z "${write_record_src}" ] || [ -z "${manifest_src}" ] || [ -z "${summary_src}" ]; then
   echo "ERROR: could not extract helpers from ${WORKFLOW}" >&2
   exit 1
 fi
@@ -88,6 +100,11 @@ python3 -c 'import ast, sys; ast.parse(open(sys.argv[1], encoding="utf-8").read(
 eval "${write_record_src}"
 if ! declare -F write_publication_record >/dev/null; then
   echo "ERROR: extracted helper did not define write_publication_record" >&2
+  exit 1
+fi
+eval "${summary_src}"
+if ! declare -F write_publication_summary >/dev/null; then
+  echo "ERROR: extracted helper did not define write_publication_summary" >&2
   exit 1
 fi
 
@@ -144,6 +161,67 @@ make_manifest() {
     export BUILD_TIMESTAMP="${TS}"
     python3 "${MANIFEST_GENERATOR}" >/dev/null
   )
+}
+
+# fact() mirrors the workflow's facts lookup so the extracted summary function
+# can be executed against fixture facts files without Docker or a registry.
+fact() {
+  local value
+  value="$(grep "^$1=" "${FACTS_FILE}" 2>/dev/null | tail -n1 | cut -d= -f2- || true)"
+  if [ -z "${value}" ]; then value="$2"; fi
+  printf '%s' "${value}"
+}
+
+assert_contains() {
+  local file="$1"
+  local needle="$2"
+  local label="$3"
+  if grep -qF -- "${needle}" "${file}"; then
+    pass "${label}"
+  else
+    fail "${label}: expected to find '${needle}'"
+  fi
+}
+
+assert_not_contains() {
+  local file="$1"
+  local needle="$2"
+  local label="$3"
+  if grep -qF -- "${needle}" "${file}"; then
+    fail "${label}: must not contain '${needle}'"
+  else
+    pass "${label}"
+  fi
+}
+
+# Run the workflow's summary section exactly as the job does: the readiness
+# values and per-image publication states are read back from the generated
+# manifest, not supplied by the caller.
+render_summary() {
+  local dir="$1"
+  local manifest="$2"
+  local backend_state backup_state remote deployable state
+  {
+    read -r state
+    read -r remote
+    read -r deployable
+    read -r backend_state
+    read -r backup_state
+  } <<< "$(python3 -c '
+import json, sys
+m = json.load(open(sys.argv[1], encoding="utf-8"))
+print(m["deployment_readiness"]["state"])
+print(str(bool(m.get("remote_verified"))).lower())
+print(str(bool(m.get("deployable"))).lower())
+print(m["images"]["backend"]["publication_state"])
+print(m["images"]["backup"]["publication_state"])
+' "${manifest}")"
+  FACTS_FILE="${dir}/ocir-pipeline-facts.env"
+  COMMIT_TAG="${TAG}"
+  BACKEND_REPO="${BACKEND_REPO}"
+  BACKUP_REPO="${BACKUP_REPO}"
+  write_publication_summary \
+    "${backend_state}" "${backup_state}" "${remote}" "${deployable}" "failed"
 }
 
 # assert_manifest <manifest> <python expression over `m`> <expected> <label>
@@ -340,8 +418,99 @@ assert_manifest "${MANIFEST}" 'm["deployable"]' "False" "partial: deployable is 
 assert_manifest "${MANIFEST}" 'm["deployment_readiness"]["state"]' "publication-incomplete" "partial: state is publication-incomplete"
 
 # --- workflow summary ------------------------------------------------------
-# The summary reads published/remote_verified/deployable back from the
-# generated manifest, so the values above are exactly what it prints.
+# The summary reads the per-image publication_state (plus
+# published/remote_verified/deployable) back from the generated manifest, so
+# the values above are exactly what it prints.
+echo "== summary: backend push fails with non-zero exit and no digest =="
+CASE="${WORKDIR}/summary-push-failed"
+prepare_case "${CASE}"
+add_facts "${CASE}" "backend_publication=unknown"
+make_record "${CASE}" "failed" "backend"
+make_manifest "${CASE}" "true"
+MANIFEST="${CASE}/release-manifest/release-manifest.json"
+assert_manifest "${MANIFEST}" 'm["images"]["backend"]["publication_state"]' "unknown" "failed push: manifest records backend publication_state=unknown"
+assert_manifest "${MANIFEST}" 'm["published"]' "False" "failed push: manifest does not claim published"
+render_summary "${CASE}" "${MANIFEST}" > "${CASE}/summary.txt"
+SUMMARY="${CASE}/summary.txt"
+assert_contains "${SUMMARY}" "PUBLICATION STATE UNKNOWN — DO NOT ASSUME UNPUBLISHED" "failed push: summary shows the unknown-publication warning"
+assert_contains "${SUMMARY}" "A push was attempted in this run" "failed push: summary states a push was attempted"
+assert_contains "${SUMMARY}" "may exist in OCIR" "failed push: summary warns the image may exist"
+assert_contains "${SUMMARY}" "prove the image is absent" "failed push: summary does not assume the image is absent"
+assert_contains "${SUMMARY}" "Reconcile against the registry" "failed push: summary requires reconciliation"
+assert_contains "${SUMMARY}" "final registry state unknown" "failed push: summary labels the image state unknown"
+assert_not_contains "${SUMMARY}" "Nothing was published" "failed push: summary never claims nothing was published"
+assert_not_contains "${SUMMARY}" "No publication was attempted" "failed push: summary never claims publication was not attempted"
+assert_not_contains "${SUMMARY}" "authoritative — remote verification passed" "failed push: summary makes no authoritative claim"
+
+echo "== summary: backend push reports success but no valid digest =="
+CASE="${WORKDIR}/summary-digest-unknown"
+prepare_case "${CASE}"
+add_facts "${CASE}" "backend_publication=unknown"
+make_record "${CASE}" "failed-digest-unknown" "backend"
+make_manifest "${CASE}" "true"
+MANIFEST="${CASE}/release-manifest/release-manifest.json"
+assert_manifest "${MANIFEST}" 'm["images"]["backend"]["publication_state"]' "unknown" "digest-unknown: manifest records backend publication_state=unknown"
+assert_manifest "${MANIFEST}" 'm["images"]["backend"]["digest"]' "" "digest-unknown: manifest records no digest"
+render_summary "${CASE}" "${MANIFEST}" > "${CASE}/summary.txt"
+SUMMARY="${CASE}/summary.txt"
+assert_contains "${SUMMARY}" "PUBLICATION STATE UNKNOWN — DO NOT ASSUME UNPUBLISHED" "digest-unknown: summary shows the unknown-publication warning"
+assert_contains "${SUMMARY}" "may exist in OCIR" "digest-unknown: summary warns the image may exist"
+assert_contains "${SUMMARY}" "Reconcile against the registry" "digest-unknown: summary requires reconciliation"
+assert_not_contains "${SUMMARY}" "Nothing was published" "digest-unknown: summary never claims nothing was published"
+assert_not_contains "${SUMMARY}" "No publication was attempted" "digest-unknown: summary never claims publication was not attempted"
+assert_not_contains "${SUMMARY}" "authoritative — remote verification passed" "digest-unknown: summary makes no authoritative claim"
+assert_not_contains "${SUMMARY}" "${BACKEND_REPO}@sha256:" "digest-unknown: summary invents no digest reference"
+
+echo "== summary: no surprise banners when both images are not_attempted =="
+CASE="${WORKDIR}/summary-not-attempted"
+prepare_case "${CASE}"
+make_manifest "${CASE}" "false"
+MANIFEST="${CASE}/release-manifest/release-manifest.json"
+render_summary "${CASE}" "${MANIFEST}" > "${CASE}/summary.txt"
+SUMMARY="${CASE}/summary.txt"
+assert_contains "${SUMMARY}" "No publication was attempted in this run" "not-attempted: summary states no publication was attempted"
+assert_not_contains "${SUMMARY}" "PUBLICATION STATE UNKNOWN" "not-attempted: summary shows no unknown warning"
+assert_not_contains "${SUMMARY}" "authoritative" "not-attempted: summary claims no authoritative reference"
+
+echo "== summary: both published but not remotely verified =="
+CASE="${WORKDIR}/summary-not-verified"
+prepare_case "${CASE}"
+add_facts "${CASE}" \
+  "backend_digest=${BACKEND_DIGEST}" \
+  "backend_publication=published" \
+  "backup_digest=${BACKUP_DIGEST}" \
+  "backup_publication=published"
+make_record "${CASE}" "complete" ""
+make_manifest "${CASE}" "true"
+MANIFEST="${CASE}/release-manifest/release-manifest.json"
+render_summary "${CASE}" "${MANIFEST}" > "${CASE}/summary.txt"
+SUMMARY="${CASE}/summary.txt"
+assert_contains "${SUMMARY}" "PUBLISHED — NOT VERIFIED — DO NOT DEPLOY" "not-verified: summary shows the do-not-deploy banner"
+assert_contains "${SUMMARY}" "${BACKEND_REPO}@${BACKEND_DIGEST}" "not-verified: summary lists the captured digest"
+assert_not_contains "${SUMMARY}" "authoritative — remote verification passed" "not-verified: digest references are not called authoritative"
+assert_not_contains "${SUMMARY}" "Nothing was published" "not-verified: summary never claims nothing was published"
+
+echo "== summary: both published and remotely verified =="
+CASE="${WORKDIR}/summary-verified"
+prepare_case "${CASE}"
+add_facts "${CASE}" \
+  "backend_digest=${BACKEND_DIGEST}" \
+  "backend_publication=published" \
+  "backup_digest=${BACKUP_DIGEST}" \
+  "backup_publication=published" \
+  "remote_digest_verify=passed" \
+  "remote_metadata_verify=passed" \
+  "remote_smoke=passed"
+make_record "${CASE}" "complete" ""
+make_manifest "${CASE}" "true"
+MANIFEST="${CASE}/release-manifest/release-manifest.json"
+render_summary "${CASE}" "${MANIFEST}" > "${CASE}/summary.txt"
+SUMMARY="${CASE}/summary.txt"
+assert_contains "${SUMMARY}" "authoritative — remote verification passed" "verified: references are authoritative only after remote verification"
+assert_contains "${SUMMARY}" "${BACKUP_REPO}@${BACKUP_DIGEST}" "verified: summary lists both digests"
+assert_not_contains "${SUMMARY}" "PUBLISHED — NOT VERIFIED" "verified: no do-not-deploy banner"
+assert_not_contains "${SUMMARY}" "Nothing was published" "verified: summary never claims nothing was published"
+
 echo "== workflow summary gating =="
 if grep -q 'PUBLISHED — NOT VERIFIED — DO NOT DEPLOY' "${WORKFLOW}"; then
   pass "summary shows PUBLISHED — NOT VERIFIED — DO NOT DEPLOY when applicable"

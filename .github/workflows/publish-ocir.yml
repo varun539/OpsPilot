@@ -1166,16 +1166,92 @@ jobs:
             read -r readiness_published
             read -r readiness_remote
             read -r readiness_deployable
+            read -r readiness_backend_state
+            read -r readiness_backup_state
           } <<< "$(python3 -c '
           import json
           with open("release-manifest/release-manifest.json", encoding="utf-8") as fh:
               manifest = json.load(fh)
           readiness = manifest["deployment_readiness"]
+          images = manifest["images"]
           print(readiness["state"])
           print(str(bool(manifest.get("published"))).lower())
           print(str(bool(manifest.get("remote_verified"))).lower())
           print(str(bool(manifest.get("deployable"))).lower())
+          print(images["backend"]["publication_state"])
+          print(images["backup"]["publication_state"])
           ')"
+
+          # Publication outcome section of the job summary. The outcome is
+          # derived from the generated manifest's per-image publication_state
+          # (passed in below), never from whether a digest string happens to be
+          # present: an attempted push with no captured digest is `unknown`,
+          # which is neither confirmed published nor confirmed unpublished.
+          # $1 backend state, $2 backup state, $3 remote_verified,
+          # $4 deployable, $5 publication status.
+          write_publication_summary() {
+            local backend_state="$1"
+            local backup_state="$2"
+            local remote_verified="$3"
+            local deployable="$4"
+            local publication_status="$5"
+            local backend_digest backup_digest
+            backend_digest="$(fact backend_digest '')"
+            backup_digest="$(fact backup_digest '')"
+
+            if [ "${backend_state}" = "unknown" ] || [ "${backup_state}" = "unknown" ]; then
+              echo "### PUBLICATION STATE UNKNOWN — DO NOT ASSUME UNPUBLISHED"
+              echo ""
+              echo "A push was attempted in this run, so the image may exist in OCIR even though no valid digest was captured. Its final registry state is **unknown**: this run can neither confirm the publication nor prove the image is absent."
+              echo "Do **not** assume the image is unpublished and do **not** retry the push blindly. Reconcile against the registry first using the partial-publication procedure in docs/ocir-publishing.md. The immutable tag \`${COMMIT_TAG}\` must never be deleted, retagged or overwritten."
+            elif [ "${backend_state}" = "not_attempted" ] && [ "${backup_state}" = "not_attempted" ]; then
+              echo "No publication was attempted in this run. No digest reference exists yet."
+              echo "To publish: merge this pipeline to \`main\`, configure the OCIR repository variables/secrets (docs/ocir-publishing.md), then dispatch this workflow against \`main\` with \`publish=true\`."
+              return 0
+            elif [ "${remote_verified}" = "true" ] && [ "${deployable}" = "true" ]; then
+              echo "### Published digest references (authoritative — remote verification passed)"
+              echo ""
+            else
+              echo "### PUBLISHED — NOT VERIFIED — DO NOT DEPLOY"
+              echo ""
+              echo "The digest(s) below were captured from a push, but remote digest, metadata and ARM64 smoke verification did **not** all pass in this run. They are **not** authoritative deployment references and must not be pinned into production."
+            fi
+            echo ""
+            local label state repo digest display
+            for label in backend backup; do
+              case "${label}" in
+                backend)
+                  state="${backend_state}"
+                  repo="${BACKEND_REPO}"
+                  digest="${backend_digest}"
+                  display="Backend"
+                  ;;
+                backup)
+                  state="${backup_state}"
+                  repo="${BACKUP_REPO}"
+                  digest="${backup_digest}"
+                  display="Backup"
+                  ;;
+              esac
+              case "${state}" in
+                published)
+                  echo "- ${display}: \`${repo}@${digest}\` (publication: published)"
+                  ;;
+                unknown)
+                  echo "- ${display}: \`${repo}:${COMMIT_TAG}\` — final registry state unknown, no confirmed digest (publication: unknown; may or may not exist in the registry)"
+                  ;;
+                *)
+                  echo "- ${display}: no push attempted (publication: not_attempted)"
+                  ;;
+              esac
+            done
+            echo ""
+            if [ "${remote_verified}" = "true" ] && [ "${deployable}" = "true" ]; then
+              echo "These \`repository@sha256:<digest>\` references passed remote verification and are ready for production pinning (phase 29M.3.3.3.2). A tag alone is not sufficient."
+            else
+              echo "Do **not** treat these references as deployment-ready. Only pin \`repository@sha256:<digest>\` values from a run whose manifest reports \`remote_verified: true\` and \`deployable: true\`."
+            fi
+          }
 
           {
             echo "## OpsPilot OCIR pipeline"
@@ -1208,38 +1284,12 @@ jobs:
             echo "| Deployable | ${readiness_deployable} |"
             echo "| Deployment state | ${readiness_state} |"
             echo ""
-            summary_backend_digest="$(fact backend_digest '')"
-            summary_backup_digest="$(fact backup_digest '')"
-            if [ -n "${summary_backend_digest}" ] || [ -n "${summary_backup_digest}" ]; then
-              if [ "${readiness_remote}" = "true" ] && [ "${readiness_deployable}" = "true" ]; then
-                echo "### Published digest references (authoritative — remote verification passed)"
-                echo ""
-              else
-                echo "### PUBLISHED — NOT VERIFIED — DO NOT DEPLOY"
-                echo ""
-                echo "The digest(s) below were captured from a push, but remote digest, metadata and ARM64 smoke verification did **not** all pass in this run. They are **not** authoritative deployment references and must not be pinned into production."
-                echo ""
-              fi
-              if [ -n "${summary_backend_digest}" ]; then
-                echo "- Backend: \`${BACKEND_REPO}@${summary_backend_digest}\` (publication: $(fact backend_publication not_attempted))"
-              else
-                echo "- Backend: no captured digest (publication: $(fact backend_publication not_attempted))"
-              fi
-              if [ -n "${summary_backup_digest}" ]; then
-                echo "- Backup: \`${BACKUP_REPO}@${summary_backup_digest}\` (publication: $(fact backup_publication not_attempted))"
-              else
-                echo "- Backup: no captured digest (publication: $(fact backup_publication not_attempted))"
-              fi
-              echo ""
-              if [ "${readiness_deployable}" = "true" ]; then
-                echo "These \`repository@sha256:<digest>\` references passed remote verification and are ready for production pinning (phase 29M.3.3.3.2). A tag alone is not sufficient."
-              else
-                echo "Do **not** treat these references as deployment-ready. Only pin \`repository@sha256:<digest>\` values from a run whose manifest reports \`remote_verified: true\` and \`deployable: true\`."
-              fi
-            else
-              echo "Nothing was published in this run. No digest reference exists yet."
-              echo "To publish: merge this pipeline to \`main\`, configure the OCIR repository variables/secrets (docs/ocir-publishing.md), then dispatch this workflow against \`main\` with \`publish=true\`."
-            fi
+            write_publication_summary \
+              "${readiness_backend_state}" \
+              "${readiness_backup_state}" \
+              "${readiness_remote}" \
+              "${readiness_deployable}" \
+              "${publication_status}"
             if [ "${publication_status}" = "failed" ] || [ "${publication_status}" = "partial" ] || [ "${publication_status}" = "failed-digest-unknown" ]; then
               echo ""
               echo "### PARTIAL PUBLICATION — reconciliation required"

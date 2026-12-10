@@ -73,6 +73,20 @@ references authoritative, and tells the operator not to pin them. Only a run
 whose manifest reports `remote_verified: true` and `deployable: true` may
 produce references that are authoritative and ready for production pinning.
 
+The summary derives its publication outcome from the manifest's per-image
+`publication_state`, not from whether a digest string happens to be present:
+
+| Per-image states | Summary says |
+|---|---|
+| both `not_attempted` | `No publication was attempted in this run.` and how to publish |
+| either `unknown` | `PUBLICATION STATE UNKNOWN — DO NOT ASSUME UNPUBLISHED`: a push was attempted, the final registry state is unknown, the image may exist, and the registry must be reconciled before any retry |
+| at least one `published`, remote verification not passed | `PUBLISHED — NOT VERIFIED — DO NOT DEPLOY` |
+| both `published` and remote verification passed | authoritative `repository@sha256:<digest>` deployment references |
+
+An attempted push is therefore never reported as "nothing was published" and
+never as a confirmed absence. A missing digest is not evidence that the image
+was not pushed.
+
 ### Provenance, SBOM and signing — what is and is not generated
 
 The publish flow deliberately uses `docker buildx build --load` followed by
