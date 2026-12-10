@@ -946,7 +946,7 @@ jobs:
           build_timestamp="${BUILD_TIMESTAMP:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}"
 
           mkdir -p release-manifest
-          BUILD_TIMESTAMP="${build_timestamp}" python3 - <<PY
+          BUILD_TIMESTAMP="${build_timestamp}" python3 - <<'PY'
           import json, os, re
           facts = {}
           facts_path = os.path.join(os.environ.get("RUNNER_TEMP", "/tmp"), "ocir-pipeline-facts.env")
