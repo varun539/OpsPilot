@@ -31,7 +31,7 @@ authentication.
 | Pre-publish validation | Image OS/architecture, unprivileged UID 10001 inside each container, backend boot + `GET /health` (development-auth smoke mode, throwaway databases, loopback port only), backup Python 3.13/OCI SDK imports, `pip check`, `pg_dump`/`pg_restore` 16, `backup_restore.py --help`. |
 | Publish | Only after validation, only on a `publish=true` run against `main`. Tags are `sha-<full-git-sha>`; `latest` is never created or pushed. |
 | Overwrite guard | Before pushing, `docker manifest inspect` checks both commit tags remotely. If either already exists the run fails and nothing is overwritten; verify the existing digest/labels against the original release manifest instead of re-publishing. |
-| Post-publish verify | Captures each pushed manifest digest, re-resolves `repository@sha256:<digest>` and the commit tag remotely, pulls **by digest** and smoke-tests the published backend (`/health`, revision label) and backup (`--help`) images natively on ARM64. |
+| Post-publish verify (fail-closed) | For **both** images: captures the pushed manifest digest, requires `repository@sha256:<digest>` to resolve remotely, requires the commit tag to resolve to that same digest (an unparseable tag digest fails the run instead of being skipped), requires `org.opencontainers.image.revision` to equal the source commit, then pulls **by digest** and re-runs the ARM64 runtime smoke tests (backend `/health`; backup Python 3.13/OCI SDK imports, `pip check`, `pg_dump`/`pg_restore` 16, `--help`). Any failed or unparseable comparison fails the step. |
 | Release manifest | `release-manifest.json` (source commit, repositories, digests, digest references, platform, build timestamp, provenance, validation results) is uploaded as a 90-day workflow artifact and summarized in the step summary with the authoritative `repository@sha256:<digest>` references. |
 | Concurrency | A single repository-wide concurrency group with `cancel-in-progress: false` serializes runs; a queued publish is never cancelled mid-flight. |
 | Permissions | `contents: read` only. No other GitHub permissions are requested. |
@@ -96,8 +96,11 @@ Repository secrets:
 
 | Secret | Value |
 |---|---|
-| `OCIR_USERNAME` | `<tenancy-namespace>/<oci-username>` for a dedicated OCI user (see §3). |
-| `OCIR_AUTH_TOKEN` | That user's OCI auth token. Used only via `docker login --password-stdin`; never printed, logged, written to artifacts or echoed in summaries. |
+| `OCIR_USERNAME` | `<tenancy-namespace>/<oci-username>` for a dedicated OCI user (see §3). Injected only into the OCIR login/preflight step; the config-check step sees a presence boolean, not the value. |
+| `OCIR_AUTH_TOKEN` | That user's OCI auth token. Injected only into the login step and used only via `docker login --password-stdin`; never printed, logged, written to artifacts or echoed in summaries. |
+
+Neither credential is defined at job level, so build, smoke and manifest
+steps never receive them.
 
 Fail-closed behaviour: a `publish=true` run with any of the four values
 missing (or a registry value that is not an OCIR-shaped host) fails before

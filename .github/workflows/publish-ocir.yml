@@ -52,10 +52,11 @@ jobs:
       PLATFORM: linux/arm64
       BACKEND_LOCAL_TAG: opspilot-backend:ocir-pipeline
       BACKUP_LOCAL_TAG: opspilot-backup:ocir-pipeline
-      # GitHub expression context only; the secret value itself is never
-      # echoed, written to a file other than Docker's private config, or
-      # included in logs, artifacts or the step summary.
-      OCIR_USERNAME: ${{ secrets.OCIR_USERNAME }}
+      # NOTE: OCIR_USERNAME and OCIR_AUTH_TOKEN are deliberately NOT set at
+      # job level. Each is injected only into the single step that needs it
+      # (the login/preflight step for the username, the login step for the
+      # token), so no unrelated step inherits credential values and nothing
+      # can echo them into logs, artifacts or the step summary.
 
     steps:
       - name: Checkout repository
@@ -155,11 +156,14 @@ jobs:
         env:
           OCIR_REGISTRY: ${{ vars.OCIR_REGISTRY }}
           OCIR_NAMESPACE: ${{ vars.OCIR_NAMESPACE }}
+          # Presence booleans only: the secret values themselves are not
+          # exposed to this step at all.
+          OCIR_USERNAME_PRESENT: ${{ secrets.OCIR_USERNAME != '' }}
           OCIR_AUTH_TOKEN_PRESENT: ${{ secrets.OCIR_AUTH_TOKEN != '' }}
         run: |
           set -euo pipefail
           missing=0
-          for name in OCIR_REGISTRY OCIR_NAMESPACE OCIR_USERNAME OCIR_AUTH_TOKEN_PRESENT; do
+          for name in OCIR_REGISTRY OCIR_NAMESPACE OCIR_USERNAME_PRESENT OCIR_AUTH_TOKEN_PRESENT; do
             value="${!name:-}"
             if [ -z "${value}" ] || [ "${value}" = "false" ]; then
               echo "ERROR: required ${name} is not configured (repository variable/secret). Publishing fails closed."
@@ -329,25 +333,46 @@ jobs:
             exit 1
           fi
 
-          docker run --rm --platform "${PLATFORM}" "${BACKUP_LOCAL_TAG}" \
+          # `-i` is required: without an attached stdin the heredoc is not
+          # fed into the container, python3 would read EOF and the step could
+          # pass while executing nothing. Any ImportError or AssertionError
+          # makes python3 exit non-zero and fails this step.
+          docker run --rm -i --platform "${PLATFORM}" "${BACKUP_LOCAL_TAG}" \
             python3 - <<'PY'
           import platform
           import sys
 
           import cryptography
           import oci
-          from cryptography.hazmat.primitives.ciphers.aead import AESGCM  # noqa: F401
-          from oci.auth.signers import InstancePrincipalsSecurityTokenSigner  # noqa: F401
-          from oci.key_management import KmsCryptoClient  # noqa: F401
-          from oci.object_storage import ObjectStorageClient  # noqa: F401
-          from oci.object_storage.transfer.upload_manager import UploadManager  # noqa: F401
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          from oci.auth.signers import InstancePrincipalsSecurityTokenSigner
+          from oci.key_management import KmsCryptoClient
+          from oci.object_storage import ObjectStorageClient
+          from oci.object_storage.transfer.upload_manager import UploadManager
 
           major, minor = sys.version_info[:2]
           assert (major, minor) == (3, 13), f"expected Python 3.13, got {sys.version}"
-          assert platform.machine() == "aarch64", f"expected aarch64, got {platform.machine()}"
-          print(f"python_version={platform.python_version()}")
-          print(f"oci_version={oci.__version__}")
-          print(f"cryptography_version={cryptography.__version__}")
+          print(f"OK: python_version={platform.python_version()}")
+
+          machine = platform.machine()
+          assert machine == "aarch64", f"expected aarch64, got {machine}"
+          print(f"OK: arm64_runtime_arch={machine}")
+
+          assert AESGCM is not None
+          print(f"OK: cryptography={cryptography.__version__} with AESGCM")
+
+          assert oci.__version__
+          print(f"OK: oci_sdk={oci.__version__}")
+
+          assert ObjectStorageClient is not None
+          assert UploadManager is not None
+          print("OK: ObjectStorageClient and UploadManager")
+
+          assert KmsCryptoClient is not None
+          print("OK: KmsCryptoClient")
+
+          assert InstancePrincipalsSecurityTokenSigner is not None
+          print("OK: InstancePrincipalsSecurityTokenSigner")
           PY
           docker run --rm --platform "${PLATFORM}" "${BACKUP_LOCAL_TAG}" python -m pip check
           pg_dump_version="$(docker run --rm --platform "${PLATFORM}" "${BACKUP_LOCAL_TAG}" pg_dump --version)"
@@ -373,6 +398,9 @@ jobs:
         env:
           OCIR_REGISTRY: ${{ vars.OCIR_REGISTRY }}
           OCIR_NAMESPACE: ${{ vars.OCIR_NAMESPACE }}
+          # Credentials are scoped to this step only. --password-stdin keeps
+          # the token out of argv and logs.
+          OCIR_USERNAME: ${{ secrets.OCIR_USERNAME }}
           OCIR_AUTH_TOKEN: ${{ secrets.OCIR_AUTH_TOKEN }}
           COMMIT_TAG: ${{ steps.resolve.outputs.commit_tag }}
           COMMIT_SHA: ${{ steps.resolve.outputs.commit_sha }}
@@ -459,7 +487,7 @@ jobs:
           echo "Published ${BACKEND_REPO}:${COMMIT_TAG} -> ${backend_digest}"
           echo "Published ${BACKUP_REPO}:${COMMIT_TAG} -> ${backup_digest}"
 
-      - name: Verify published images by digest and smoke-test the remote digest (publish runs only)
+      - name: Verify published images by digest and smoke-test the remote digests (publish runs only)
         if: steps.resolve.outputs.publish == 'true'
         env:
           COMMIT_TAG: ${{ steps.resolve.outputs.commit_tag }}
@@ -472,44 +500,83 @@ jobs:
           set -euo pipefail
           FACTS_FILE="${RUNNER_TEMP:-/tmp}/ocir-pipeline-facts.env"
 
-          # Remote digest must match what was pushed, and the remote tag must
-          # still resolve to that digest (no drift between push and verify).
-          for pair in "${BACKEND_REPO}|${BACKEND_DIGEST}|backend" "${BACKUP_REPO}|${BACKUP_DIGEST}|backup"; do
-            repo="${pair%%|*}"
-            rest="${pair#*|}"
-            expected_digest="${rest%%|*}"
-            label="${rest##*|}"
+          # Every assertion below is fail-closed: a missing, ambiguous or
+          # unparseable remote result fails the step instead of being skipped.
+          # Both images must resolve by their captured digest, their immutable
+          # commit tag must still point at that digest, and the image metadata
+          # must carry linux/arm64 plus the exact source commit revision.
+          verify_remote_reference() {
+            local repo="$1"
+            local digest="$2"
+            local label="$3"
 
-            remote_by_digest="$(docker manifest inspect "${repo}@${expected_digest}" >/dev/null 2>&1 && echo ok || echo missing)"
-            if [ "${remote_by_digest}" != "ok" ]; then
-              echo "ERROR: ${repo}@${expected_digest} (${label}) is not resolvable in OCIR after push"
+            if [ -z "${digest}" ]; then
+              echo "ERROR: no digest was captured for the published ${label} image; refusing to verify an unrecorded publication"
               exit 1
             fi
-            remote_by_tag="$(docker buildx imagetools inspect "${repo}:${COMMIT_TAG}" 2>/dev/null \
-              | awk 'tolower($1)=="digest:" {print $2; exit}' || true)"
-            # If imagetools output cannot be parsed, fall back to the pushed
-            # digest comparison only, and always require the by-digest pull
-            # and smoke tests below to succeed.
-            if [ -n "${remote_by_tag}" ] && [ "${remote_by_tag}" != "${expected_digest}" ]; then
-              echo "ERROR: ${repo}:${COMMIT_TAG} resolves to ${remote_by_tag}, expected ${expected_digest}"
+            case "${digest}" in
+              sha256:*) ;;
+              *) echo "ERROR: ${label} digest '${digest}' is not a sha256 digest"; exit 1 ;;
+            esac
+
+            if ! docker manifest inspect "${repo}@${digest}" >/dev/null 2>&1; then
+              echo "ERROR: ${repo}@${digest} (${label}) is not resolvable in OCIR after push"
               exit 1
             fi
-            echo "OK: ${label} remote image verified at ${expected_digest}"
-          done
+            echo "OK: ${label} resolves by digest ${digest}"
+
+            local tag_digest=""
+            # Parse the top-level digest line regardless of indentation or
+            # list markers; `sha256:` is required, so a renamed/odd output
+            # yields an empty value and the fail-closed branch below fires.
+            tag_digest="$(docker buildx imagetools inspect "${repo}:${COMMIT_TAG}" 2>/dev/null \
+              | awk '{for (i = 1; i <= NF; i++) if (tolower($i) == "digest:" && $(i+1) ~ /^sha256:/) {print $(i+1); exit}}' || true)"
+            if [ -z "${tag_digest}" ]; then
+              echo "ERROR: could not parse a digest for ${repo}:${COMMIT_TAG}; the immutable tag cannot be verified, so publication is not accepted"
+              docker buildx imagetools inspect "${repo}:${COMMIT_TAG}" || true
+              exit 1
+            fi
+            if [ "${tag_digest}" != "${digest}" ]; then
+              echo "ERROR: ${repo}:${COMMIT_TAG} resolves to ${tag_digest}, but ${digest} was pushed"
+              exit 1
+            fi
+            echo "OK: ${label} immutable tag ${COMMIT_TAG} resolves to ${digest}"
+          }
+
+          assert_remote_metadata() {
+            local repo="$1"
+            local digest="$2"
+            local label="$3"
+            local ref="${repo}@${digest}"
+            local img_os img_arch revision
+
+            img_os="$(docker inspect --format '{{.Os}}' "${ref}")"
+            img_arch="$(docker inspect --format '{{.Architecture}}' "${ref}")"
+            if [ "${img_os}" != "linux" ] || [ "${img_arch}" != "arm64" ]; then
+              echo "ERROR: published ${label} image is ${img_os}/${img_arch}, expected linux/arm64"
+              exit 1
+            fi
+            revision="$(docker inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "${ref}")"
+            if [ "${revision}" != "${COMMIT_SHA}" ]; then
+              echo "ERROR: published ${label} revision label is '${revision}', expected source commit ${COMMIT_SHA}"
+              exit 1
+            fi
+            echo "OK: ${label} metadata is linux/arm64 with revision ${revision}"
+          }
+
+          verify_remote_reference "${BACKEND_REPO}" "${BACKEND_DIGEST}" "backend"
+          verify_remote_reference "${BACKUP_REPO}" "${BACKUP_DIGEST}" "backup"
 
           # Pull and smoke-test the published digests themselves (not the
           # local tags) on this native ARM64 runner.
           docker pull --platform "${PLATFORM}" "${BACKEND_REPO}@${BACKEND_DIGEST}" >/dev/null
           docker pull --platform "${PLATFORM}" "${BACKUP_REPO}@${BACKUP_DIGEST}" >/dev/null
+          assert_remote_metadata "${BACKEND_REPO}" "${BACKEND_DIGEST}" "backend"
+          assert_remote_metadata "${BACKUP_REPO}" "${BACKUP_DIGEST}" "backup"
 
           remote_arch="$(docker run --rm --platform "${PLATFORM}" "${BACKEND_REPO}@${BACKEND_DIGEST}" uname -m)"
           if [ "${remote_arch}" != "aarch64" ]; then
             echo "ERROR: published backend digest did not run as native aarch64 (got ${remote_arch})"
-            exit 1
-          fi
-          revision="$(docker inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "${BACKEND_REPO}@${BACKEND_DIGEST}")"
-          if [ "${revision}" != "${COMMIT_SHA}" ]; then
-            echo "ERROR: published backend digest revision label is '${revision}', expected source commit ${COMMIT_SHA}"
             exit 1
           fi
 
@@ -538,11 +605,68 @@ jobs:
             docker logs "${smoke_name}" 2>&1 | tail -n 100 || true
             exit 1
           fi
+          echo "OK: published backend digest boots natively and serves /health"
 
+          # Backup image: same runtime assertions as the local smoke test, run
+          # against the published digest. `-i` attaches stdin so the heredoc
+          # program actually executes inside the container.
+          backup_arch="$(docker run --rm --platform "${PLATFORM}" "${BACKUP_REPO}@${BACKUP_DIGEST}" uname -m)"
+          if [ "${backup_arch}" != "aarch64" ]; then
+            echo "ERROR: published backup digest did not run as native aarch64 (got ${backup_arch})"
+            exit 1
+          fi
+          backup_uid="$(docker run --rm --platform "${PLATFORM}" "${BACKUP_REPO}@${BACKUP_DIGEST}" python3 -c 'import os; print(os.getuid())')"
+          if [ "${backup_uid}" != "10001" ]; then
+            echo "ERROR: published backup runtime UID is ${backup_uid}, expected 10001"
+            exit 1
+          fi
+          docker run --rm -i --platform "${PLATFORM}" "${BACKUP_REPO}@${BACKUP_DIGEST}" \
+            python3 - <<'PY'
+          import platform
+          import sys
+
+          import cryptography
+          import oci
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          from oci.auth.signers import InstancePrincipalsSecurityTokenSigner
+          from oci.key_management import KmsCryptoClient
+          from oci.object_storage import ObjectStorageClient
+          from oci.object_storage.transfer.upload_manager import UploadManager
+
+          major, minor = sys.version_info[:2]
+          assert (major, minor) == (3, 13), f"expected Python 3.13, got {sys.version}"
+          print(f"OK: python_version={platform.python_version()}")
+          assert platform.machine() == "aarch64", f"expected aarch64, got {platform.machine()}"
+          print(f"OK: arm64_runtime_arch={platform.machine()}")
+          assert AESGCM is not None
+          print(f"OK: cryptography={cryptography.__version__} with AESGCM")
+          assert oci.__version__
+          print(f"OK: oci_sdk={oci.__version__}")
+          assert ObjectStorageClient is not None and UploadManager is not None
+          print("OK: ObjectStorageClient and UploadManager")
+          assert KmsCryptoClient is not None
+          print("OK: KmsCryptoClient")
+          assert InstancePrincipalsSecurityTokenSigner is not None
+          print("OK: InstancePrincipalsSecurityTokenSigner")
+          PY
+          docker run --rm --platform "${PLATFORM}" "${BACKUP_REPO}@${BACKUP_DIGEST}" python -m pip check
+          pg_dump_version="$(docker run --rm --platform "${PLATFORM}" "${BACKUP_REPO}@${BACKUP_DIGEST}" pg_dump --version)"
+          pg_restore_version="$(docker run --rm --platform "${PLATFORM}" "${BACKUP_REPO}@${BACKUP_DIGEST}" pg_restore --version)"
+          if [ "$(echo "${pg_dump_version}" | awk '{print $3}' | cut -d. -f1)" != "16" ]; then
+            echo "ERROR: published backup pg_dump is not a PostgreSQL 16 client (${pg_dump_version})"
+            exit 1
+          fi
+          if [ "$(echo "${pg_restore_version}" | awk '{print $3}' | cut -d. -f1)" != "16" ]; then
+            echo "ERROR: published backup pg_restore is not a PostgreSQL 16 client (${pg_restore_version})"
+            exit 1
+          fi
           docker run --rm --platform "${PLATFORM}" "${BACKUP_REPO}@${BACKUP_DIGEST}" \
             python scripts/backup_restore.py --help >/dev/null
+
+          docker rm -f "${smoke_name}" >/dev/null 2>&1 || true
+          trap - EXIT
           echo "remote_verify=passed" >> "${FACTS_FILE}"
-          echo "OK: published digests pulled and smoke-tested natively on ARM64"
+          echo "OK: both published digests verified by digest, tag, revision label and ARM64 runtime smoke"
 
       # NOTE on provenance/SBOM: this workflow deliberately uses plain
       # `docker buildx build --load` + `docker push` over the validated local
