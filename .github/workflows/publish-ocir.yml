@@ -424,15 +424,72 @@ jobs:
           # re-run never silently replaces an immutable publication; the
           # operator must verify the existing digest (release manifest from
           # the original run) before deciding anything further.
-          existing=""
-          for repo in "${backend_repo}" "${backup_repo}"; do
-            if docker manifest inspect "${repo}:${COMMIT_TAG}" >/dev/null 2>&1; then
-              echo "ERROR: tag ${COMMIT_TAG} already exists for ${repo}; immutable publications are never overwritten."
-              echo "Inspect the existing image (digest + org.opencontainers.image.revision label) and compare it with the original release manifest before proceeding."
-              existing=1
+          #
+          # The existence check is fail-closed. `docker manifest inspect`
+          # returns non-zero for a missing tag AND for auth failures, network
+          # errors and registry 5xx, so its exit status alone can never be
+          # read as "the tag does not exist". Only an explicit 404/missing-
+          # manifest response is treated as absence; every other outcome
+          # (401/403, authentication failure, timeout, 5xx, unrecognised
+          # output) aborts publishing because the remote state is unknown.
+          tag_state() {
+            local repo="$1"
+            local output=""
+            local status=0
+            local normalized=""
+
+            output="$(docker manifest inspect "${repo}:${COMMIT_TAG}" 2>&1)" || status=$?
+            if [ "${status}" -eq 0 ]; then
+              printf '%s' "existing"
+              return 0
             fi
+
+            normalized="$(printf '%s' "${output}" | tr '[:upper:]' '[:lower:]')"
+
+            # Authentication/authorisation problems are never "absent".
+            case "${normalized}" in
+              *"401"*|*"403"*|*"unauthorized"*|*"forbidden"*|*"denied"*|*"authentication required"*|*"insufficient_scope"*|*"no basic auth credentials"*|*"invalid username"*)
+                echo "ERROR: OCIR denied the pre-publish manifest check for ${repo}:${COMMIT_TAG}; the tag state is unknown, so publishing is refused." >&2
+                printf '%s\n' "${output}" >&2
+                return 2
+                ;;
+            esac
+
+            # Only an explicit missing-manifest response proves the tag is free.
+            case "${normalized}" in
+              *"no such manifest"*|*"manifest unknown"*|*"manifest not found"*|*"404"*)
+                printf '%s' "absent"
+                return 0
+                ;;
+            esac
+
+            echo "ERROR: could not determine whether ${repo}:${COMMIT_TAG} exists (network error, registry 5xx or unrecognised response); an inconclusive check is never treated as a missing tag." >&2
+            printf '%s\n' "${output}" >&2
+            return 3
+          }
+
+          for repo in "${backend_repo}" "${backup_repo}"; do
+            state=""
+            if ! state="$(tag_state "${repo}")"; then
+              echo "ERROR: pre-publish existence check for ${repo}:${COMMIT_TAG} was inconclusive; nothing will be pushed."
+              exit 1
+            fi
+            case "${state}" in
+              absent)
+                echo "OK: ${repo}:${COMMIT_TAG} does not exist yet (explicit manifest-not-found response)"
+                ;;
+              existing)
+                echo "ERROR: tag ${COMMIT_TAG} already exists for ${repo}; immutable publications are never overwritten."
+                echo "Inspect the existing image (digest + org.opencontainers.image.revision label) and compare it with the original release manifest before proceeding."
+                existing=1
+                ;;
+              *)
+                echo "ERROR: unexpected tag state '${state}' for ${repo}:${COMMIT_TAG}; refusing to publish."
+                exit 1
+                ;;
+            esac
           done
-          if [ -n "${existing}" ]; then
+          if [ -n "${existing:-}" ]; then
             exit 1
           fi
           echo "OK: neither commit tag exists in OCIR; publication may proceed"
@@ -449,6 +506,8 @@ jobs:
         run: |
           set -euo pipefail
           FACTS_FILE="${RUNNER_TEMP:-/tmp}/ocir-pipeline-facts.env"
+          PUBLICATION_FILE="release-manifest/partial-publication.json"
+          mkdir -p "$(dirname "${PUBLICATION_FILE}")"
           build_timestamp="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           echo "build_timestamp=${build_timestamp}" >> "${FACTS_FILE}"
 
@@ -458,34 +517,155 @@ jobs:
           docker tag "${BACKEND_LOCAL_TAG}" "${BACKEND_REPO}:${COMMIT_TAG}"
           docker tag "${BACKUP_LOCAL_TAG}" "${BACKUP_REPO}:${COMMIT_TAG}"
 
+          # Push logs are captured to a file and replayed on stderr; stdout
+          # carries nothing but the validated digest. Without this split, the
+          # progress stream would be captured by the caller's command
+          # substitution alongside the digest.
+          #
+          # Exit codes: 1 = push failed, 2 = push reported success but no valid
+          # digest was present in its output (the pushed digest is unknown).
           push_with_digest() {
             local repo="$1"
             local output_file="$2"
-            # `docker push` prints "digest: sha256:<digest> size: <n>" on
-            # success. Capture it to a private temp file; echo only the
-            # digest, never any credential material (none is in this output).
-            docker push "${repo}:${COMMIT_TAG}" | tee "${output_file}"
-            digest="$(grep -Eo 'digest: sha256:[a-f0-9]{64}' "${output_file}" | tail -n1 | awk '{print $2}')"
-            if [ -z "${digest}" ]; then
-              echo "ERROR: could not capture pushed digest for ${repo}:${COMMIT_TAG}"
-              exit 1
+            local digest=""
+
+            if ! docker push "${repo}:${COMMIT_TAG}" > "${output_file}" 2>&1; then
+              echo "ERROR: docker push failed for ${repo}:${COMMIT_TAG}" >&2
+              cat "${output_file}" >&2 || true
+              return 1
+            fi
+            cat "${output_file}" >&2 || true
+
+            digest="$(grep -Eo 'digest: sha256:[a-f0-9]{64}' "${output_file}" | tail -n1 | awk '{print $2}' || true)"
+            if [[ ! "${digest}" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+              echo "ERROR: push of ${repo}:${COMMIT_TAG} reported success but no valid 'digest: sha256:<64 hex>' line was found; the pushed digest is unrecorded" >&2
+              return 2
             fi
             printf '%s' "${digest}"
           }
 
-          backend_digest="$(push_with_digest "${BACKEND_REPO}" "${RUNNER_TEMP}/backend-push.log")"
-          backup_digest="$(push_with_digest "${BACKUP_REPO}" "${RUNNER_TEMP}/backup-push.log")"
+          # Persist a successful digest immediately: everything after this
+          # point can fail, and an already published image must still be
+          # recorded in the run facts, step outputs and partial record.
+          record_published() {
+            local label="$1"
+            local repo="$2"
+            local digest="$3"
+            local ref="${repo}@${digest}"
 
-          {
-            echo "backend_digest=${backend_digest}"
-            echo "backup_digest=${backup_digest}"
-            echo "backend_ref=${BACKEND_REPO}@${backend_digest}"
-            echo "backup_ref=${BACKUP_REPO}@${backup_digest}"
-          } >> "${GITHUB_OUTPUT}"
-          echo "backend_digest=${backend_digest}" >> "${FACTS_FILE}"
-          echo "backup_digest=${backup_digest}" >> "${FACTS_FILE}"
-          echo "Published ${BACKEND_REPO}:${COMMIT_TAG} -> ${backend_digest}"
-          echo "Published ${BACKUP_REPO}:${COMMIT_TAG} -> ${backup_digest}"
+            {
+              echo "${label}_digest=${digest}"
+              echo "${label}_ref=${ref}"
+              echo "${label}_published_at=${build_timestamp}"
+            } >> "${FACTS_FILE}"
+            {
+              echo "${label}_digest=${digest}"
+              echo "${label}_ref=${ref}"
+            } >> "${GITHUB_OUTPUT}"
+            echo "Published ${repo}:${COMMIT_TAG} -> ${digest}"
+          }
+
+          # Rewrite the partial-publication record so the state of every
+          # image is durable even when the job stops mid-flight. Published
+          # immutable images are never deleted, retagged or overwritten to
+          # recover from a failure.
+          write_publication_record() {
+            local status="$1"
+            local failed_image="$2"
+
+            echo "publication_status=${status}" >> "${FACTS_FILE}"
+            if [ -n "${failed_image}" ]; then
+              echo "publication_failed_image=${failed_image}" >> "${FACTS_FILE}"
+            fi
+
+            PUBLICATION_STATUS="${status}" \
+            PUBLICATION_FAILED_IMAGE="${failed_image}" \
+            PUBLICATION_BUILD_TIMESTAMP="${build_timestamp}" \
+            PUBLICATION_FILE="${PUBLICATION_FILE}" \
+            PUBLICATION_FACTS_FILE="${FACTS_FILE}" \
+            python3 - <<'PY'
+          import json
+          import os
+
+          facts = {}
+          try:
+              with open(os.environ["PUBLICATION_FACTS_FILE"], encoding="utf-8") as fh:
+                  for line in fh:
+                      if "=" in line:
+                          key, value = line.rstrip("\n").split("=", 1)
+                          facts[key] = value
+          except OSError:
+              facts = {}
+
+          tag = os.environ.get("COMMIT_TAG", "")
+          images = {}
+          for label in ("backend", "backup"):
+              repo = os.environ.get(f"{label.upper()}_REPO", "")
+              digest = facts.get(f"{label}_digest", "")
+              images[label] = {
+                  "repository": repo,
+                  "tag": tag,
+                  "digest": digest,
+                  "reference": f"{repo}@{digest}" if digest else "",
+                  "pushed_at": facts.get(f"{label}_published_at", ""),
+                  "published": bool(digest),
+              }
+
+          status = os.environ["PUBLICATION_STATUS"]
+          record = {
+              "schema_version": 1,
+              "kind": "opspilot-ocir-partial-publication",
+              "status": status,
+              "failed_image": os.environ.get("PUBLICATION_FAILED_IMAGE", ""),
+              "source": {
+                  "repository": "https://github.com/varun539/OpsPilot",
+                  "commit_sha": os.environ.get("COMMIT_SHA", ""),
+                  "commit_tag": tag,
+              },
+              "platform": "linux/arm64",
+              "build_timestamp": os.environ.get("PUBLICATION_BUILD_TIMESTAMP", ""),
+              "reconciliation_required": status != "complete",
+              "images": images,
+              "note": (
+                  "Immutable images that were already published are never deleted, "
+                  "retagged or overwritten to recover from this failure. Reconcile "
+                  "using the partial-publication procedure in docs/ocir-publishing.md."
+              ),
+          }
+          with open(os.environ["PUBLICATION_FILE"], "w", encoding="utf-8") as fh:
+              json.dump(record, fh, indent=2, sort_keys=True)
+              fh.write("\n")
+          print(f"publication record: {status} (failed_image={record['failed_image'] or 'none'})")
+          PY
+          }
+
+          push_status=0
+          backend_digest="$(push_with_digest "${BACKEND_REPO}" "${RUNNER_TEMP}/backend-push.log")" || push_status=$?
+          if [ "${push_status}" -ne 0 ]; then
+            if [ "${push_status}" -eq 2 ]; then
+              write_publication_record "failed-digest-unknown" "backend"
+            else
+              write_publication_record "failed" "backend"
+            fi
+            echo "ERROR: backend publication did not complete; stopping before the backup push. Reconcile ${BACKEND_REPO}:${COMMIT_TAG} before retrying (docs/ocir-publishing.md)." >&2
+            exit 1
+          fi
+          record_published "backend" "${BACKEND_REPO}" "${backend_digest}"
+          write_publication_record "partial" ""
+
+          push_status=0
+          backup_digest="$(push_with_digest "${BACKUP_REPO}" "${RUNNER_TEMP}/backup-push.log")" || push_status=$?
+          if [ "${push_status}" -ne 0 ]; then
+            if [ "${push_status}" -eq 2 ]; then
+              write_publication_record "failed-digest-unknown" "backup"
+            else
+              write_publication_record "failed" "backup"
+            fi
+            echo "ERROR: PARTIAL PUBLICATION — backend ${BACKEND_REPO}@${backend_digest} is published and will NOT be overwritten, deleted or retagged; the backup image was not published. Follow the reconciliation procedure in docs/ocir-publishing.md before any retry." >&2
+            exit 1
+          fi
+          record_published "backup" "${BACKUP_REPO}" "${backup_digest}"
+          write_publication_record "complete" ""
 
       - name: Verify published images by digest and smoke-test the remote digests (publish runs only)
         if: steps.resolve.outputs.publish == 'true'
@@ -690,7 +870,7 @@ jobs:
           BACKEND_DIGEST: ${{ steps.publish.outputs.backend_digest }}
           BACKUP_DIGEST: ${{ steps.publish.outputs.backup_digest }}
         run: |
-          set -uo pipefail
+          set -euo pipefail
           FACTS_FILE="${RUNNER_TEMP:-/tmp}/ocir-pipeline-facts.env"
           fact() {
             local value
@@ -706,16 +886,54 @@ jobs:
           import json, os
           facts = {}
           facts_path = os.path.join(os.environ.get("RUNNER_TEMP", "/tmp"), "ocir-pipeline-facts.env")
-          for line in open(facts_path):
-              if "=" in line:
-                  k, v = line.rstrip("\n").split("=", 1)
-                  facts[k] = v
+          try:
+              with open(facts_path, encoding="utf-8") as facts_fh:
+                  for line in facts_fh:
+                      if "=" in line:
+                          k, v = line.rstrip("\n").split("=", 1)
+                          facts[k] = v
+          except OSError:
+              # A run that failed before any facts were recorded still gets a
+              # manifest with explicit 'not-collected' validation values.
+              facts = {}
           publish = os.environ.get("PUBLISH", "") == "true"
+          # Prefer the durably recorded facts over step env: outputs from a
+          # step that failed mid-publish are not guaranteed to be propagated.
+          backend_digest = facts.get("backend_digest") or os.environ.get("BACKEND_DIGEST", "")
+          backup_digest = facts.get("backup_digest") or os.environ.get("BACKUP_DIGEST", "")
+
+          partial_path = os.path.join("release-manifest", "partial-publication.json")
+          partial = {}
+          if os.path.exists(partial_path):
+              try:
+                  with open(partial_path, encoding="utf-8") as partial_fh:
+                      partial = json.load(partial_fh)
+              except ValueError:
+                  partial = {}
+
+          if not publish:
+              publication_status = "not-attempted"
+          else:
+              publication_status = partial.get("status", "not-started")
+          reconciliation_required = publication_status in (
+              "partial",
+              "failed",
+              "failed-digest-unknown",
+          )
+
           manifest = {
               "schema_version": 1,
               "kind": "opspilot-ocir-release",
               "mode": os.environ.get("MODE", "validate-only"),
-              "published": publish,
+              "published": publish and bool(backend_digest) and bool(backup_digest),
+              "publish_mode": publish,
+              "publication": {
+                  "status": publication_status,
+                  "failed_image": partial.get("failed_image", ""),
+                  "partial_record": partial_path if partial else "",
+                  "reconciliation_required": reconciliation_required,
+                  "immutable_images_never_overwritten": True,
+              },
               "source": {
                   "repository": "https://github.com/varun539/OpsPilot",
                   "commit_sha": os.environ.get("COMMIT_SHA", ""),
@@ -727,19 +945,19 @@ jobs:
                   "backend": {
                       "repository": os.environ.get("BACKEND_REPO", ""),
                       "tag": os.environ.get("COMMIT_TAG", ""),
-                      "digest": os.environ.get("BACKEND_DIGEST", ""),
+                      "digest": backend_digest,
                       "reference": (
-                          f"{os.environ.get('BACKEND_REPO','')}@{os.environ.get('BACKEND_DIGEST','')}"
-                          if publish and os.environ.get("BACKEND_DIGEST") else ""
+                          f"{os.environ.get('BACKEND_REPO','')}@{backend_digest}"
+                          if backend_digest else ""
                       ),
                   },
                   "backup": {
                       "repository": os.environ.get("BACKUP_REPO", ""),
                       "tag": os.environ.get("COMMIT_TAG", ""),
-                      "digest": os.environ.get("BACKUP_DIGEST", ""),
+                      "digest": backup_digest,
                       "reference": (
-                          f"{os.environ.get('BACKUP_REPO','')}@{os.environ.get('BACKUP_DIGEST','')}"
-                          if publish and os.environ.get("BACKUP_DIGEST") else ""
+                          f"{os.environ.get('BACKUP_REPO','')}@{backup_digest}"
+                          if backup_digest else ""
                       ),
                   },
               },
@@ -796,17 +1014,42 @@ jobs:
             echo "| Backend /health smoke | $(fact backend_health not-run) |"
             echo "| Backup smoke | $(fact backup_smoke not-run) |"
             echo "| Remote digest verify + smoke | $(fact remote_verify not-run) |"
+            if [ "${PUBLISH:-false}" = "true" ]; then
+              publication_status="$(fact publication_status not-started)"
+            else
+              publication_status="not-attempted"
+            fi
+            echo "| Publication status | ${publication_status} |"
             echo ""
-            if [ -n "${BACKEND_DIGEST:-}" ]; then
+            summary_backend_digest="$(fact backend_digest '')"
+            summary_backup_digest="$(fact backup_digest '')"
+            if [ -n "${summary_backend_digest}" ] || [ -n "${summary_backup_digest}" ]; then
               echo "### Published digest references (authoritative)"
               echo ""
-              echo "- Backend: \`${BACKEND_REPO}@${BACKEND_DIGEST}\`"
-              echo "- Backup: \`${BACKUP_REPO}@${BACKUP_DIGEST}\`"
+              if [ -n "${summary_backend_digest}" ]; then
+                echo "- Backend: \`${BACKEND_REPO}@${summary_backend_digest}\`"
+              else
+                echo "- Backend: not published"
+              fi
+              if [ -n "${summary_backup_digest}" ]; then
+                echo "- Backup: \`${BACKUP_REPO}@${summary_backup_digest}\`"
+              else
+                echo "- Backup: not published"
+              fi
               echo ""
               echo "Pin production Compose to these \`repository@sha256:<digest>\` references (phase 29M.3.3.3.2). A tag alone is not sufficient."
+              echo "Only publish-referenced digests whose remote verification passed in this run."
             else
               echo "Nothing was published in this run. No digest reference exists yet."
               echo "To publish: merge this pipeline to \`main\`, configure the OCIR repository variables/secrets (docs/ocir-publishing.md), then dispatch this workflow against \`main\` with \`publish=true\`."
+            fi
+            if [ "${publication_status}" = "failed" ] || [ "${publication_status}" = "partial" ] || [ "${publication_status}" = "failed-digest-unknown" ]; then
+              echo ""
+              echo "### PARTIAL PUBLICATION — reconciliation required"
+              echo ""
+              echo "This run did not publish both images (status: \`${publication_status}\`, failed image: \`$(fact publication_failed_image none)\`)."
+              echo "Anything already pushed keeps its immutable \`${COMMIT_TAG}\` tag and must **not** be deleted, retagged, overwritten or force-pushed."
+              echo "Reconcile using the partial-publication procedure in docs/ocir-publishing.md; the record is in the \`partial-publication.json\` artifact entry."
             fi
             echo ""
             echo "BuildKit provenance/SBOM: not generated by this flow. Image signing: not implemented."
@@ -814,12 +1057,14 @@ jobs:
           } >> "${GITHUB_STEP_SUMMARY}"
           echo "Wrote release manifest and job summary"
 
-      - name: Upload release manifest artifact
+      - name: Upload release manifest and publication record artifact
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ocir-release-manifest-${{ steps.resolve.outputs.commit_sha }}
-          path: release-manifest/release-manifest.json
+          path: |
+            release-manifest/release-manifest.json
+            release-manifest/partial-publication.json
           if-no-files-found: error
           retention-days: 90
 

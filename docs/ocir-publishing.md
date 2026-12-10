@@ -29,10 +29,10 @@ authentication.
 | Runner | Native `ubuntu-24.04-arm` (no QEMU/binfmt); the workflow asserts `aarch64` for the runner, Docker daemon, BuildKit and the running containers. |
 | Builds | The real `backend/Dockerfile` and `backend/Dockerfile.backup` for `linux/arm64`, with `org.opencontainers.image.revision=<full commit SHA>` labels. |
 | Pre-publish validation | Image OS/architecture, unprivileged UID 10001 inside each container, backend boot + `GET /health` (development-auth smoke mode, throwaway databases, loopback port only), backup Python 3.13/OCI SDK imports, `pip check`, `pg_dump`/`pg_restore` 16, `backup_restore.py --help`. |
-| Publish | Only after validation, only on a `publish=true` run against `main`. Tags are `sha-<full-git-sha>`; `latest` is never created or pushed. |
-| Overwrite guard | Before pushing, `docker manifest inspect` checks both commit tags remotely. If either already exists the run fails and nothing is overwritten; verify the existing digest/labels against the original release manifest instead of re-publishing. |
+| Publish | Only after validation, only on a `publish=true` run against `main`. Tags are `sha-<full-git-sha>`; `latest` is never created or pushed. `docker push` progress is captured to a log file and replayed on stderr, and the validated `sha256:<64 hex>` digest is the only thing written to stdout, so the captured digest can never contain progress text. Each successful digest is persisted immediately (run facts, step outputs, partial-publication record). A failed push, a missing digest or a malformed digest fails the run immediately. |
+| Overwrite guard (fail-closed) | Before pushing, `docker manifest inspect` checks both commit tags remotely. Only an explicit `no such manifest` / 404 response is accepted as "the tag is free". An existing manifest refuses publication, and 401/403, authentication failures, timeouts, network errors, registry 5xx or any unrecognised response abort the run — an inconclusive check is never treated as proof that a tag does not exist. If a tag already exists, verify its digest/labels against the original release manifest instead of re-publishing. |
 | Post-publish verify (fail-closed) | For **both** images: captures the pushed manifest digest, requires `repository@sha256:<digest>` to resolve remotely, requires the commit tag to resolve to that same digest (an unparseable tag digest fails the run instead of being skipped), requires `org.opencontainers.image.revision` to equal the source commit, then pulls **by digest** and re-runs the ARM64 runtime smoke tests (backend `/health`; backup Python 3.13/OCI SDK imports, `pip check`, `pg_dump`/`pg_restore` 16, `--help`). Any failed or unparseable comparison fails the step. |
-| Release manifest | `release-manifest.json` (source commit, repositories, digests, digest references, platform, build timestamp, provenance, validation results) is uploaded as a 90-day workflow artifact and summarized in the step summary with the authoritative `repository@sha256:<digest>` references. |
+| Release manifest | `release-manifest.json` (source commit, repositories, digests, digest references, platform, build timestamp, provenance, validation results, `publication.status`/`reconciliation_required`) plus, on publish runs, `partial-publication.json` (per-image published state, failed image, digests) are uploaded together as a 90-day workflow artifact and summarized in the step summary with the authoritative `repository@sha256:<digest>` references. `published` is only true when **both** images record a digest. |
 | Concurrency | A single repository-wide concurrency group with `cancel-in-progress: false` serializes runs; a queued publish is never cancelled mid-flight. |
 | Permissions | `contents: read` only. No other GitHub permissions are requested. |
 
@@ -276,10 +276,61 @@ break cold starts and create false confidence.
   `repository@sha256:<digest>` references from the step summary / manifest
   artifact; those are the only authoritative deployment references.
 - **Re-running the same commit:** if the commit tag already exists, the run
-  refuses to overwrite it. Retrieve the original release-manifest artifact,
-  verify the existing image's digest and revision label remotely, and treat
-  any mismatch as an incident to investigate — never as a reason to force a
-  re-push.
+  refuses to overwrite it (see "Partial publication" below for the case
+  where only one of the two images was published). Retrieve the original
+  release-manifest artifact, verify the existing image's digest and revision
+  label remotely, and treat any mismatch as an incident to investigate —
+  never as a reason to force a re-push.
+- **Local checks for the publish helpers:**
+  `bash tests/test_publish_ocir_digest_capture.sh` extracts the digest-capture
+  and tag-existence helpers from this workflow and runs them against a fake
+  `docker` (no registry, no credentials, no images). It asserts that stdout
+  carries exactly one valid digest with no progress text, that push failure /
+  missing digest / malformed digest fail, and that auth, 5xx, timeout and
+  unrecognised `docker manifest inspect` responses fail closed instead of
+  being read as "tag absent".
+
+### Partial publication (one image pushed, the other failed)
+
+Backend and backup are pushed sequentially, so a run can end with the backend
+`sha-<commit>` tag published and no backup image.
+
+What the workflow does in that case:
+
+1. Persists the backend digest to the run facts, step outputs and
+   `release-manifest/partial-publication.json` **before** attempting the
+   backup push.
+2. Rewrites the record after each push: `partial` (one image up), `complete`
+   (both up), or `failed` / `failed-digest-unknown` with `failed_image`,
+   per-image `published` flags and `reconciliation_required: true`.
+3. Still uploads the manifest artifact (`if: always()`), prints a
+   **PARTIAL PUBLICATION — reconciliation required** block in the step
+   summary, and fails the job.
+4. Never deletes, retags, force-pushes or overwrites the image that *was*
+   published. The immutable tag is the record of what happened.
+
+Reconciliation procedure (deliberate, operator-driven, no force):
+
+1. Download the `ocir-release-manifest-<sha>` artifact and read
+   `partial-publication.json`; note which image is published and its exact
+   digest.
+2. Confirm the published tag still resolves to that digest
+   (`docker manifest inspect <repo>:sha-<commit>`,
+   `docker buildx imagetools inspect <repo>:sha-<commit>`) and that
+   `org.opencontainers.image.revision` equals the source commit.
+3. Fix the cause of the failed push (credentials, IAM policy, network,
+   repository quota). Do not "fix" it by pointing the same tag at different
+   bytes.
+4. A plain re-dispatch will be refused by the overwrite guard while the
+   published tag exists. That is intentional: there is no per-image retry
+   input, so completing a partial publication is either a reviewed change
+   that adds one, or a documented operator action recorded in the incident
+   report. Deleting the published image to unblock the guard is forbidden.
+5. If the published image itself is wrong, do not reuse its tag: land a new
+   commit (new `sha-<commit>` tag) and publish that instead.
+6. Pin nothing into production from a partial run. `compose.production.yaml`
+   gets digests only from a run whose two images are `complete` and whose
+   remote digest verification passed.
 - **Rotation:** rotate `OCIR_AUTH_TOKEN` by issuing a new OCI auth token,
   updating the GitHub secret, and revoking the old token in OCI. Rotation
   does not affect the production instance principal.
