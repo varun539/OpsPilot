@@ -70,10 +70,33 @@ jobs:
           REF_NAME: ${{ github.ref_name }}
           REF_TYPE: ${{ github.ref_type }}
           SHA: ${{ github.sha }}
+          OCIR_REGISTRY_PRESENT: ${{ vars.OCIR_REGISTRY != '' }}
+          OCIR_NAMESPACE_PRESENT: ${{ vars.OCIR_NAMESPACE != '' }}
+          OCIR_USERNAME_PRESENT: ${{ secrets.OCIR_USERNAME != '' }}
+          OCIR_AUTH_TOKEN_PRESENT: ${{ secrets.OCIR_AUTH_TOKEN != '' }}
         run: |
           set -euo pipefail
           echo "Event: ${EVENT_NAME}; ref: ${REF_TYPE}/${REF_NAME}; sha: ${SHA}"
           echo "Requested publish: ${REQUESTED_PUBLISH}"
+
+          skip_publish_without_configuration() {
+            local name
+            local missing=()
+            for name in OCIR_REGISTRY_PRESENT OCIR_NAMESPACE_PRESENT OCIR_USERNAME_PRESENT OCIR_AUTH_TOKEN_PRESENT; do
+              if [ "${!name:-false}" != "true" ]; then
+                missing+=("${name%_PRESENT}")
+              fi
+            done
+            if [ "${#missing[@]}" -eq 0 ]; then
+              return 1
+            fi
+
+            echo "publish=false" >> "${GITHUB_OUTPUT}"
+            echo "mode=validate-only" >> "${GITHUB_OUTPUT}"
+            echo "publish_skipped=true" >> "${GITHUB_OUTPUT}"
+            echo "::warning::Publish was requested, but OCIR configuration is incomplete (${missing[*]}). Continuing with ARM64 validation only; nothing will be pushed."
+            return 0
+          }
 
           commit_tag="sha-${SHA}"
           {
@@ -102,6 +125,10 @@ jobs:
           if [ "${SHA}" != "${main_tip}" ]; then
             echo "ERROR: dispatched commit ${SHA} is not the current tip of main (${main_tip}). Re-dispatch from main."
             exit 1
+          fi
+
+          if skip_publish_without_configuration; then
+            exit 0
           fi
 
           echo "publish=true" >> "${GITHUB_OUTPUT}"
@@ -927,6 +954,7 @@ jobs:
         env:
           MODE: ${{ steps.resolve.outputs.mode }}
           PUBLISH: ${{ steps.resolve.outputs.publish }}
+          PUBLISH_SKIPPED: ${{ steps.resolve.outputs.publish_skipped }}
           COMMIT_SHA: ${{ steps.resolve.outputs.commit_sha }}
           COMMIT_TAG: ${{ steps.resolve.outputs.commit_tag }}
           BACKEND_REPO: ${{ steps.ocir-preflight.outputs.backend_repo }}
@@ -1283,6 +1311,10 @@ jobs:
             echo "| Remote verified | ${readiness_remote} |"
             echo "| Deployable | ${readiness_deployable} |"
             echo "| Deployment state | ${readiness_state} |"
+            if [ "${PUBLISH_SKIPPED:-false}" = "true" ]; then
+              echo ""
+              echo "> Publish was requested but skipped because OCIR configuration is incomplete. ARM64 validation continued; nothing was pushed."
+            fi
             echo ""
             write_publication_summary \
               "${readiness_backend_state}" \

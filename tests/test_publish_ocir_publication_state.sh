@@ -80,11 +80,17 @@ extract_manifest_generator() {
   ' "${WORKFLOW}" | sed 's/^          //'
 }
 
+extract_optional_publish_guard() {
+  sed -n '/^          skip_publish_without_configuration() {/,/^          }$/p' "${WORKFLOW}" \
+    | sed 's/^          //'
+}
+
 write_record_src="$(extract_write_publication_record)"
 manifest_src="$(extract_manifest_generator)"
 summary_src="$(extract_publication_summary)"
+publish_guard_src="$(extract_optional_publish_guard)"
 
-if [ -z "${write_record_src}" ] || [ -z "${manifest_src}" ] || [ -z "${summary_src}" ]; then
+if [ -z "${write_record_src}" ] || [ -z "${manifest_src}" ] || [ -z "${summary_src}" ] || [ -z "${publish_guard_src}" ]; then
   echo "ERROR: could not extract helpers from ${WORKFLOW}" >&2
   exit 1
 fi
@@ -111,6 +117,11 @@ fi
 eval "${summary_src}"
 if ! declare -F write_publication_summary >/dev/null; then
   echo "ERROR: extracted helper did not define write_publication_summary" >&2
+  exit 1
+fi
+eval "${publish_guard_src}"
+if ! declare -F skip_publish_without_configuration >/dev/null; then
+  echo "ERROR: extracted helper did not define skip_publish_without_configuration" >&2
   exit 1
 fi
 
@@ -244,6 +255,37 @@ assert_manifest() {
     fail "${label}: expected '${expected}', got '${actual}'"
   fi
 }
+
+# --- optional publish configuration guard ----------------------------------
+
+echo "== optional publishing: missing configuration falls back to validation =="
+GITHUB_OUTPUT="${WORKDIR}/publish-output.env"
+export GITHUB_OUTPUT
+OCIR_REGISTRY_PRESENT=true
+OCIR_NAMESPACE_PRESENT=true
+OCIR_USERNAME_PRESENT=true
+OCIR_AUTH_TOKEN_PRESENT=false
+if skip_publish_without_configuration; then
+  pass "missing credentials skip publishing without failing validation"
+else
+  fail "missing credentials did not skip publishing"
+fi
+assert_contains "${GITHUB_OUTPUT}" "publish=false" "missing credentials disable publishing"
+assert_contains "${GITHUB_OUTPUT}" "mode=validate-only" "missing credentials select validation-only mode"
+assert_contains "${GITHUB_OUTPUT}" "publish_skipped=true" "missing credentials are marked as a skipped publish"
+
+: > "${GITHUB_OUTPUT}"
+OCIR_AUTH_TOKEN_PRESENT=true
+if skip_publish_without_configuration; then
+  fail "complete configuration unexpectedly skipped publishing"
+else
+  pass "complete configuration continues to publishing preflight"
+fi
+if [ ! -s "${GITHUB_OUTPUT}" ]; then
+  pass "complete configuration does not write skip outputs"
+else
+  fail "complete configuration wrote skip outputs"
+fi
 
 # --- write_publication_record ---------------------------------------------
 
