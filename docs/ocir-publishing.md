@@ -25,7 +25,7 @@ authentication.
 | Step | Behaviour |
 |---|---|
 | Trigger | `workflow_dispatch` only. There is no push, pull-request, schedule or tag trigger, so neither push-to-main nor PR validation can ever publish. |
-| Decision | `publish=false` (the default) is a full validation run that publishes nothing. Publishing requires `publish=true` **and** a dispatch against `main` whose commit is still the current tip of `origin/main`; any other combination fails closed. |
+| Decision | `publish=false` (the default) is a full validation run that publishes nothing. Publishing requires `publish=true`, a dispatch against `main` whose commit is still the current tip of `origin/main`, and complete OCIR configuration. If OCIR variables or secrets are missing, the workflow warns, downgrades to validation-only, and skips publishing; malformed configured values still fail closed. |
 | Runner | Native `ubuntu-24.04-arm` (no QEMU/binfmt); the workflow asserts `aarch64` for the runner, Docker daemon, BuildKit and the running containers. |
 | Builds | The real `backend/Dockerfile` and `backend/Dockerfile.backup` for `linux/arm64`, with `org.opencontainers.image.revision=<full commit SHA>` labels. |
 | Pre-publish validation | Image OS/architecture, unprivileged UID 10001 inside each container, backend boot + `GET /health` (development-auth smoke mode, throwaway databases, loopback port only), backup Python 3.13/OCI SDK imports, `pip check`, `pg_dump`/`pg_restore` 16, `backup_restore.py --help`. |
@@ -154,8 +154,10 @@ Neither credential is defined at job level, so build, smoke and manifest
 steps never receive them.
 
 Fail-closed behaviour: a `publish=true` run with any of the four values
-missing (or a registry value that is not an OCIR-shaped host) fails before
-any login or push. Validation-only runs (`publish=false`) need none of them.
+missing is downgraded to validation-only, with an explicit warning; no login
+or push is attempted. A configured registry value that is not an OCIR-shaped
+host, or other malformed configuration, still fails before login or push.
+Validation-only runs (`publish=false`) need none of these values.
 
 ## 3. Required OCI configuration (documented, not applied by this phase)
 
