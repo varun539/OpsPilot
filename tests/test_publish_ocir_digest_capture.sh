@@ -13,9 +13,11 @@
 #   * docker push failure        -> helper fails, stdout empty
 #   * push without a digest      -> helper fails, stdout empty
 #   * malformed digest           -> helper fails, stdout empty
-#   * pre-publish tag existence  -> only an explicit missing-manifest response
-#                                  counts as "absent"; auth, 5xx, network and
-#                                  unrecognised failures abort publishing.
+#   * pre-publish tag existence  -> only a clearly identified missing-manifest
+#                                  response counts as "absent"; a generic/
+#                                  bare 404, NAME_UNKNOWN (missing repository),
+#                                  auth, 5xx, network and unrecognised failures
+#                                  abort publishing.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -134,6 +136,22 @@ case "${1:-}" in
         ;;
       manifest-unrecognised)
         printf 'something entirely unexpected happened\n' >&2
+        exit 1
+        ;;
+      manifest-generic-404)
+        printf 'Error response from daemon: 404 Not Found\n' >&2
+        exit 1
+        ;;
+      manifest-bare-404)
+        printf '404\n' >&2
+        exit 1
+        ;;
+      manifest-name-unknown)
+        printf '{"errors":[{"code":"NAME_UNKNOWN","message":"repository name not known to registry"}]}\n' >&2
+        exit 1
+        ;;
+      manifest-plain-not-found)
+        printf 'manifest for %s not found\n' "${ref}" >&2
         exit 1
         ;;
       *)
@@ -318,7 +336,7 @@ for mode in manifest-unauthorized manifest-forbidden manifest-no-credentials; do
   fi
 done
 
-for mode in manifest-server-error manifest-timeout manifest-unrecognised; do
+for mode in manifest-server-error manifest-timeout manifest-unrecognised manifest-generic-404 manifest-bare-404; do
   run_tag_state "${mode}"
   if [ "${STATE_STATUS}" -eq 3 ] && [ -z "${STATE_STDOUT}" ]; then
     pass "${mode} fails closed (exit 3) instead of meaning 'absent'"
@@ -326,6 +344,29 @@ for mode in manifest-server-error manifest-timeout manifest-unrecognised; do
     fail "${mode} returned ${STATE_STATUS} / '${STATE_STDOUT}'"
   fi
 done
+
+# A missing repository (NAME_UNKNOWN) is not a missing tag.
+run_tag_state manifest-name-unknown
+if [ "${STATE_STATUS}" -eq 4 ] && [ -z "${STATE_STDOUT}" ]; then
+  pass "manifest-name-unknown fails closed (exit 4) instead of meaning 'absent'"
+else
+  fail "manifest-name-unknown returned ${STATE_STATUS} / '${STATE_STDOUT}'"
+fi
+
+# A manifest-specific 'not found' is still a clearly identified absence.
+run_tag_state manifest-plain-not-found
+if [ "${STATE_STATUS}" -eq 0 ] && [ "${STATE_STDOUT}" = "absent" ]; then
+  pass "'manifest for <ref> not found' means the tag is available"
+else
+  fail "manifest-plain-not-found returned ${STATE_STATUS} / '${STATE_STDOUT}'"
+fi
+
+# The classifier must never accept a bare 404 as proof of absence.
+if grep -qE '\*"404"\*' "${WORKFLOW}"; then
+  fail "tag_state still matches a bare 404 substring"
+else
+  pass "tag_state does not treat a bare 404 as absence"
+fi
 
 echo
 if [ "${FAILURES}" -ne 0 ]; then

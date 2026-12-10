@@ -29,12 +29,49 @@ authentication.
 | Runner | Native `ubuntu-24.04-arm` (no QEMU/binfmt); the workflow asserts `aarch64` for the runner, Docker daemon, BuildKit and the running containers. |
 | Builds | The real `backend/Dockerfile` and `backend/Dockerfile.backup` for `linux/arm64`, with `org.opencontainers.image.revision=<full commit SHA>` labels. |
 | Pre-publish validation | Image OS/architecture, unprivileged UID 10001 inside each container, backend boot + `GET /health` (development-auth smoke mode, throwaway databases, loopback port only), backup Python 3.13/OCI SDK imports, `pip check`, `pg_dump`/`pg_restore` 16, `backup_restore.py --help`. |
-| Publish | Only after validation, only on a `publish=true` run against `main`. Tags are `sha-<full-git-sha>`; `latest` is never created or pushed. `docker push` progress is captured to a log file and replayed on stderr, and the validated `sha256:<64 hex>` digest is the only thing written to stdout, so the captured digest can never contain progress text. Each successful digest is persisted immediately (run facts, step outputs, partial-publication record). A failed push, a missing digest or a malformed digest fails the run immediately. |
-| Overwrite guard (fail-closed) | Before pushing, `docker manifest inspect` checks both commit tags remotely. Only an explicit `no such manifest` / 404 response is accepted as "the tag is free". An existing manifest refuses publication, and 401/403, authentication failures, timeouts, network errors, registry 5xx or any unrecognised response abort the run — an inconclusive check is never treated as proof that a tag does not exist. If a tag already exists, verify its digest/labels against the original release manifest instead of re-publishing. |
-| Post-publish verify (fail-closed) | For **both** images: captures the pushed manifest digest, requires `repository@sha256:<digest>` to resolve remotely, requires the commit tag to resolve to that same digest (an unparseable tag digest fails the run instead of being skipped), requires `org.opencontainers.image.revision` to equal the source commit, then pulls **by digest** and re-runs the ARM64 runtime smoke tests (backend `/health`; backup Python 3.13/OCI SDK imports, `pip check`, `pg_dump`/`pg_restore` 16, `--help`). Any failed or unparseable comparison fails the step. |
-| Release manifest | `release-manifest.json` (source commit, repositories, digests, digest references, platform, build timestamp, provenance, validation results, `publication.status`/`reconciliation_required`) plus, on publish runs, `partial-publication.json` (per-image published state, failed image, digests) are uploaded together as a 90-day workflow artifact and summarized in the step summary with the authoritative `repository@sha256:<digest>` references. `published` is only true when **both** images record a digest. |
+| Publish | Only after validation, only on a `publish=true` run against `main`. Tags are `sha-<full-git-sha>`; `latest` is never created or pushed. `docker push` progress is captured to a log file and replayed on stderr, and the validated `sha256:<64 hex>` digest is the only thing written to stdout, so the captured digest can never contain progress text. Each successful digest is persisted immediately (run facts, step outputs, partial-publication record). A failed push, a missing digest or a malformed digest fails the run immediately and records the affected image as `unknown` (never as unpublished). |
+| Overwrite guard (fail-closed) | Before pushing, `docker manifest inspect` checks both commit tags remotely. Only a clearly identified missing-manifest response (`no such manifest`, `manifest unknown`, `manifest not found`, `manifest for <ref> not found`) is accepted as "the tag is free". An existing manifest refuses publication, and a bare/generic `404`, `NAME_UNKNOWN`/missing repository, 401/403, authentication failures, timeouts, network errors, registry 5xx or any unrecognised response abort the run — an inconclusive check is never treated as proof that a tag does not exist. If a tag already exists, verify its digest/labels against the original release manifest instead of re-publishing. |
+| Post-publish verify (fail-closed) | For **both** images: captures the pushed manifest digest, requires `repository@sha256:<digest>` to resolve remotely, requires the commit tag to resolve to that same digest (an unparseable tag digest fails the run instead of being skipped), requires `org.opencontainers.image.revision` to equal the source commit, then pulls **by digest** and re-runs the ARM64 runtime smoke tests (backend `/health`; backup Python 3.13/OCI SDK imports, `pip check`, `pg_dump`/`pg_restore` 16, `--help`). Any failed or unparseable comparison fails the step. Each phase records its own fact (`remote_digest_verify`, `remote_metadata_verify`, `remote_smoke`); `remote_verify=passed` is only written after all three succeed. |
+| Release manifest | `release-manifest.json` (source commit, repositories, digests, digest references, platform, build timestamp, provenance, validation results, `published`, `remote_verified`, `deployable`, `deployment_readiness`, `publication.status`/`reconciliation_required`) plus, on publish runs, `partial-publication.json` (per-image `publication_state`, failed image, digests) are uploaded together as a 90-day workflow artifact and summarized in the step summary. `published` is the publication result only: true when **both** images were pushed with a valid captured digest. It says nothing about whether the images are safe to deploy — see the next section. |
 | Concurrency | A single repository-wide concurrency group with `cancel-in-progress: false` serializes runs; a queued publish is never cancelled mid-flight. |
 | Permissions | `contents: read` only. No other GitHub permissions are requested. |
+
+### Publication vs deployment readiness
+
+The manifest and the step summary report three separate things. They are not
+interchangeable:
+
+| Field | Meaning |
+|---|---|
+| `published` | The publication result. True only when **both** images were pushed and a valid `sha256:<64 hex>` digest was captured for each. A run that pushed both images but failed remote verification is still `published: true`. |
+| `remote_verified` | True only when the remote digest/tag checks **and** the remote ARM64 metadata (architecture + revision label) checks **and** the remote runtime smoke tests all passed against the registry copies. |
+| `deployable` | True only when the images are published with valid digests **and** `remote_verified` is true. Nothing else sets it. |
+
+`deployment_readiness.state` combines them: `not-attempted` (validation-only
+run), `publication-incomplete` (at least one image is not confirmed published),
+`published-not-verified` (both images published, remote verification did not
+pass) and `deployable` (ready for production pinning).
+
+Per-image publication state is explicit and never inferred from a missing
+digest alone:
+
+| State | Meaning |
+|---|---|
+| `published` | The push succeeded and a valid digest was captured. |
+| `not_attempted` | This workflow never tried to push that image. |
+| `unknown` | A push was attempted but the final registry state cannot be confirmed (push exited non-zero, or it reported success without a valid digest). |
+
+A successful `docker push` whose digest output is missing or malformed is
+`unknown`, not unpublished. A push that exits non-zero is also `unknown`: it
+may have written a manifest before failing, and this workflow does not assume
+otherwise without positively establishing absence.
+
+If both pushes succeed but remote verification fails, the manifest says the
+images were published but are **not** verified for deployment. The summary
+prints `PUBLISHED — NOT VERIFIED — DO NOT DEPLOY`, does not call the digest
+references authoritative, and tells the operator not to pin them. Only a run
+whose manifest reports `remote_verified: true` and `deployable: true` may
+produce references that are authoritative and ready for production pinning.
 
 ### Provenance, SBOM and signing — what is and is not generated
 
@@ -270,11 +307,15 @@ break cold starts and create false confidence.
 - **Validate without publishing:** Actions → *Publish to OCIR* → Run workflow
   on this branch or `main`, leave `publish` unchecked. The run builds and
   smoke-tests both images natively on ARM64, publishes nothing, and uploads
-  a manifest with `"published": false` and empty digests.
+  a manifest with `"published": false`, `"remote_verified": false`,
+  `"deployable": false` and empty digests.
 - **Publish:** merge to `main`, confirm §2/§3 configuration exists, then Run
   workflow from `main` with `publish=true`. Record the two
   `repository@sha256:<digest>` references from the step summary / manifest
-  artifact; those are the only authoritative deployment references.
+  artifact **only if** the manifest reports `remote_verified: true` and
+  `deployable: true`; those are the only authoritative deployment references.
+  A `published: true` / `deployable: false` manifest means the images exist
+  but are not verified — do not deploy them.
 - **Re-running the same commit:** if the commit tag already exists, the run
   refuses to overwrite it (see "Partial publication" below for the case
   where only one of the two images was published). Retrieve the original
@@ -286,9 +327,17 @@ break cold starts and create false confidence.
   and tag-existence helpers from this workflow and runs them against a fake
   `docker` (no registry, no credentials, no images). It asserts that stdout
   carries exactly one valid digest with no progress text, that push failure /
-  missing digest / malformed digest fail, and that auth, 5xx, timeout and
-  unrecognised `docker manifest inspect` responses fail closed instead of
-  being read as "tag absent".
+  missing digest / malformed digest fail, and that a generic or bare 404,
+  `NAME_UNKNOWN` (missing repository), auth, 5xx, timeout and unrecognised
+  `docker manifest inspect` responses fail closed instead of being read as
+  "tag absent".
+  `bash tests/test_publish_ocir_publication_state.sh` extracts
+  `write_publication_record()` and the release-manifest generator from the
+  same workflow and asserts the per-image `published` / `unknown` /
+  `not_attempted` states plus `published`, `remote_verified`, `deployable` and
+  `deployment_readiness.state` for every case above. Neither suite contacts a
+  registry or needs credentials; CI runs both on pull requests and pushes to
+  `main`.
 
 ### Partial publication (one image pushed, the other failed)
 
@@ -302,7 +351,10 @@ What the workflow does in that case:
    backup push.
 2. Rewrites the record after each push: `partial` (one image up), `complete`
    (both up), or `failed` / `failed-digest-unknown` with `failed_image`,
-   per-image `published` flags and `reconciliation_required: true`.
+   per-image `publication_state` (`published` / `unknown` / `not_attempted`),
+   the matching `published` flag and `reconciliation_required: true`. A failed
+   or digest-less push is recorded as `unknown`; it is never claimed as
+   unpublished when a manifest may exist.
 3. Still uploads the manifest artifact (`if: always()`), prints a
    **PARTIAL PUBLICATION — reconciliation required** block in the step
    summary, and fails the job.

@@ -428,10 +428,11 @@ jobs:
           # The existence check is fail-closed. `docker manifest inspect`
           # returns non-zero for a missing tag AND for auth failures, network
           # errors and registry 5xx, so its exit status alone can never be
-          # read as "the tag does not exist". Only an explicit 404/missing-
-          # manifest response is treated as absence; every other outcome
-          # (401/403, authentication failure, timeout, 5xx, unrecognised
-          # output) aborts publishing because the remote state is unknown.
+          # read as "the tag does not exist". Only a clearly identified
+          # missing-manifest response is treated as absence. A generic 404,
+          # NAME_UNKNOWN (missing repository), auth failure (401/403),
+          # timeout, 5xx or any unrecognised output aborts publishing because
+          # the remote state is unknown — never because the tag is assumed free.
           tag_state() {
             local repo="$1"
             local output=""
@@ -455,15 +456,40 @@ jobs:
                 ;;
             esac
 
-            # Only an explicit missing-manifest response proves the tag is free.
+            # A missing repository (NAME_UNKNOWN) is not a missing tag: the
+            # commit tag may simply be unreachable because the repository
+            # itself does not exist or is invisible to this identity.
             case "${normalized}" in
-              *"no such manifest"*|*"manifest unknown"*|*"manifest not found"*|*"404"*)
+              *"name_unknown"*|*"name unknown"*|*"repository name not known"*|*"repository not known"*|*"unknown repository"*|*"repository does not exist"*|*"repository not found"*)
+                echo "ERROR: OCIR reports the repository itself as unknown for ${repo}; that is not proof that ${COMMIT_TAG} is absent, so publishing is refused." >&2
+                printf '%s\n' "${output}" >&2
+                return 4
+                ;;
+            esac
+
+            # A bare/generic 404 (page not found, 404 Not Found, plain '404')
+            # is ambiguous and never counts as an absent manifest.
+            case "${normalized}" in
+              *"404 page not found"*|*"page not found"*|*"404 not found"*|*"http 404"*|*"status: 404"*|*"status 404"*)
+                echo "ERROR: OCIR returned a generic 404 for ${repo}:${COMMIT_TAG} without a manifest-specific message; the tag state is unknown, so publishing is refused." >&2
+                printf '%s\n' "${output}" >&2
+                return 3
+                ;;
+            esac
+
+            # Only a clearly identified missing-manifest response proves the
+            # tag is free. A generic '404' substring is deliberately not
+            # accepted.
+            case "${normalized}" in
+              *"no such manifest"*|*"manifest unknown"*|*"manifest_unknown"*|*"manifest not found"*|*"manifest for "*"not found"*)
                 printf '%s' "absent"
                 return 0
                 ;;
             esac
 
-            echo "ERROR: could not determine whether ${repo}:${COMMIT_TAG} exists (network error, registry 5xx or unrecognised response); an inconclusive check is never treated as a missing tag." >&2
+            # Server errors, timeouts, TLS/DNS failures and unrecognised
+            # output all fail closed.
+            echo "ERROR: could not determine whether ${repo}:${COMMIT_TAG} exists (server error, timeout, network error or unrecognised response); an inconclusive check is never treated as a missing tag." >&2
             printf '%s\n' "${output}" >&2
             return 3
           }
@@ -557,12 +583,24 @@ jobs:
               echo "${label}_digest=${digest}"
               echo "${label}_ref=${ref}"
               echo "${label}_published_at=${build_timestamp}"
+              echo "${label}_publication=published"
             } >> "${FACTS_FILE}"
             {
               echo "${label}_digest=${digest}"
               echo "${label}_ref=${ref}"
             } >> "${GITHUB_OUTPUT}"
             echo "Published ${repo}:${COMMIT_TAG} -> ${digest}"
+          }
+
+          # Record an attempted publication whose final registry state cannot
+          # be confirmed. A push that exited non-zero may still have written
+          # a manifest before failing (timeout, dropped connection, proxy),
+          # and a push that reported success without a usable digest line
+          # definitely reached the registry. Both are `unknown`; neither is
+          # ever reported as "not published".
+          record_publication_unknown() {
+            local label="$1"
+            echo "${label}_publication=unknown" >> "${FACTS_FILE}"
           }
 
           # Rewrite the partial-publication record so the state of every
@@ -586,6 +624,10 @@ jobs:
             python3 - <<'PY'
           import json
           import os
+          import re
+
+          DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+          VALID_STATES = ("published", "unknown", "not_attempted")
 
           facts = {}
           try:
@@ -602,13 +644,30 @@ jobs:
           for label in ("backend", "backup"):
               repo = os.environ.get(f"{label.upper()}_REPO", "")
               digest = facts.get(f"{label}_digest", "")
+              if not DIGEST_RE.match(digest):
+                  digest = ""
+              # Publication state is explicit per image. Absence of a digest
+              # is only meaningful together with whether a push was tried:
+              #   published     -> push succeeded and a valid digest was captured
+              #   not_attempted -> this workflow never tried to push the image
+              #   unknown       -> a push was tried, but the final registry
+              #                    state cannot be confirmed from this run
+              state = facts.get(f"{label}_publication", "not_attempted")
+              if state not in VALID_STATES:
+                  state = "unknown"
+              if state == "published" and not digest:
+                  state = "unknown"
+              # Only a confirmed publication may carry a digest reference.
+              if state != "published":
+                  digest = ""
               images[label] = {
                   "repository": repo,
                   "tag": tag,
                   "digest": digest,
                   "reference": f"{repo}@{digest}" if digest else "",
                   "pushed_at": facts.get(f"{label}_published_at", ""),
-                  "published": bool(digest),
+                  "published": state == "published",
+                  "publication_state": state,
               }
 
           status = os.environ["PUBLICATION_STATUS"]
@@ -642,6 +701,7 @@ jobs:
           push_status=0
           backend_digest="$(push_with_digest "${BACKEND_REPO}" "${RUNNER_TEMP}/backend-push.log")" || push_status=$?
           if [ "${push_status}" -ne 0 ]; then
+            record_publication_unknown "backend"
             if [ "${push_status}" -eq 2 ]; then
               write_publication_record "failed-digest-unknown" "backend"
             else
@@ -656,12 +716,13 @@ jobs:
           push_status=0
           backup_digest="$(push_with_digest "${BACKUP_REPO}" "${RUNNER_TEMP}/backup-push.log")" || push_status=$?
           if [ "${push_status}" -ne 0 ]; then
+            record_publication_unknown "backup"
             if [ "${push_status}" -eq 2 ]; then
               write_publication_record "failed-digest-unknown" "backup"
             else
               write_publication_record "failed" "backup"
             fi
-            echo "ERROR: PARTIAL PUBLICATION — backend ${BACKEND_REPO}@${backend_digest} is published and will NOT be overwritten, deleted or retagged; the backup image was not published. Follow the reconciliation procedure in docs/ocir-publishing.md before any retry." >&2
+            echo "ERROR: PARTIAL PUBLICATION — backend ${BACKEND_REPO}@${backend_digest} is published and will NOT be overwritten, deleted or retagged; the backup image's final registry state is unknown (not confirmed published). Follow the reconciliation procedure in docs/ocir-publishing.md before any retry." >&2
             exit 1
           fi
           record_published "backup" "${BACKUP_REPO}" "${backup_digest}"
@@ -746,6 +807,7 @@ jobs:
 
           verify_remote_reference "${BACKEND_REPO}" "${BACKEND_DIGEST}" "backend"
           verify_remote_reference "${BACKUP_REPO}" "${BACKUP_DIGEST}" "backup"
+          echo "remote_digest_verify=passed" >> "${FACTS_FILE}"
 
           # Pull and smoke-test the published digests themselves (not the
           # local tags) on this native ARM64 runner.
@@ -753,6 +815,7 @@ jobs:
           docker pull --platform "${PLATFORM}" "${BACKUP_REPO}@${BACKUP_DIGEST}" >/dev/null
           assert_remote_metadata "${BACKEND_REPO}" "${BACKEND_DIGEST}" "backend"
           assert_remote_metadata "${BACKUP_REPO}" "${BACKUP_DIGEST}" "backup"
+          echo "remote_metadata_verify=passed" >> "${FACTS_FILE}"
 
           remote_arch="$(docker run --rm --platform "${PLATFORM}" "${BACKEND_REPO}@${BACKEND_DIGEST}" uname -m)"
           if [ "${remote_arch}" != "aarch64" ]; then
@@ -845,6 +908,7 @@ jobs:
 
           docker rm -f "${smoke_name}" >/dev/null 2>&1 || true
           trap - EXIT
+          echo "remote_smoke=passed" >> "${FACTS_FILE}"
           echo "remote_verify=passed" >> "${FACTS_FILE}"
           echo "OK: both published digests verified by digest, tag, revision label and ARM64 runtime smoke"
 
@@ -883,7 +947,7 @@ jobs:
 
           mkdir -p release-manifest
           BUILD_TIMESTAMP="${build_timestamp}" python3 - <<PY
-          import json, os
+          import json, os, re
           facts = {}
           facts_path = os.path.join(os.environ.get("RUNNER_TEMP", "/tmp"), "ocir-pipeline-facts.env")
           try:
@@ -921,12 +985,101 @@ jobs:
               "failed-digest-unknown",
           )
 
+          # Only a well-formed sha256 digest may be published as a reference.
+          digest_re = re.compile(r"^sha256:[0-9a-f]{64}$")
+          digests = {
+              "backend": backend_digest if digest_re.match(backend_digest or "") else "",
+              "backup": backup_digest if digest_re.match(backup_digest or "") else "",
+          }
+
+          # Per-image publication state comes from the durable partial record
+          # when present. A digest alone is never read as "published": a push
+          # that was attempted but could not be confirmed stays `unknown` and
+          # a failed push is never reported as "not published".
+          partial_images = partial.get("images", {}) if isinstance(partial, dict) else {}
+          image_states = {}
+          for label in ("backend", "backup"):
+              recorded = partial_images.get(label, {}) if isinstance(partial_images, dict) else {}
+              state = recorded.get("publication_state")
+              if state not in ("published", "unknown", "not_attempted"):
+                  if recorded.get("published") is True and digests[label]:
+                      state = "published"
+                  elif recorded:
+                      state = "unknown"
+                  else:
+                      state = "published" if digests[label] else "not_attempted"
+              if state == "published" and not digests[label]:
+                  state = "unknown"
+              if not publish:
+                  state = "not_attempted"
+              image_states[label] = state
+
+          # Publication result: both immutable images were pushed with a
+          # captured digest. This says nothing about deployability.
+          publication_complete = publish and all(
+              state == "published" for state in image_states.values()
+          )
+          published = publication_complete
+
+          # Remote verification is only true when the digest/tag/metadata
+          # checks AND the ARM64 runtime smoke tests all passed against the
+          # registry copies. Each phase records its own fact.
+          remote_digest_verify = facts.get("remote_digest_verify") == "passed"
+          remote_metadata_verify = facts.get("remote_metadata_verify") == "passed"
+          remote_smoke = facts.get("remote_smoke") == "passed"
+          remote_verified = bool(
+              publish
+              and publication_complete
+              and all(digests.values())
+              and remote_digest_verify
+              and remote_metadata_verify
+              and remote_smoke
+          )
+
+          # Deployment readiness is strictly stronger than publication.
+          deployable = bool(remote_verified and all(digests.values()))
+          if not publish:
+              deployment_state = "not-attempted"
+          elif not publication_complete:
+              deployment_state = "publication-incomplete"
+          elif not remote_verified:
+              deployment_state = "published-not-verified"
+          else:
+              deployment_state = "deployable"
+
+          blockers = []
+          if not publish:
+              blockers.append("this run did not publish any image")
+          else:
+              for label in ("backend", "backup"):
+                  if image_states[label] != "published":
+                      blockers.append(
+                          f"{label} publication state is {image_states[label]}"
+                      )
+                  elif not digests[label]:
+                      blockers.append(f"{label} has no valid captured digest")
+              if not remote_verified:
+                  blockers.append(
+                      "remote digest, metadata and ARM64 smoke verification did not all pass"
+                  )
+
           manifest = {
               "schema_version": 1,
               "kind": "opspilot-ocir-release",
               "mode": os.environ.get("MODE", "validate-only"),
-              "published": publish and bool(backend_digest) and bool(backup_digest),
+              # `published` is the publication result only. It does NOT mean
+              # the images were verified remotely or are safe to deploy.
+              "published": published,
               "publish_mode": publish,
+              "remote_verified": remote_verified,
+              "deployable": deployable,
+              "deployment_readiness": {
+                  "state": deployment_state,
+                  "published": published,
+                  "remote_verified": remote_verified,
+                  "deployable": deployable,
+                  "blockers": blockers,
+              },
               "publication": {
                   "status": publication_status,
                   "failed_image": partial.get("failed_image", ""),
@@ -945,20 +1098,24 @@ jobs:
                   "backend": {
                       "repository": os.environ.get("BACKEND_REPO", ""),
                       "tag": os.environ.get("COMMIT_TAG", ""),
-                      "digest": backend_digest,
+                      "digest": digests["backend"],
                       "reference": (
-                          f"{os.environ.get('BACKEND_REPO','')}@{backend_digest}"
-                          if backend_digest else ""
+                          f"{os.environ.get('BACKEND_REPO','')}@{digests['backend']}"
+                          if digests["backend"] else ""
                       ),
+                      "published": image_states["backend"] == "published",
+                      "publication_state": image_states["backend"],
                   },
                   "backup": {
                       "repository": os.environ.get("BACKUP_REPO", ""),
                       "tag": os.environ.get("COMMIT_TAG", ""),
-                      "digest": backup_digest,
+                      "digest": digests["backup"],
                       "reference": (
-                          f"{os.environ.get('BACKUP_REPO','')}@{backup_digest}"
-                          if backup_digest else ""
+                          f"{os.environ.get('BACKUP_REPO','')}@{digests['backup']}"
+                          if digests["backup"] else ""
                       ),
+                      "published": image_states["backup"] == "published",
+                      "publication_state": image_states["backup"],
                   },
               },
               "provenance": {
@@ -981,7 +1138,10 @@ jobs:
                   "architecture": facts.get("arch_validation", "not-collected"),
                   "backend_health": facts.get("backend_health", "not-collected"),
                   "backup_smoke": facts.get("backup_smoke", "not-collected"),
-                  "remote_digest_verify": facts.get("remote_verify", "not-collected"),
+                  "remote_digest_verify": facts.get("remote_digest_verify", "not-collected"),
+                  "remote_metadata_verify": facts.get("remote_metadata_verify", "not-collected"),
+                  "remote_smoke": facts.get("remote_smoke", "not-collected"),
+                  "remote_verify": facts.get("remote_verify", "not-collected"),
               },
               "workflow": {
                   "run_id": os.environ.get("GITHUB_RUN_ID", ""),
@@ -997,13 +1157,33 @@ jobs:
           PY
 
           echo "generated_at=${build_timestamp}" >> "${FACTS_FILE}"
+
+          # Publication result and deployment readiness are read back from the
+          # generated manifest so the step summary can never disagree with the
+          # machine-readable artifact.
+          {
+            read -r readiness_state
+            read -r readiness_published
+            read -r readiness_remote
+            read -r readiness_deployable
+          } <<< "$(python3 -c '
+          import json
+          with open("release-manifest/release-manifest.json", encoding="utf-8") as fh:
+              manifest = json.load(fh)
+          readiness = manifest["deployment_readiness"]
+          print(readiness["state"])
+          print(str(bool(manifest.get("published"))).lower())
+          print(str(bool(manifest.get("remote_verified"))).lower())
+          print(str(bool(manifest.get("deployable"))).lower())
+          ')"
+
           {
             echo "## OpsPilot OCIR pipeline"
             echo ""
             echo "| Field | Value |"
             echo "|---|---|"
             echo "| Mode | ${MODE:-validate-only} |"
-            echo "| Published | ${PUBLISH:-false} |"
+            echo "| Publish mode | ${PUBLISH:-false} |"
             echo "| Source commit | ${COMMIT_SHA} |"
             echo "| Immutable tag | ${COMMIT_TAG} |"
             echo "| Platform | linux/arm64 (native ubuntu-24.04-arm) |"
@@ -1013,32 +1193,49 @@ jobs:
             echo "| Architecture validation | $(fact arch_validation not-run) |"
             echo "| Backend /health smoke | $(fact backend_health not-run) |"
             echo "| Backup smoke | $(fact backup_smoke not-run) |"
-            echo "| Remote digest verify + smoke | $(fact remote_verify not-run) |"
+            echo "| Remote digest verification | $(fact remote_digest_verify not-run) |"
+            echo "| Remote metadata (arch + revision) | $(fact remote_metadata_verify not-run) |"
+            echo "| Remote ARM64 smoke | $(fact remote_smoke not-run) |"
+            echo "| Remote verify + smoke | $(fact remote_verify not-run) |"
             if [ "${PUBLISH:-false}" = "true" ]; then
               publication_status="$(fact publication_status not-started)"
             else
               publication_status="not-attempted"
             fi
             echo "| Publication status | ${publication_status} |"
+            echo "| Images published (both) | ${readiness_published} |"
+            echo "| Remote verified | ${readiness_remote} |"
+            echo "| Deployable | ${readiness_deployable} |"
+            echo "| Deployment state | ${readiness_state} |"
             echo ""
             summary_backend_digest="$(fact backend_digest '')"
             summary_backup_digest="$(fact backup_digest '')"
             if [ -n "${summary_backend_digest}" ] || [ -n "${summary_backup_digest}" ]; then
-              echo "### Published digest references (authoritative)"
-              echo ""
-              if [ -n "${summary_backend_digest}" ]; then
-                echo "- Backend: \`${BACKEND_REPO}@${summary_backend_digest}\`"
+              if [ "${readiness_remote}" = "true" ] && [ "${readiness_deployable}" = "true" ]; then
+                echo "### Published digest references (authoritative — remote verification passed)"
+                echo ""
               else
-                echo "- Backend: not published"
+                echo "### PUBLISHED — NOT VERIFIED — DO NOT DEPLOY"
+                echo ""
+                echo "The digest(s) below were captured from a push, but remote digest, metadata and ARM64 smoke verification did **not** all pass in this run. They are **not** authoritative deployment references and must not be pinned into production."
+                echo ""
+              fi
+              if [ -n "${summary_backend_digest}" ]; then
+                echo "- Backend: \`${BACKEND_REPO}@${summary_backend_digest}\` (publication: $(fact backend_publication not_attempted))"
+              else
+                echo "- Backend: no captured digest (publication: $(fact backend_publication not_attempted))"
               fi
               if [ -n "${summary_backup_digest}" ]; then
-                echo "- Backup: \`${BACKUP_REPO}@${summary_backup_digest}\`"
+                echo "- Backup: \`${BACKUP_REPO}@${summary_backup_digest}\` (publication: $(fact backup_publication not_attempted))"
               else
-                echo "- Backup: not published"
+                echo "- Backup: no captured digest (publication: $(fact backup_publication not_attempted))"
               fi
               echo ""
-              echo "Pin production Compose to these \`repository@sha256:<digest>\` references (phase 29M.3.3.3.2). A tag alone is not sufficient."
-              echo "Only publish-referenced digests whose remote verification passed in this run."
+              if [ "${readiness_deployable}" = "true" ]; then
+                echo "These \`repository@sha256:<digest>\` references passed remote verification and are ready for production pinning (phase 29M.3.3.3.2). A tag alone is not sufficient."
+              else
+                echo "Do **not** treat these references as deployment-ready. Only pin \`repository@sha256:<digest>\` values from a run whose manifest reports \`remote_verified: true\` and \`deployable: true\`."
+              fi
             else
               echo "Nothing was published in this run. No digest reference exists yet."
               echo "To publish: merge this pipeline to \`main\`, configure the OCIR repository variables/secrets (docs/ocir-publishing.md), then dispatch this workflow against \`main\` with \`publish=true\`."
