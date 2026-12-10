@@ -1,0 +1,711 @@
+name: Publish to OCIR
+
+# Phase 29M.3.3.3.1 — immutable ARM64 image delivery to Oracle Cloud
+# Infrastructure Container Registry (OCIR).
+#
+# Safety contract (do not weaken):
+#   * Triggered ONLY by workflow_dispatch. There is deliberately no push,
+#     pull_request, schedule or tag trigger: push-to-main and PRs validate
+#     in the existing CI / ARM64 rehearsal workflows and can never publish.
+#   * Publishing requires an explicit `publish` input set to true AND a
+#     dispatch against `main` at its current tip. The default (false) is a
+#     full local validation run that publishes nothing.
+#   * Images are tagged `sha-<full-git-sha>` only. `latest` is never
+#     published and an existing commit tag is never overwritten.
+#   * The authoritative deployment reference is `repository@sha256:<digest>`
+#     from the release manifest artifact produced by a successful run.
+#
+# Configuration (repository variables / secrets; see docs/ocir-publishing.md):
+#   variables.OCIR_REGISTRY   e.g. ocir.<region-id>.oci.oraclecloud.com
+#                              or <region-key>.ocir.io
+#   variables.OCIR_NAMESPACE  tenancy Object Storage namespace
+#   secrets.OCIR_USERNAME     <tenancy-namespace>/<oci-username>
+#   secrets.OCIR_AUTH_TOKEN   OCI auth token (never printed or logged)
+#
+# The publish path fails closed when any of these is missing. The
+# non-publishing validation path needs no registry configuration at all.
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Publish immutable images to OCIR (only honoured on main)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# Serialize publishing: at most one OCIR publish workflow at a time for this
+# repository, and a queued run is never cancelled by a newer dispatch.
+concurrency:
+  group: publish-ocir
+  cancel-in-progress: false
+
+jobs:
+  publish-ocir:
+    name: Build, validate and (optionally) publish ARM64 images to OCIR
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+
+    env:
+      PLATFORM: linux/arm64
+      BACKEND_LOCAL_TAG: opspilot-backend:ocir-pipeline
+      BACKUP_LOCAL_TAG: opspilot-backup:ocir-pipeline
+      # GitHub expression context only; the secret value itself is never
+      # echoed, written to a file other than Docker's private config, or
+      # included in logs, artifacts or the step summary.
+      OCIR_USERNAME: ${{ secrets.OCIR_USERNAME }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Resolve publication decision (fail closed)
+        id: resolve
+        env:
+          REQUESTED_PUBLISH: ${{ inputs.publish }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          echo "Event: ${EVENT_NAME}; ref: ${REF_TYPE}/${REF_NAME}; sha: ${SHA}"
+          echo "Requested publish: ${REQUESTED_PUBLISH}"
+
+          commit_tag="sha-${SHA}"
+          {
+            echo "commit_sha=${SHA}"
+            echo "commit_tag=${commit_tag}"
+          } >> "${GITHUB_OUTPUT}"
+
+          # Anything other than an explicit workflow_dispatch with
+          # publish=true against main is a validation-only run.
+          if [ "${EVENT_NAME}" != "workflow_dispatch" ] || [ "${REQUESTED_PUBLISH}" != "true" ]; then
+            echo "publish=false" >> "${GITHUB_OUTPUT}"
+            echo "mode=validate-only" >> "${GITHUB_OUTPUT}"
+            echo "Validation-only run: nothing will be published. Dispatch manually against main with publish=true to publish."
+            exit 0
+          fi
+
+          if [ "${REF_TYPE}" != "branch" ] || [ "${REF_NAME}" != "main" ]; then
+            echo "ERROR: publishing is only permitted from the main branch (dispatched from ${REF_TYPE}/${REF_NAME})."
+            exit 1
+          fi
+
+          # The dispatched commit must be the current tip of origin/main, so a
+          # stale queued dispatch cannot publish superseded code.
+          git fetch --no-tags origin main
+          main_tip="$(git rev-parse origin/main)"
+          if [ "${SHA}" != "${main_tip}" ]; then
+            echo "ERROR: dispatched commit ${SHA} is not the current tip of main (${main_tip}). Re-dispatch from main."
+            exit 1
+          fi
+
+          echo "publish=true" >> "${GITHUB_OUTPUT}"
+          echo "mode=publish" >> "${GITHUB_OUTPUT}"
+          echo "Publish approved: workflow_dispatch against main tip with publish=true."
+
+      - name: Prove native ARM64 runner, Docker daemon and BuildKit
+        run: |
+          set -euo pipefail
+          FACTS_FILE="${RUNNER_TEMP:-/tmp}/ocir-pipeline-facts.env"
+          : > "${FACTS_FILE}"
+
+          runner_arch="$(uname -m)"
+          echo "Runner architecture (uname -m): ${runner_arch}"
+          echo "runner_arch=${runner_arch}" >> "${FACTS_FILE}"
+          if [ "${runner_arch}" != "aarch64" ]; then
+            echo "ERROR: runner is not native ARM64 (uname -m = ${runner_arch})"
+            exit 1
+          fi
+
+          docker_arch="$(docker info --format '{{.Architecture}}')"
+          echo "Docker daemon architecture: ${docker_arch}"
+          echo "docker_arch=${docker_arch}" >> "${FACTS_FILE}"
+          case "${docker_arch}" in
+            aarch64|arm64) ;;
+            *) echo "ERROR: Docker daemon is not ARM64 (got ${docker_arch})"; exit 1 ;;
+          esac
+
+          if ls /proc/sys/fs/binfmt_misc/ 2>/dev/null | grep -qi qemu; then
+            echo "ERROR: QEMU binfmt emulation detected; this build would not be native ARM64"
+            exit 1
+          fi
+          echo "emulation=none" >> "${FACTS_FILE}"
+
+          docker buildx inspect --bootstrap >/dev/null
+          builder_inspect="$(docker buildx inspect)"
+          echo "${builder_inspect}"
+          if ! echo "${builder_inspect}" | grep -q "linux/arm64"; then
+            echo "ERROR: BuildKit builder does not advertise linux/arm64"
+            exit 1
+          fi
+          if echo "${builder_inspect}" | grep -qi qemu; then
+            echo "ERROR: BuildKit builder references QEMU emulation"
+            exit 1
+          fi
+          echo "buildkit_platforms=linux/arm64" >> "${FACTS_FILE}"
+          echo "OK: native ARM64 runner, Docker daemon and BuildKit confirmed"
+
+      - name: Validate OCIR publishing configuration (publish runs only)
+        if: steps.resolve.outputs.publish == 'true'
+        id: ocir-config
+        env:
+          OCIR_REGISTRY: ${{ vars.OCIR_REGISTRY }}
+          OCIR_NAMESPACE: ${{ vars.OCIR_NAMESPACE }}
+          OCIR_AUTH_TOKEN_PRESENT: ${{ secrets.OCIR_AUTH_TOKEN != '' }}
+        run: |
+          set -euo pipefail
+          missing=0
+          for name in OCIR_REGISTRY OCIR_NAMESPACE OCIR_USERNAME OCIR_AUTH_TOKEN_PRESENT; do
+            value="${!name:-}"
+            if [ -z "${value}" ] || [ "${value}" = "false" ]; then
+              echo "ERROR: required ${name} is not configured (repository variable/secret). Publishing fails closed."
+              missing=1
+            fi
+          done
+          if [ "${missing}" -ne 0 ]; then
+            exit 1
+          fi
+          case "${OCIR_REGISTRY}" in
+            */*|*@*|*:*)
+              echo "ERROR: OCIR_REGISTRY must be a bare registry host (no path, digest or port), e.g. ocir.<region-id>.oci.oraclecloud.com"
+              exit 1
+              ;;
+          esac
+          case "${OCIR_REGISTRY}" in
+            *.ocir.io|*.oci.oraclecloud.com) ;;
+            *)
+              echo "ERROR: OCIR_REGISTRY does not look like an OCIR regional endpoint (*.ocir.io or *.oci.oraclecloud.com): ${OCIR_REGISTRY}"
+              exit 1
+              ;;
+          esac
+          case "${OCIR_NAMESPACE}" in
+            */*|*@*) echo "ERROR: OCIR_NAMESPACE must be the bare tenancy namespace"; exit 1 ;;
+          esac
+          backend_repo="${OCIR_REGISTRY}/${OCIR_NAMESPACE}/opspilot/backend"
+          backup_repo="${OCIR_REGISTRY}/${OCIR_NAMESPACE}/opspilot/backup"
+          {
+            echo "backend_repo=${backend_repo}"
+            echo "backup_repo=${backup_repo}"
+          } >> "${GITHUB_OUTPUT}"
+          echo "Registry configuration present. Backend repository: ${backend_repo}; backup repository: ${backup_repo}."
+          echo "OK: OCIR publishing configuration validated (secret values not displayed)"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+        with:
+          platforms: linux/arm64
+
+      - name: Build backend and backup images for linux/arm64 (local validation)
+        env:
+          COMMIT_TAG: ${{ steps.resolve.outputs.commit_tag }}
+          COMMIT_SHA: ${{ steps.resolve.outputs.commit_sha }}
+        run: |
+          set -euo pipefail
+          FACTS_FILE="${RUNNER_TEMP:-/tmp}/ocir-pipeline-facts.env"
+
+          # Provenance labels record the exact source revision inside each
+          # image. No `latest` or floating tag is ever applied here.
+          common_labels=(
+            --label "org.opencontainers.image.revision=${COMMIT_SHA}"
+            --label "org.opencontainers.image.source=https://github.com/varun539/OpsPilot"
+            --label "org.opencontainers.image.title=OpsPilot"
+          )
+
+          echo "Building backend image for ${PLATFORM}..."
+          docker buildx build \
+            --platform "${PLATFORM}" \
+            --file backend/Dockerfile \
+            --tag "${BACKEND_LOCAL_TAG}" \
+            --load \
+            "${common_labels[@]}" \
+            .
+          echo "build_backend=passed" >> "${FACTS_FILE}"
+
+          echo "Building backup image for ${PLATFORM}..."
+          docker buildx build \
+            --platform "${PLATFORM}" \
+            --file backend/Dockerfile.backup \
+            --tag "${BACKUP_LOCAL_TAG}" \
+            --load \
+            "${common_labels[@]}" \
+            .
+          echo "build_backup=passed" >> "${FACTS_FILE}"
+          echo "OK: both images built natively for linux/arm64 (local tags only, nothing pushed)"
+
+      - name: Validate built image architecture and metadata
+        run: |
+          set -euo pipefail
+          FACTS_FILE="${RUNNER_TEMP:-/tmp}/ocir-pipeline-facts.env"
+          for image_tag in "${BACKEND_LOCAL_TAG}" "${BACKUP_LOCAL_TAG}"; do
+            img_os="$(docker inspect --format '{{.Os}}' "${image_tag}")"
+            img_arch="$(docker inspect --format '{{.Architecture}}' "${image_tag}")"
+            img_size="$(docker inspect --format '{{.Size}}' "${image_tag}")"
+            echo "Image ${image_tag}: os=${img_os} arch=${img_arch} size_bytes=${img_size}"
+            if [ "${img_os}" != "linux" ] || [ "${img_arch}" != "arm64" ]; then
+              echo "ERROR: ${image_tag} is ${img_os}/${img_arch}, expected linux/arm64"
+              exit 1
+            fi
+          done
+          echo "arch_validation=passed" >> "${FACTS_FILE}"
+          echo "OK: both images are linux/arm64"
+
+      - name: Smoke-test backend image (native ARM64)
+        run: |
+          set -euo pipefail
+          FACTS_FILE="${RUNNER_TEMP:-/tmp}/ocir-pipeline-facts.env"
+
+          container_arch="$(docker run --rm --platform "${PLATFORM}" "${BACKEND_LOCAL_TAG}" uname -m)"
+          echo "Container architecture (uname -m): ${container_arch}"
+          if [ "${container_arch}" != "aarch64" ]; then
+            echo "ERROR: backend container did not run natively as aarch64 (got ${container_arch})"
+            exit 1
+          fi
+
+          runtime_uid="$(docker run --rm --platform "${PLATFORM}" "${BACKEND_LOCAL_TAG}" python3 -c 'import os; print(os.getuid())')"
+          echo "Runtime UID (from inside container): ${runtime_uid}"
+          if [ "${runtime_uid}" != "10001" ]; then
+            echo "ERROR: runtime UID is ${runtime_uid}, expected 10001"
+            exit 1
+          fi
+
+          # Start the published-candidate image exactly as production does
+          # (single Uvicorn worker via the image CMD/default env), but with
+          # throwaway database paths and no published port beyond loopback.
+          # OPSPILOT_AUTH_MODE=development is the documented local-smoke mode:
+          # no issuer, audience or JWKS is configured, so the run proves the
+          # image boots and serves /health without any identity provider.
+          # It never reconfigures the production image defaults.
+          smoke_name="opspilot-backend-smoke"
+          smoke_tmp="$(mktemp -d)"
+          chmod 777 "${smoke_tmp}"
+          cleanup() { docker rm -f "${smoke_name}" >/dev/null 2>&1 || true; }
+          trap cleanup EXIT
+          docker run -d --name "${smoke_name}" \
+            --platform "${PLATFORM}" \
+            -p 127.0.0.1:18000:8000 \
+            -e OPSPILOT_AUTH_MODE=development \
+            -e OPSPILOT_HOST=127.0.0.1 \
+            -e OPSPILOT_APP_DB=/tmp/smoke-app.sqlite \
+            -e OPSPILOT_CHECKPOINT_DB=/tmp/smoke-checkpoints.sqlite \
+            -e OPSPILOT_CHROMA_DIR=/tmp/smoke-chroma \
+            "${BACKEND_LOCAL_TAG}" >/dev/null
+
+          healthy=""
+          for _ in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:18000/health >/dev/null 2>&1; then
+              healthy=1
+              break
+            fi
+            sleep 2
+          done
+          if [ -z "${healthy}" ]; then
+            echo "ERROR: backend /health did not respond within 120s"
+            docker logs "${smoke_name}" 2>&1 | tail -n 100 || true
+            exit 1
+          fi
+          echo "backend_health=passed" >> "${FACTS_FILE}"
+          echo "OK: backend image boots natively and serves /health"
+
+      - name: Smoke-test backup image (native ARM64)
+        run: |
+          set -euo pipefail
+          FACTS_FILE="${RUNNER_TEMP:-/tmp}/ocir-pipeline-facts.env"
+
+          container_arch="$(docker run --rm --platform "${PLATFORM}" "${BACKUP_LOCAL_TAG}" uname -m)"
+          echo "Container architecture (uname -m): ${container_arch}"
+          if [ "${container_arch}" != "aarch64" ]; then
+            echo "ERROR: backup container did not run natively as aarch64 (got ${container_arch})"
+            exit 1
+          fi
+
+          runtime_uid="$(docker run --rm --platform "${PLATFORM}" "${BACKUP_LOCAL_TAG}" python3 -c 'import os; print(os.getuid())')"
+          echo "Runtime UID (from inside container): ${runtime_uid}"
+          if [ "${runtime_uid}" != "10001" ]; then
+            echo "ERROR: runtime UID is ${runtime_uid}, expected 10001"
+            exit 1
+          fi
+
+          docker run --rm --platform "${PLATFORM}" "${BACKUP_LOCAL_TAG}" \
+            python3 - <<'PY'
+          import platform
+          import sys
+
+          import cryptography
+          import oci
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM  # noqa: F401
+          from oci.auth.signers import InstancePrincipalsSecurityTokenSigner  # noqa: F401
+          from oci.key_management import KmsCryptoClient  # noqa: F401
+          from oci.object_storage import ObjectStorageClient  # noqa: F401
+          from oci.object_storage.transfer.upload_manager import UploadManager  # noqa: F401
+
+          major, minor = sys.version_info[:2]
+          assert (major, minor) == (3, 13), f"expected Python 3.13, got {sys.version}"
+          assert platform.machine() == "aarch64", f"expected aarch64, got {platform.machine()}"
+          print(f"python_version={platform.python_version()}")
+          print(f"oci_version={oci.__version__}")
+          print(f"cryptography_version={cryptography.__version__}")
+          PY
+          docker run --rm --platform "${PLATFORM}" "${BACKUP_LOCAL_TAG}" python -m pip check
+          pg_dump_version="$(docker run --rm --platform "${PLATFORM}" "${BACKUP_LOCAL_TAG}" pg_dump --version)"
+          pg_restore_version="$(docker run --rm --platform "${PLATFORM}" "${BACKUP_LOCAL_TAG}" pg_restore --version)"
+          echo "pg_dump: ${pg_dump_version}"
+          echo "pg_restore: ${pg_restore_version}"
+          if [ "$(echo "${pg_dump_version}" | awk '{print $3}' | cut -d. -f1)" != "16" ]; then
+            echo "ERROR: pg_dump is not a PostgreSQL 16 client (${pg_dump_version})"
+            exit 1
+          fi
+          if [ "$(echo "${pg_restore_version}" | awk '{print $3}' | cut -d. -f1)" != "16" ]; then
+            echo "ERROR: pg_restore is not a PostgreSQL 16 client (${pg_restore_version})"
+            exit 1
+          fi
+          docker run --rm --platform "${PLATFORM}" "${BACKUP_LOCAL_TAG}" \
+            python scripts/backup_restore.py --help >/dev/null
+          echo "backup_smoke=passed" >> "${FACTS_FILE}"
+          echo "OK: backup image runtime, OCI SDK imports, pg_dump/pg_restore 16 and --help all passed"
+
+      - name: Log in to OCIR and check for an existing commit tag (publish runs only)
+        if: steps.resolve.outputs.publish == 'true'
+        id: ocir-preflight
+        env:
+          OCIR_REGISTRY: ${{ vars.OCIR_REGISTRY }}
+          OCIR_NAMESPACE: ${{ vars.OCIR_NAMESPACE }}
+          OCIR_AUTH_TOKEN: ${{ secrets.OCIR_AUTH_TOKEN }}
+          COMMIT_TAG: ${{ steps.resolve.outputs.commit_tag }}
+          COMMIT_SHA: ${{ steps.resolve.outputs.commit_sha }}
+        run: |
+          set -euo pipefail
+          # --password-stdin: the token is read from stdin and never appears
+          # in argv, logs or files. GitHub masks the secret regardless.
+          printf '%s' "${OCIR_AUTH_TOKEN}" | docker login "${OCIR_REGISTRY}" \
+            --username "${OCIR_USERNAME}" --password-stdin >/dev/null
+          echo "OK: logged in to OCIR (credentials not displayed)"
+
+          backend_repo="${OCIR_REGISTRY}/${OCIR_NAMESPACE}/opspilot/backend"
+          backup_repo="${OCIR_REGISTRY}/${OCIR_NAMESPACE}/opspilot/backup"
+          {
+            echo "backend_repo=${backend_repo}"
+            echo "backup_repo=${backup_repo}"
+          } >> "${GITHUB_OUTPUT}"
+
+          # Refuse unexpected overwrites: if either commit tag already exists
+          # remotely, record its digest and provenance label and stop. A
+          # re-run never silently replaces an immutable publication; the
+          # operator must verify the existing digest (release manifest from
+          # the original run) before deciding anything further.
+          existing=""
+          for repo in "${backend_repo}" "${backup_repo}"; do
+            if docker manifest inspect "${repo}:${COMMIT_TAG}" >/dev/null 2>&1; then
+              echo "ERROR: tag ${COMMIT_TAG} already exists for ${repo}; immutable publications are never overwritten."
+              echo "Inspect the existing image (digest + org.opencontainers.image.revision label) and compare it with the original release manifest before proceeding."
+              existing=1
+            fi
+          done
+          if [ -n "${existing}" ]; then
+            exit 1
+          fi
+          echo "OK: neither commit tag exists in OCIR; publication may proceed"
+          echo "commit_tag_available=true" >> "${GITHUB_OUTPUT}"
+
+      - name: Publish backend and backup images to OCIR (publish runs only)
+        if: steps.resolve.outputs.publish == 'true'
+        id: publish
+        env:
+          COMMIT_TAG: ${{ steps.resolve.outputs.commit_tag }}
+          COMMIT_SHA: ${{ steps.resolve.outputs.commit_sha }}
+          BACKEND_REPO: ${{ steps.ocir-preflight.outputs.backend_repo }}
+          BACKUP_REPO: ${{ steps.ocir-preflight.outputs.backup_repo }}
+        run: |
+          set -euo pipefail
+          FACTS_FILE="${RUNNER_TEMP:-/tmp}/ocir-pipeline-facts.env"
+          build_timestamp="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          echo "build_timestamp=${build_timestamp}" >> "${FACTS_FILE}"
+
+          # Re-tag the already-validated local images with their immutable
+          # commit tag. The locally validated bytes are exactly what is
+          # pushed; `latest` is never created or pushed.
+          docker tag "${BACKEND_LOCAL_TAG}" "${BACKEND_REPO}:${COMMIT_TAG}"
+          docker tag "${BACKUP_LOCAL_TAG}" "${BACKUP_REPO}:${COMMIT_TAG}"
+
+          push_with_digest() {
+            local repo="$1"
+            local output_file="$2"
+            # `docker push` prints "digest: sha256:<digest> size: <n>" on
+            # success. Capture it to a private temp file; echo only the
+            # digest, never any credential material (none is in this output).
+            docker push "${repo}:${COMMIT_TAG}" | tee "${output_file}"
+            digest="$(grep -Eo 'digest: sha256:[a-f0-9]{64}' "${output_file}" | tail -n1 | awk '{print $2}')"
+            if [ -z "${digest}" ]; then
+              echo "ERROR: could not capture pushed digest for ${repo}:${COMMIT_TAG}"
+              exit 1
+            fi
+            printf '%s' "${digest}"
+          }
+
+          backend_digest="$(push_with_digest "${BACKEND_REPO}" "${RUNNER_TEMP}/backend-push.log")"
+          backup_digest="$(push_with_digest "${BACKUP_REPO}" "${RUNNER_TEMP}/backup-push.log")"
+
+          {
+            echo "backend_digest=${backend_digest}"
+            echo "backup_digest=${backup_digest}"
+            echo "backend_ref=${BACKEND_REPO}@${backend_digest}"
+            echo "backup_ref=${BACKUP_REPO}@${backup_digest}"
+          } >> "${GITHUB_OUTPUT}"
+          echo "backend_digest=${backend_digest}" >> "${FACTS_FILE}"
+          echo "backup_digest=${backup_digest}" >> "${FACTS_FILE}"
+          echo "Published ${BACKEND_REPO}:${COMMIT_TAG} -> ${backend_digest}"
+          echo "Published ${BACKUP_REPO}:${COMMIT_TAG} -> ${backup_digest}"
+
+      - name: Verify published images by digest and smoke-test the remote digest (publish runs only)
+        if: steps.resolve.outputs.publish == 'true'
+        env:
+          COMMIT_TAG: ${{ steps.resolve.outputs.commit_tag }}
+          COMMIT_SHA: ${{ steps.resolve.outputs.commit_sha }}
+          BACKEND_REPO: ${{ steps.ocir-preflight.outputs.backend_repo }}
+          BACKUP_REPO: ${{ steps.ocir-preflight.outputs.backup_repo }}
+          BACKEND_DIGEST: ${{ steps.publish.outputs.backend_digest }}
+          BACKUP_DIGEST: ${{ steps.publish.outputs.backup_digest }}
+        run: |
+          set -euo pipefail
+          FACTS_FILE="${RUNNER_TEMP:-/tmp}/ocir-pipeline-facts.env"
+
+          # Remote digest must match what was pushed, and the remote tag must
+          # still resolve to that digest (no drift between push and verify).
+          for pair in "${BACKEND_REPO}|${BACKEND_DIGEST}|backend" "${BACKUP_REPO}|${BACKUP_DIGEST}|backup"; do
+            repo="${pair%%|*}"
+            rest="${pair#*|}"
+            expected_digest="${rest%%|*}"
+            label="${rest##*|}"
+
+            remote_by_digest="$(docker manifest inspect "${repo}@${expected_digest}" >/dev/null 2>&1 && echo ok || echo missing)"
+            if [ "${remote_by_digest}" != "ok" ]; then
+              echo "ERROR: ${repo}@${expected_digest} (${label}) is not resolvable in OCIR after push"
+              exit 1
+            fi
+            remote_by_tag="$(docker buildx imagetools inspect "${repo}:${COMMIT_TAG}" 2>/dev/null \
+              | awk 'tolower($1)=="digest:" {print $2; exit}' || true)"
+            # If imagetools output cannot be parsed, fall back to the pushed
+            # digest comparison only, and always require the by-digest pull
+            # and smoke tests below to succeed.
+            if [ -n "${remote_by_tag}" ] && [ "${remote_by_tag}" != "${expected_digest}" ]; then
+              echo "ERROR: ${repo}:${COMMIT_TAG} resolves to ${remote_by_tag}, expected ${expected_digest}"
+              exit 1
+            fi
+            echo "OK: ${label} remote image verified at ${expected_digest}"
+          done
+
+          # Pull and smoke-test the published digests themselves (not the
+          # local tags) on this native ARM64 runner.
+          docker pull --platform "${PLATFORM}" "${BACKEND_REPO}@${BACKEND_DIGEST}" >/dev/null
+          docker pull --platform "${PLATFORM}" "${BACKUP_REPO}@${BACKUP_DIGEST}" >/dev/null
+
+          remote_arch="$(docker run --rm --platform "${PLATFORM}" "${BACKEND_REPO}@${BACKEND_DIGEST}" uname -m)"
+          if [ "${remote_arch}" != "aarch64" ]; then
+            echo "ERROR: published backend digest did not run as native aarch64 (got ${remote_arch})"
+            exit 1
+          fi
+          revision="$(docker inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "${BACKEND_REPO}@${BACKEND_DIGEST}")"
+          if [ "${revision}" != "${COMMIT_SHA}" ]; then
+            echo "ERROR: published backend digest revision label is '${revision}', expected source commit ${COMMIT_SHA}"
+            exit 1
+          fi
+
+          smoke_name="opspilot-backend-remote-smoke"
+          cleanup() { docker rm -f "${smoke_name}" >/dev/null 2>&1 || true; }
+          trap cleanup EXIT
+          docker run -d --name "${smoke_name}" \
+            --platform "${PLATFORM}" \
+            -p 127.0.0.1:18000:8000 \
+            -e OPSPILOT_AUTH_MODE=development \
+            -e OPSPILOT_HOST=127.0.0.1 \
+            -e OPSPILOT_APP_DB=/tmp/smoke-app.sqlite \
+            -e OPSPILOT_CHECKPOINT_DB=/tmp/smoke-checkpoints.sqlite \
+            -e OPSPILOT_CHROMA_DIR=/tmp/smoke-chroma \
+            "${BACKEND_REPO}@${BACKEND_DIGEST}" >/dev/null
+          healthy=""
+          for _ in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:18000/health >/dev/null 2>&1; then
+              healthy=1
+              break
+            fi
+            sleep 2
+          done
+          if [ -z "${healthy}" ]; then
+            echo "ERROR: published backend digest /health did not respond within 120s"
+            docker logs "${smoke_name}" 2>&1 | tail -n 100 || true
+            exit 1
+          fi
+
+          docker run --rm --platform "${PLATFORM}" "${BACKUP_REPO}@${BACKUP_DIGEST}" \
+            python scripts/backup_restore.py --help >/dev/null
+          echo "remote_verify=passed" >> "${FACTS_FILE}"
+          echo "OK: published digests pulled and smoke-tested natively on ARM64"
+
+      # NOTE on provenance/SBOM: this workflow deliberately uses plain
+      # `docker buildx build --load` + `docker push` over the validated local
+      # images so that (a) the exact smoke-tested bytes are what get pushed
+      # and (b) the pushed digest is captured unambiguously from push output.
+      # BuildKit attestations (provenance/SBOM) are therefore NOT generated by
+      # this flow and no signing is claimed. See docs/ocir-publishing.md for
+      # what a future attestation-enabled variant would change. The release
+      # manifest below records the provenance that is actually available:
+      # source commit, immutable tag, digests, platform and validation results.
+
+      - name: Generate release manifest and workflow summary
+        if: always()
+        env:
+          MODE: ${{ steps.resolve.outputs.mode }}
+          PUBLISH: ${{ steps.resolve.outputs.publish }}
+          COMMIT_SHA: ${{ steps.resolve.outputs.commit_sha }}
+          COMMIT_TAG: ${{ steps.resolve.outputs.commit_tag }}
+          BACKEND_REPO: ${{ steps.ocir-preflight.outputs.backend_repo }}
+          BACKUP_REPO: ${{ steps.ocir-preflight.outputs.backup_repo }}
+          BACKEND_DIGEST: ${{ steps.publish.outputs.backend_digest }}
+          BACKUP_DIGEST: ${{ steps.publish.outputs.backup_digest }}
+        run: |
+          set -uo pipefail
+          FACTS_FILE="${RUNNER_TEMP:-/tmp}/ocir-pipeline-facts.env"
+          fact() {
+            local value
+            value="$(grep "^$1=" "${FACTS_FILE}" 2>/dev/null | tail -n1 | cut -d= -f2- || true)"
+            if [ -z "${value}" ]; then value="$2"; fi
+            printf '%s' "${value}"
+          }
+          MISSING="not-collected"
+          build_timestamp="${BUILD_TIMESTAMP:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}"
+
+          mkdir -p release-manifest
+          BUILD_TIMESTAMP="${build_timestamp}" python3 - <<PY
+          import json, os
+          facts = {}
+          facts_path = os.path.join(os.environ.get("RUNNER_TEMP", "/tmp"), "ocir-pipeline-facts.env")
+          for line in open(facts_path):
+              if "=" in line:
+                  k, v = line.rstrip("\n").split("=", 1)
+                  facts[k] = v
+          publish = os.environ.get("PUBLISH", "") == "true"
+          manifest = {
+              "schema_version": 1,
+              "kind": "opspilot-ocir-release",
+              "mode": os.environ.get("MODE", "validate-only"),
+              "published": publish,
+              "source": {
+                  "repository": "https://github.com/varun539/OpsPilot",
+                  "commit_sha": os.environ.get("COMMIT_SHA", ""),
+                  "commit_tag": os.environ.get("COMMIT_TAG", ""),
+              },
+              "platform": "linux/arm64",
+              "build_timestamp": facts.get("build_timestamp") or os.environ.get("BUILD_TIMESTAMP", ""),
+              "images": {
+                  "backend": {
+                      "repository": os.environ.get("BACKEND_REPO", ""),
+                      "tag": os.environ.get("COMMIT_TAG", ""),
+                      "digest": os.environ.get("BACKEND_DIGEST", ""),
+                      "reference": (
+                          f"{os.environ.get('BACKEND_REPO','')}@{os.environ.get('BACKEND_DIGEST','')}"
+                          if publish and os.environ.get("BACKEND_DIGEST") else ""
+                      ),
+                  },
+                  "backup": {
+                      "repository": os.environ.get("BACKUP_REPO", ""),
+                      "tag": os.environ.get("COMMIT_TAG", ""),
+                      "digest": os.environ.get("BACKUP_DIGEST", ""),
+                      "reference": (
+                          f"{os.environ.get('BACKUP_REPO','')}@{os.environ.get('BACKUP_DIGEST','')}"
+                          if publish and os.environ.get("BACKUP_DIGEST") else ""
+                      ),
+                  },
+              },
+              "provenance": {
+                  "runner": "ubuntu-24.04-arm (native ARM64)",
+                  "labels": {
+                      "org.opencontainers.image.revision": os.environ.get("COMMIT_SHA", ""),
+                      "org.opencontainers.image.source": "https://github.com/varun539/OpsPilot",
+                  },
+                  "buildkit_provenance": "not-generated (plain buildx --load + docker push flow; see docs/ocir-publishing.md)",
+                  "sbom": "not-generated (plain buildx --load + docker push flow; see docs/ocir-publishing.md)",
+                  "image_signing": "not implemented; no signing is claimed",
+              },
+              "validation": {
+                  "runner_arch": facts.get("runner_arch", "not-collected"),
+                  "docker_arch": facts.get("docker_arch", "not-collected"),
+                  "emulation": facts.get("emulation", "not-collected"),
+                  "buildkit_platforms": facts.get("buildkit_platforms", "not-collected"),
+                  "backend_build": facts.get("build_backend", "not-collected"),
+                  "backup_build": facts.get("build_backup", "not-collected"),
+                  "architecture": facts.get("arch_validation", "not-collected"),
+                  "backend_health": facts.get("backend_health", "not-collected"),
+                  "backup_smoke": facts.get("backup_smoke", "not-collected"),
+                  "remote_digest_verify": facts.get("remote_verify", "not-collected"),
+              },
+              "workflow": {
+                  "run_id": os.environ.get("GITHUB_RUN_ID", ""),
+                  "run_attempt": os.environ.get("GITHUB_RUN_ATTEMPT", ""),
+                  "event_name": os.environ.get("GITHUB_EVENT_NAME", ""),
+                  "ref": os.environ.get("GITHUB_REF", ""),
+              },
+          }
+          with open("release-manifest/release-manifest.json", "w", encoding="utf-8") as fh:
+              json.dump(manifest, fh, indent=2, sort_keys=True)
+              fh.write("\n")
+          print("wrote release-manifest/release-manifest.json")
+          PY
+
+          echo "generated_at=${build_timestamp}" >> "${FACTS_FILE}"
+          {
+            echo "## OpsPilot OCIR pipeline"
+            echo ""
+            echo "| Field | Value |"
+            echo "|---|---|"
+            echo "| Mode | ${MODE:-validate-only} |"
+            echo "| Published | ${PUBLISH:-false} |"
+            echo "| Source commit | ${COMMIT_SHA} |"
+            echo "| Immutable tag | ${COMMIT_TAG} |"
+            echo "| Platform | linux/arm64 (native ubuntu-24.04-arm) |"
+            echo "| Build timestamp (UTC) | ${build_timestamp} |"
+            echo "| Backend build | $(fact build_backend failed) |"
+            echo "| Backup build | $(fact build_backup failed) |"
+            echo "| Architecture validation | $(fact arch_validation not-run) |"
+            echo "| Backend /health smoke | $(fact backend_health not-run) |"
+            echo "| Backup smoke | $(fact backup_smoke not-run) |"
+            echo "| Remote digest verify + smoke | $(fact remote_verify not-run) |"
+            echo ""
+            if [ -n "${BACKEND_DIGEST:-}" ]; then
+              echo "### Published digest references (authoritative)"
+              echo ""
+              echo "- Backend: \`${BACKEND_REPO}@${BACKEND_DIGEST}\`"
+              echo "- Backup: \`${BACKUP_REPO}@${BACKUP_DIGEST}\`"
+              echo ""
+              echo "Pin production Compose to these \`repository@sha256:<digest>\` references (phase 29M.3.3.3.2). A tag alone is not sufficient."
+            else
+              echo "Nothing was published in this run. No digest reference exists yet."
+              echo "To publish: merge this pipeline to \`main\`, configure the OCIR repository variables/secrets (docs/ocir-publishing.md), then dispatch this workflow against \`main\` with \`publish=true\`."
+            fi
+            echo ""
+            echo "BuildKit provenance/SBOM: not generated by this flow. Image signing: not implemented."
+            echo "Full release manifest: \`release-manifest.json\` workflow artifact."
+          } >> "${GITHUB_STEP_SUMMARY}"
+          echo "Wrote release manifest and job summary"
+
+      - name: Upload release manifest artifact
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ocir-release-manifest-${{ steps.resolve.outputs.commit_sha }}
+          path: release-manifest/release-manifest.json
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Log out of OCIR (publish runs only)
+        if: always() && steps.resolve.outputs.publish == 'true'
+        env:
+          OCIR_REGISTRY: ${{ vars.OCIR_REGISTRY }}
+        run: |
+          set -uo pipefail
+          # Best-effort credential cleanup: removes the registry entry added
+          # by docker login so no credential remains on the ephemeral runner.
+          docker logout "${OCIR_REGISTRY}" >/dev/null 2>&1 || true
+          echo "Logged out of OCIR"

@@ -1,0 +1,282 @@
+# OCIR Immutable Image Publishing
+
+## Status: PIPELINE PREPARED — NOTHING PUBLISHED YET
+
+Phase 29M.3.3.3.1 adds the publishing workflow
+[`.github/workflows/publish-ocir.yml`](../.github/workflows/publish-ocir.yml).
+No image has been published to OCIR, no OCI resource has been created or
+modified, and `compose.production.yaml` is unchanged. A real publication
+happens only when a maintainer:
+
+1. merges this pipeline to `main`,
+2. configures the GitHub repository variables/secrets below and the OCI
+   repository/permissions below, and
+3. manually dispatches **Publish to OCIR** against `main` with
+   `publish=true`.
+
+Production Object Storage/Vault access at runtime continues to use the OCI
+instance principal on the compute host
+(see [`oci-offsite-storage.md`](oci-offsite-storage.md)). That authentication
+is separate from, and must never be reused as, GitHub's registry-publishing
+authentication.
+
+## 1. What the workflow does
+
+| Step | Behaviour |
+|---|---|
+| Trigger | `workflow_dispatch` only. There is no push, pull-request, schedule or tag trigger, so neither push-to-main nor PR validation can ever publish. |
+| Decision | `publish=false` (the default) is a full validation run that publishes nothing. Publishing requires `publish=true` **and** a dispatch against `main` whose commit is still the current tip of `origin/main`; any other combination fails closed. |
+| Runner | Native `ubuntu-24.04-arm` (no QEMU/binfmt); the workflow asserts `aarch64` for the runner, Docker daemon, BuildKit and the running containers. |
+| Builds | The real `backend/Dockerfile` and `backend/Dockerfile.backup` for `linux/arm64`, with `org.opencontainers.image.revision=<full commit SHA>` labels. |
+| Pre-publish validation | Image OS/architecture, unprivileged UID 10001 inside each container, backend boot + `GET /health` (development-auth smoke mode, throwaway databases, loopback port only), backup Python 3.13/OCI SDK imports, `pip check`, `pg_dump`/`pg_restore` 16, `backup_restore.py --help`. |
+| Publish | Only after validation, only on a `publish=true` run against `main`. Tags are `sha-<full-git-sha>`; `latest` is never created or pushed. |
+| Overwrite guard | Before pushing, `docker manifest inspect` checks both commit tags remotely. If either already exists the run fails and nothing is overwritten; verify the existing digest/labels against the original release manifest instead of re-publishing. |
+| Post-publish verify | Captures each pushed manifest digest, re-resolves `repository@sha256:<digest>` and the commit tag remotely, pulls **by digest** and smoke-tests the published backend (`/health`, revision label) and backup (`--help`) images natively on ARM64. |
+| Release manifest | `release-manifest.json` (source commit, repositories, digests, digest references, platform, build timestamp, provenance, validation results) is uploaded as a 90-day workflow artifact and summarized in the step summary with the authoritative `repository@sha256:<digest>` references. |
+| Concurrency | A single repository-wide concurrency group with `cancel-in-progress: false` serializes runs; a queued publish is never cancelled mid-flight. |
+| Permissions | `contents: read` only. No other GitHub permissions are requested. |
+
+### Provenance, SBOM and signing — what is and is not generated
+
+The publish flow deliberately uses `docker buildx build --load` followed by
+`docker push` of the already-validated local images, so the smoke-tested
+bytes are exactly what is pushed and the pushed digest is captured
+unambiguously from push output. Consequences, stated plainly:
+
+- **BuildKit provenance attestations: not generated.**
+- **SBOM attestations: not generated.**
+- **Image signing: not implemented.** Nothing in this pipeline signs images
+  or verifies signatures, and no such claim should be made for images it
+  publishes.
+
+The provenance that *is* recorded: source commit SHA, immutable commit tag,
+the `org.opencontainers.image.revision` /
+`org.opencontainers.image.source` labels baked into both images, pushed
+manifest digests, platform, build timestamp, runner facts and validation
+results in the release manifest.
+
+A future attestation-enabled variant would publish via
+`docker/build-push-action` with `provenance: true` / `sbom: true` and then
+verify the pushed digest by re-resolving it remotely (and re-running the
+digest smoke tests). That changes the push mechanics and should be done as
+its own reviewed phase, not by silently toggling flags here.
+
+## 2. OCIR layout and required GitHub configuration
+
+Repository names and path format (Oracle's
+`<registry-domain>/<tenancy-namespace>/<repo-name>`):
+
+```
+<OCIR_REGISTRY>/<OCIR_NAMESPACE>/opspilot/backend
+<OCIR_REGISTRY>/<OCIR_NAMESPACE>/opspilot/backup
+```
+
+`OCIR_REGISTRY` is the regional OCIR endpoint. Use the correct endpoint for
+the region where the images will be consumed — do not assume a region. Valid
+forms per Oracle Container Registry documentation are:
+
+- `ocir.<region-identifier>.oci.oraclecloud.com` (recommended), or
+- `<region-key>.ocir.io` / `<region-identifier>.ocir.io` (OC1 realms only).
+
+`OCIR_NAMESPACE` is the tenancy's Object Storage namespace string (shown on
+the tenancy's General Information page), not the tenancy name and not a
+compartment name.
+
+Configure these on the GitHub repository (Settings → Secrets and variables →
+Actions). **Do not paste these values into chat, tickets or source files.**
+
+Repository variables (not secret):
+
+| Variable | Value |
+|---|---|
+| `OCIR_REGISTRY` | Regional endpoint host only, e.g. `ocir.<region-id>.oci.oraclecloud.com` or `<region-key>.ocir.io`. No scheme, path, port or digest. |
+| `OCIR_NAMESPACE` | Tenancy Object Storage namespace. |
+
+Repository secrets:
+
+| Secret | Value |
+|---|---|
+| `OCIR_USERNAME` | `<tenancy-namespace>/<oci-username>` for a dedicated OCI user (see §3). |
+| `OCIR_AUTH_TOKEN` | That user's OCI auth token. Used only via `docker login --password-stdin`; never printed, logged, written to artifacts or echoed in summaries. |
+
+Fail-closed behaviour: a `publish=true` run with any of the four values
+missing (or a registry value that is not an OCIR-shaped host) fails before
+any login or push. Validation-only runs (`publish=false`) need none of them.
+
+## 3. Required OCI configuration (documented, not applied by this phase)
+
+This phase creates **no** OCI users, groups, policies, repositories, buckets
+or keys. An OCI administrator must apply the following before the first
+publish. References: Oracle's
+[Policies to Control Repository Access](https://docs.oracle.com/en-us/iaas/Content/Registry/Concepts/registrypolicyrepoaccess.htm)
+and [Pushing Images Using the Docker CLI](https://docs.oracle.com/iaas/Content/Registry/Tasks/registrypushingimagesusingthedockercli.htm).
+
+1. **Repositories.** Create two *private* repositories in the target region:
+   - `<tenancy-namespace>/opspilot/backend`
+   - `<tenancy-namespace>/opspilot/backup`
+
+   Pre-creating them is the usual flow and keeps the publishing identity
+   from needing any create permission. (Pushing to a non-existent repository
+   in the root compartment can auto-create it, but that requires broader
+   permissions and is not the recommended path here.)
+
+2. **Dedicated publishing user.** Create a dedicated OCI user for CI
+   publishing (not a personal admin account), enable API-key/auth-token
+   sign-in for it, and create an auth token for use as `OCIR_AUTH_TOKEN`.
+   The auth token can be revoked/rotated independently of the production
+   instance principal.
+
+3. **Group and least-privilege policy.** Put that user in a dedicated group
+   (e.g. `opspilot-ocir-publishers`) and grant only what pushing/pushing-
+   verification needs. Oracle notes users always require `REPOSITORY_READ`
+   and `REPOSITORY_UPDATE` to push images, and `REPOSITORY_INSPECT` to list/
+   inspect repositories and images (used by the pre-publish existence check —
+   `docker manifest inspect` resolves the manifest through the repository
+   read path). Oracle's documented restricted alternative to `manage` is:
+
+   ```
+   Allow group opspilot-ocir-publishers to manage repos in tenancy
+     where ANY {request.permission = 'REPOSITORY_READ',
+                request.permission = 'REPOSITORY_UPDATE',
+                request.permission = 'REPOSITORY_CREATE'}
+   ```
+
+   Recommended least-privilege shape for this pipeline (replace the example
+   group name; keep policies in the **tenancy root compartment**, since
+   Container Registry repositories are tenancy-level resources):
+
+   ```
+   Allow group opspilot-ocir-publishers to inspect repos in tenancy
+   Allow group opspilot-ocir-publishers to manage repos in tenancy
+     where ANY {request.permission = 'REPOSITORY_READ',
+                request.permission = 'REPOSITORY_UPDATE'}
+   ```
+
+   Notes and non-goals:
+
+   - Do **not** grant `REPOSITORY_MANAGE` or `REPOSITORY_DELETE` to the
+     publishing identity: it must be unable to delete repositories or flip
+     them public/private. The blunt `manage repos in tenancy` statement
+     includes those permissions and is documented by Oracle only as the
+     permissive option.
+   - `REPOSITORY_CREATE` is included in Oracle's example because it covers
+     push-to-new-repository; with the repositories pre-created (§3.1) it is
+     not required. Add it only if the operator deliberately chooses
+     create-on-first-push, understanding it applies in the root compartment.
+   - For even tighter scoping, Oracle documents repository-path conditions
+     of the form `where all { target.repo.name = /opspilot/\*/ }` for read
+     access. If applied to the push statement as well, verify in a staging
+     tenancy that push + manifest-inspect still succeed for both
+     `opspilot/backend` and `opspilot/backup` before relying on it — a
+     mis-scoped condition fails closed (which is safe) but blocks publishing.
+   - Do **not** add the publishing user to the tenancy `Administrators`
+     group.
+
+4. **Runtime pull access (separate, later phase).** The production host will
+   eventually need to *pull* the digest-pinned images. That identity (the
+   instance principal / dynamic group for the compute host, or a dedicated
+   pull-only user) needs only read access, e.g. Oracle's documented:
+
+   ```
+   Allow dynamic-group <host-dynamic-group> to read repos in tenancy
+   ```
+
+   …scoped with `target.repo.name = /opspilot/\*/` where practical. This is
+   deliberately **not** the publishing identity and is set up when Compose
+   pinning lands (phase 29M.3.3.3.2), not now.
+
+5. **Separation from backup credentials.** Object Storage bucket access and
+   Vault/KMS key access for backups remain governed by the instance
+   principal policies in [`oci-offsite-storage.md`](oci-offsite-storage.md).
+   The GitHub publishing token must never be used on the production host,
+   and the instance principal must never be given registry-push rights.
+
+## 4. Production image audit (at the time of this phase)
+
+`compose.production.yaml` on `main` at pipeline creation
+(`68d64189ae053984b5a30711ac35c867d3117cdd`) contains six `image:` references.
+**None is digest-pinned.**
+
+| Service | Reference | Kind | Pinning today | Notes |
+|---|---|---|---|---|
+| `backend` | `opspilot-backend:production` (+ local `build:`) | App-owned | Floating local tag | Built on the host today. Becomes the OCIR `opspilot/backend` digest reference after first publication. |
+| `backup` | `opspilot-backup:production` (+ local `build:`, `backup` profile) | App-owned | Floating local tag | Becomes the OCIR `opspilot/backup` digest reference after first publication. |
+| `caddy` | `caddy:2` | Third-party | Floating major tag | Needs a verified `linux/arm64` manifest digest; pin to an exact version first (e.g. `caddy:2.x.y`) to make the digest reviewable. |
+| `keycloak` | `quay.io/keycloak/keycloak:26.8.2` | Third-party | Exact version tag (still mutable) | Exact tags can be re-pushed; needs its `linux/arm64` manifest digest. Note the ARM64 rehearsal workflow currently exercises `26.8.2-3` — reconcile which exact build production intends before pinning. |
+| `postgres` | `postgres:16` | Third-party | Floating major tag | Needs a verified `linux/arm64` manifest digest; pin to an exact `16.x` version first. The backup image's `pg_dump`/`pg_restore` 16 client must keep matching this server major. |
+| `checkpoint-permissions-init` | `alpine:3` | Third-party | Floating major tag | Needs a verified `linux/arm64` manifest digest; pin to an exact `3.x` version first. |
+
+Base images inside the app-owned Dockerfiles are likewise tag references
+today (not digest-pinned): `python:3.14.2-slim-bookworm` (backend builder +
+runtime) and `python:3.13-slim-bookworm` (backup). They are build inputs,
+recorded here for the audit; pinning them is a separate supply-chain decision
+from pinning the published app images.
+
+ARM64 availability: the production Compose header already states every image
+in the stack publishes an `arm64` manifest, and the native ARM64 rehearsal /
+backup-image workflows prove the app-owned images build and run on ARM64.
+Per-image `linux/arm64` manifest digests for the third-party references were
+**not** captured in this phase (no registry credentials and no local Docker
+builds by design); §5 lists exactly what must be captured and verified
+before any pin is written. No digest in this document is guessed or copied
+from memory.
+
+Development `compose.yaml` is intentionally separate (local build tags
+`opspilot-backend:local` / `opspilot-frontend:local`, loopback-published
+ports, frontend included) and is not changed by OCIR publishing. The
+frontend stays on Netlify and is never part of the production stack.
+
+## 5. Next phase: production digest pinning (29M.3.3.3.2, not done here)
+
+After a real successful publication produces a release manifest, pin
+production by digest — never by tag alone:
+
+```yaml
+# backend service (illustrative shape only; real digest from the manifest)
+image: <OCIR_REGISTRY>/<OCIR_NAMESPACE>/opspilot/backend@sha256:<digest-from-release-manifest>
+# backup service (illustrative shape only; real digest from the manifest)
+image: <OCIR_REGISTRY>/<OCIR_NAMESPACE>/opspilot/backup@sha256:<digest-from-release-manifest>
+```
+
+That phase must:
+
+1. Use the **backend and backup digests from the release-manifest artifact**
+   of the verified publish run (the same values summarized in the workflow
+   summary). Confirm each by pulling `repository@sha256:<digest>` on ARM64
+   and checking `org.opencontainers.image.revision` equals the source commit.
+2. Remove the local `build:` from the pinned `backend`/`backup` services (or
+   keep a documented override); production must run the published bytes, not
+   rebuild on the host.
+3. Capture and verify `linux/arm64` manifest digests for every third-party
+   reference in §4 — `caddy:2`, `quay.io/keycloak/keycloak:26.8.2`,
+   `postgres:16`, `alpine:3` — via the registry manifest/inspect APIs
+   (`docker manifest inspect`, `docker buildx imagetools inspect`), first
+   narrowing floating tags (`caddy:2`, `postgres:16`, `alpine:3`) to exact
+   reviewed versions. Record the resolved digests in that phase's PR; do not
+   paste digests from this document (none are recorded here).
+4. Document how the production host authenticates pulls (runtime pull-only
+   identity, §3.4) and keep publishing credentials off the host entirely.
+5. Re-run the ARM64 rehearsal against the pinned Compose references.
+
+Until that phase lands, `compose.production.yaml` keeps its current
+references unchanged — inserting placeholder or guessed digests now would
+break cold starts and create false confidence.
+
+## 6. Operating the pipeline
+
+- **Validate without publishing:** Actions → *Publish to OCIR* → Run workflow
+  on this branch or `main`, leave `publish` unchecked. The run builds and
+  smoke-tests both images natively on ARM64, publishes nothing, and uploads
+  a manifest with `"published": false` and empty digests.
+- **Publish:** merge to `main`, confirm §2/§3 configuration exists, then Run
+  workflow from `main` with `publish=true`. Record the two
+  `repository@sha256:<digest>` references from the step summary / manifest
+  artifact; those are the only authoritative deployment references.
+- **Re-running the same commit:** if the commit tag already exists, the run
+  refuses to overwrite it. Retrieve the original release-manifest artifact,
+  verify the existing image's digest and revision label remotely, and treat
+  any mismatch as an incident to investigate — never as a reason to force a
+  re-push.
+- **Rotation:** rotate `OCIR_AUTH_TOKEN` by issuing a new OCI auth token,
+  updating the GitHub secret, and revoking the old token in OCI. Rotation
+  does not affect the production instance principal.
