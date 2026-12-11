@@ -210,7 +210,9 @@ def build_dashboard_stats() -> DashboardStats:
             1 for item in investigations if item.get("workflow_status") == "completed"
         ),
         failed_investigations=sum(
-            1 for item in investigations if item.get("workflow_status") in {"failed", "resume_failed"}
+            1
+            for item in investigations
+            if item.get("workflow_status") in {"failed", "resume_failed"}
         ),
         incidents_by_severity=_breakdown(INCIDENTS, lambda item: item["severity"]),
         incidents_by_status=_breakdown(INCIDENTS, lambda item: item["status"]),

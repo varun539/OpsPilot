@@ -8,9 +8,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from fastapi.testclient import TestClient  # noqa: E402
-
 import app as showcase_app  # noqa: E402
+from fastapi.testclient import TestClient  # noqa: E402
 
 client = TestClient(showcase_app.app, raise_server_exceptions=False)
 
@@ -151,7 +150,9 @@ def test_relationships_across_collections():
         incident = incidents[item["approval"]["incident_id"]]
         assert incident["incident_number"] == item["incidentNumber"]
         investigation = next(
-            w for w in investigations if w["investigation"]["id"] == item["approval"]["investigation_id"]
+            w
+            for w in investigations
+            if w["investigation"]["id"] == item["approval"]["investigation_id"]
         )
         assert investigation["investigation"]["investigation_number"] == item["investigationNumber"]
     for ticket in tickets:
