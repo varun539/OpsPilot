@@ -16,6 +16,12 @@ from backend.app.incidents.exceptions import (
     MissingTenantContextError,
     TicketNotFoundError,
 )
+from backend.app.incidents.execution_events import (
+    EVENT_TYPES,
+    STAGES,
+    STATUSES,
+    sanitize_event_metadata,
+)
 from backend.app.incidents.models import (
     ALLOWED_PRIORITIES,
     ALLOWED_SEVERITIES,
@@ -803,6 +809,66 @@ class IncidentService:
         tenant_id = self._scope(tenant)
         self._owned_investigation(investigation_id, tenant_id)
         return self.repository.list_evidence(investigation_id, tenant_id=tenant_id)
+
+    # Investigation execution events
+
+    def record_execution_event(
+        self,
+        investigation_id: str,
+        *,
+        tenant: TenantContext,
+        event_type: str,
+        stage: str,
+        status: str,
+        duration_ms: int | None = None,
+        summary: str | None = None,
+        metadata: dict[str, Any] | None = None,
+        evidence_ids: list[str] | None = None,
+        dedupe_key: str | None = None,
+    ) -> Any:
+        """Persist one factual execution event for a tenant-owned investigation."""
+        tenant_id = self._scope(tenant)
+        investigation = self._owned_investigation(investigation_id, tenant_id)
+        if not isinstance(event_type, str) or event_type.strip() not in EVENT_TYPES:
+            raise InvalidInputError("invalid execution event type")
+        if stage not in STAGES:
+            raise InvalidInputError("invalid execution stage")
+        if status not in STATUSES:
+            raise InvalidInputError("invalid execution status")
+        if duration_ms is not None and (not isinstance(duration_ms, int) or duration_ms < 0):
+            raise InvalidInputError("invalid execution duration")
+        clean_summary = None
+        if summary:
+            clean_summary = " ".join(str(summary).split())[:500]
+        clean_evidence_ids = [
+            str(item)[:200] for item in (evidence_ids or []) if str(item).strip()
+        ][:50]
+        return self.repository.create_execution_event(
+            investigation_id=investigation_id,
+            incident_id=investigation.incident_id,
+            tenant_id=tenant_id,
+            event_type=event_type.strip()[:80],
+            stage=stage,
+            status=status,
+            duration_ms=duration_ms,
+            summary=clean_summary,
+            metadata=sanitize_event_metadata(metadata),
+            evidence_ids=clean_evidence_ids,
+            dedupe_key=(dedupe_key or None),
+        )
+
+    def list_execution_events(
+        self,
+        investigation_id: str,
+        *,
+        tenant: TenantContext,
+        limit: int = 500,
+    ) -> list[Any]:
+        tenant_id = self._scope(tenant)
+        self._owned_investigation(investigation_id, tenant_id)
+        return self.repository.list_execution_events(
+            investigation_id, tenant_id=tenant_id, limit=limit
+        )
 
     # Approvals
 

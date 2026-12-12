@@ -6,6 +6,7 @@ import { AlertTriangle, ArrowLeft, RefreshCw, ShieldCheck } from "lucide-react";
 
 import { useAuth } from "@/components/layout/auth-provider";
 import { EvidenceViewer } from "@/components/investigations/evidence-viewer";
+import { ExecutionTimeline } from "@/components/investigations/execution-timeline";
 import {
   InvestigationReportView,
   reportGenerationState,
@@ -16,9 +17,20 @@ import { Button } from "@/components/ui/button";
 import { Card, CardBody, CardHeader, PageHeader } from "@/components/ui/card";
 import { ErrorState, Skeleton } from "@/components/ui/feedback";
 import { isApiError } from "@/lib/api/client";
-import { getInvestigation, getInvestigationApproval, getInvestigationEvidence } from "@/lib/api/investigations";
+import {
+  getInvestigation,
+  getInvestigationApproval,
+  getInvestigationEvidence,
+  getInvestigationTimeline,
+} from "@/lib/api/investigations";
 import { getIncident } from "@/lib/api/incidents";
-import type { Approval, Evidence, Incident, Investigation } from "@/lib/api/types";
+import type {
+  Approval,
+  Evidence,
+  Incident,
+  Investigation,
+  InvestigationExecutionEvent,
+} from "@/lib/api/types";
 import { canOperate } from "@/lib/auth/roles";
 import { formatDateTime, titleCase } from "@/lib/format";
 import { useApiResource } from "@/lib/hooks/use-api-resource";
@@ -28,6 +40,7 @@ interface InvestigationBundle {
   evidence: Evidence[];
   incident: Incident;
   approval: Approval | null;
+  timeline: InvestigationExecutionEvent[];
 }
 
 export default function InvestigationDetailPage({
@@ -37,19 +50,20 @@ export default function InvestigationDetailPage({
 }) {
   const { investigationId } = use(params);
   const { role } = useAuth();
-  const [tab, setTab] = useState<"report" | "evidence">("report");
+  const [tab, setTab] = useState<"timeline" | "report" | "evidence">("report");
 
   const bundle = useApiResource<InvestigationBundle>(async (signal) => {
     const investigation = await getInvestigation(investigationId, signal);
-    const [evidence, incident, approval] = await Promise.all([
+    const [evidence, incident, approval, timeline] = await Promise.all([
       getInvestigationEvidence(investigationId, signal),
       getIncident(investigation.incident_id, signal),
       getInvestigationApproval(investigationId, signal).catch((error: unknown) => {
         if (isApiError(error) && error.status === 404) return null;
         throw error;
       }),
+      getInvestigationTimeline(investigationId, signal),
     ]);
-    return { investigation, evidence, incident, approval };
+    return { investigation, evidence, incident, approval, timeline };
   }, `investigation-${investigationId}`);
 
   if (bundle.loading && !bundle.data) {
@@ -75,7 +89,7 @@ export default function InvestigationDetailPage({
     );
   }
 
-  const { investigation, evidence, incident, approval } = bundle.data;
+  const { investigation, evidence, incident, approval, timeline } = bundle.data;
   const workflowStatus = investigation.workflow_status ?? investigation.status;
   const awaitingApproval = workflowStatus === "awaiting_approval" || workflowStatus === "resume_failed";
   const reportState = reportGenerationState(investigation.report ?? null);
@@ -205,6 +219,16 @@ export default function InvestigationDetailPage({
       <div className="flex gap-1 border-b border-border">
         <button
           type="button"
+          onClick={() => setTab("timeline")}
+          aria-pressed={tab === "timeline"}
+          className={`border-b-2 px-3 py-2 text-xs font-medium ${
+            tab === "timeline" ? "border-accent text-foreground" : "border-transparent text-muted hover:text-foreground"
+          }`}
+        >
+          Execution timeline ({timeline.length})
+        </button>
+        <button
+          type="button"
           onClick={() => setTab("report")}
           aria-pressed={tab === "report"}
           className={`border-b-2 px-3 py-2 text-xs font-medium ${
@@ -225,7 +249,14 @@ export default function InvestigationDetailPage({
         </button>
       </div>
 
-      {tab === "report" ? (
+      {tab === "timeline" ? (
+        <ExecutionTimeline
+          investigation={investigation}
+          events={timeline}
+          evidence={evidence}
+          approval={approval}
+        />
+      ) : tab === "report" ? (
         <InvestigationReportView
           report={investigation.report ?? null}
           summary={investigation.summary ?? null}
@@ -251,8 +282,8 @@ export default function InvestigationDetailPage({
       )}
 
       <p className="text-[11px] text-muted">
-        Workflow state is refreshed on demand. Phase 11 execution is synchronous, so this page does
-        not poll aggressively in the background.
+        Workflow state and persisted execution events are refreshed on demand. Investigation execution is
+        synchronous, so this page does not claim live streaming or poll aggressively in the background.
       </p>
     </div>
   );

@@ -290,6 +290,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/investigations/{investigation_id}/timeline": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Retrieve the persisted investigation execution timeline */
+        get: operations["get_investigation_timeline_api_v1_investigations__investigation_id__timeline_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/investigations/{investigation_id}/evidence": {
         parameters: {
             query?: never;
@@ -605,6 +622,38 @@ export interface components {
             report_valid?: boolean | null;
             /** Report Status */
             report_status?: string | null;
+        };
+        /**
+         * InvestigationExecutionEvent
+         * @description One persisted, tenant-scoped stage of an actual investigation run.
+         */
+        InvestigationExecutionEvent: {
+            /** Id */
+            id: string;
+            /** Investigation Id */
+            investigation_id: string;
+            /** Incident Id */
+            incident_id: string;
+            /** Sequence */
+            sequence: number;
+            /** Event Type */
+            event_type: string;
+            /** Stage */
+            stage: string;
+            /** Status */
+            status: string;
+            /** Occurred At */
+            occurred_at: string;
+            /** Duration Ms */
+            duration_ms?: number | null;
+            /** Summary */
+            summary?: string | null;
+            /** Metadata */
+            metadata?: {
+                [key: string]: unknown;
+            };
+            /** Evidence Ids */
+            evidence_ids?: string[];
         };
         /**
          * InvestigationStartRequest
@@ -1509,6 +1558,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Investigation"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_investigation_timeline_api_v1_investigations__investigation_id__timeline_get: {
+        parameters: {
+            query?: {
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                investigation_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InvestigationExecutionEvent"][];
                 };
             };
             /** @description Validation Error */

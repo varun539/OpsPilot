@@ -166,6 +166,10 @@ class Investigation(_TenantOwnedModel):
     planner_used: bool | None = None
     planner_status: str | None = None
     planner_error: str | None = None
+    # Stable identifier for the current graph invocation attempt. It is used
+    # only to scope execution-event deduplication and is not exposed through
+    # the API read model.
+    execution_attempt_id: str | None = Field(default=None, exclude=True)
     started_at: str
     completed_at: str | None = None
     created_at: str
@@ -208,6 +212,25 @@ class IncidentEvent(_TenantOwnedModel):
     actor: str | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
     created_at: str
+
+
+class InvestigationExecutionEvent(_TenantOwnedModel):
+    """One persisted, tenant-scoped stage of an actual investigation run."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    investigation_id: str
+    incident_id: str
+    sequence: int
+    event_type: str
+    stage: str
+    status: str
+    occurred_at: str
+    duration_ms: int | None = None
+    summary: str | None = None
+    metadata: dict[str, Any] = Field(default_factory=dict)
+    evidence_ids: list[str] = Field(default_factory=list)
 
 
 class Resolution(_TenantOwnedModel):

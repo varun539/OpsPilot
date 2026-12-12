@@ -8,7 +8,7 @@ from typing import Any
 from langgraph.types import Command
 
 from backend.app.agent.checkpointer import SQLiteCheckpointer
-from backend.app.agent.context import InvestigationContext
+from backend.app.agent.context import EventRecorder, InvestigationContext
 from backend.app.agent.graph import build_investigation_graph
 from backend.app.agent.models import InvestigationRequest
 from backend.app.agent.state import DEFAULT_STATE
@@ -94,6 +94,8 @@ class OpsPilotAgent:
         tenant: TenantContext,
         thread_id: str | None = None,
         investigation_id: str | None = None,
+        event_recorder: EventRecorder | None = None,
+        attempt_id: str | None = None,
     ) -> dict[str, Any]:
         # Verified tenant scope is mandatory and keyword-only; it is carried by
         # the invocation-local graph context, never by state or request input.
@@ -128,7 +130,11 @@ class OpsPilotAgent:
         # Build a fresh invocation-local InvestigationContext from the verified
         # tenant only.  Tenant identity never comes from graph state, checkpoint
         # metadata or request input.
-        context = InvestigationContext(tenant=verified_tenant)
+        context = InvestigationContext(
+            tenant=verified_tenant,
+            event_recorder=event_recorder,
+            attempt_id=attempt_id,
+        )
         if isinstance(request, InvestigationRequest):
             req = request
         else:
@@ -151,6 +157,8 @@ class OpsPilotAgent:
         thread_id: str,
         decision: str,
         reviewer_comment: str | None = None,
+        event_recorder: EventRecorder | None = None,
+        attempt_id: str | None = None,
     ) -> dict[str, Any]:
         # 1. Validate the authenticated TenantContext before any resolver access.
         verified_tenant = require_tenant_scope(tenant)
@@ -169,7 +177,11 @@ class OpsPilotAgent:
         # 4. Build a fresh invocation-local InvestigationContext from the
         #    verified tenant only.  Tenant identity never comes from graph
         #    state, checkpoint metadata or request input.
-        context = InvestigationContext(tenant=verified_tenant)
+        context = InvestigationContext(
+            tenant=verified_tenant,
+            event_recorder=event_recorder,
+            attempt_id=attempt_id,
+        )
 
         # 5. Resume using the canonical persisted thread ID returned by the
         #    resolver, never the raw caller-supplied value.

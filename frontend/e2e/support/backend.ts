@@ -17,7 +17,8 @@ export const projectRoot = resolve(
   process.env.OPSPILOT_E2E_PROJECT_ROOT ?? resolve(process.cwd(), ".."),
 );
 
-export const API_URL = "http://127.0.0.1:8000";
+const API_PORT = process.env.OPSPILOT_E2E_API_PORT ?? "8000";
+export const API_URL = `http://127.0.0.1:${API_PORT}`;
 const APP_DB = "/tmp/opspilot-e2e-app.sqlite";
 const CHECKPOINT_DB = "/tmp/opspilot-e2e-checkpoints.sqlite";
 const PID_FILE = "/tmp/opspilot-e2e-backend.pid";
@@ -93,7 +94,7 @@ export async function startBackend(options: { reset?: boolean } = {}): Promise<v
       "--host",
       "127.0.0.1",
       "--port",
-      "8000",
+      API_PORT,
       "--log-level",
       "warning",
     ],

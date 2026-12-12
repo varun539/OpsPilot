@@ -4,6 +4,7 @@ import type {
   Evidence,
   Investigation,
   InvestigationApprovalRequest,
+  InvestigationExecutionEvent,
   InvestigationApprovalResponse,
   InvestigationListParams,
   InvestigationStartRequest,
@@ -30,6 +31,16 @@ export function getInvestigation(investigationId: string, signal?: AbortSignal) 
 export function getInvestigationEvidence(investigationId: string, signal?: AbortSignal) {
   return apiRequest<Evidence[]>(
     `/api/v1/investigations/${encodeURIComponent(investigationId)}/evidence`,
+    { signal },
+  );
+}
+
+export function getInvestigationTimeline(
+  investigationId: string,
+  signal?: AbortSignal,
+) {
+  return apiRequest<InvestigationExecutionEvent[]>(
+    `/api/v1/investigations/${encodeURIComponent(investigationId)}/timeline`,
     { signal },
   );
 }

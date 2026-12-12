@@ -17,6 +17,7 @@ from backend.app.incidents.models import (
     Incident,
     IncidentEvent,
     Investigation,
+    InvestigationExecutionEvent,
     Resolution,
     Ticket,
 )
@@ -481,6 +482,7 @@ class IncidentRepository:
             "planner_used": data.get("planner_used"),
             "planner_status": data.get("planner_status"),
             "planner_error": data.get("planner_error"),
+            "execution_attempt_id": data.get("execution_attempt_id"),
             "started_at": data.get("started_at", now),
             "completed_at": data.get("completed_at"),
             "created_at": now,
@@ -494,8 +496,9 @@ class IncidentRepository:
                     id, incident_id, investigation_number, status, summary,
                     suspected_root_cause, report, thread_id, workflow_status,
                     last_error, planner_used, planner_status, planner_error,
-                    started_at, completed_at, created_at, updated_at, tenant_id
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    execution_attempt_id, started_at, completed_at, created_at,
+                    updated_at, tenant_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     record["id"],
@@ -511,6 +514,7 @@ class IncidentRepository:
                     _sql_bool(record["planner_used"]),
                     record["planner_status"],
                     record["planner_error"],
+                    record["execution_attempt_id"],
                     record["started_at"],
                     record["completed_at"],
                     record["created_at"],
@@ -679,6 +683,7 @@ class IncidentRepository:
             "planner_used",
             "planner_status",
             "planner_error",
+            "execution_attempt_id",
             "started_at",
             "completed_at",
         }
@@ -1061,6 +1066,124 @@ class IncidentRepository:
             ).fetchall()
             return [self._incident_event_from_row(row) for row in rows]
 
+    # Investigation execution events
+
+    def create_execution_event(
+        self,
+        *,
+        investigation_id: str,
+        incident_id: str,
+        tenant_id: str,
+        event_type: str,
+        stage: str,
+        status: str,
+        duration_ms: int | None = None,
+        summary: str | None = None,
+        metadata: dict[str, Any] | None = None,
+        evidence_ids: list[str] | None = None,
+        dedupe_key: str | None = None,
+    ) -> InvestigationExecutionEvent:
+        """Append one factual event for a tenant-owned investigation.
+
+        Sequence is allocated inside a write transaction, and the optional
+        dedupe key makes a repeated workflow observation idempotent. Events are
+        never updated in place, so a failed attempt followed by a successful
+        retry remains visible as two real attempts.
+        """
+        tenant_id = require_tenant_id(tenant_id)
+        ensure_tenant_schema_ready(self.db)
+
+        with write_transaction(self.db, operation="create_execution_event") as conn:
+            if dedupe_key is not None:
+                existing = conn.execute(
+                    "SELECT * FROM investigation_execution_events "
+                    "WHERE investigation_id = ? AND tenant_id = ? AND dedupe_key = ?",
+                    (investigation_id, tenant_id, dedupe_key),
+                ).fetchone()
+                if existing is not None:
+                    return self._execution_event_from_row(existing)
+
+            owner = conn.execute(
+                "SELECT v.incident_id FROM investigations v "
+                "JOIN incidents i ON i.id = v.incident_id AND i.tenant_id = v.tenant_id "
+                "WHERE v.id = ? AND v.tenant_id = ? AND v.incident_id = ?",
+                (investigation_id, tenant_id, incident_id),
+            ).fetchone()
+            if owner is None:
+                raise ValueError("investigation is not owned by tenant")
+
+            next_sequence = conn.execute(
+                "SELECT COALESCE(MAX(sequence), 0) + 1 FROM "
+                "investigation_execution_events WHERE investigation_id = ?",
+                (investigation_id,),
+            ).fetchone()[0]
+            record = {
+                "id": _new_id(),
+                "investigation_id": investigation_id,
+                "incident_id": incident_id,
+                "tenant_id": tenant_id,
+                "sequence": int(next_sequence),
+                "event_type": event_type,
+                "stage": stage,
+                "status": status,
+                "occurred_at": _now(),
+                "duration_ms": duration_ms,
+                "summary": summary,
+                "metadata": metadata or {},
+                "evidence_ids": evidence_ids or [],
+                "dedupe_key": dedupe_key,
+            }
+            conn.execute(
+                """
+                INSERT INTO investigation_execution_events (
+                    id, investigation_id, incident_id, tenant_id, sequence,
+                    event_type, stage, status, occurred_at, duration_ms, summary,
+                    metadata, evidence_ids, dedupe_key
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    record["id"],
+                    record["investigation_id"],
+                    record["incident_id"],
+                    record["tenant_id"],
+                    record["sequence"],
+                    record["event_type"],
+                    record["stage"],
+                    record["status"],
+                    record["occurred_at"],
+                    record["duration_ms"],
+                    record["summary"],
+                    _json_dumps(record["metadata"]),
+                    _json_dumps(record["evidence_ids"]),
+                    record["dedupe_key"],
+                ),
+            )
+        return self._execution_event_from_row(record)
+
+    def list_execution_events(
+        self,
+        investigation_id: str,
+        *,
+        tenant_id: str,
+        limit: int = 500,
+    ) -> list[InvestigationExecutionEvent]:
+        """Return events ordered by the persisted per-investigation sequence."""
+        tenant_id = require_tenant_id(tenant_id)
+        with self.db.transaction() as conn:
+            if not _has_tenant_column(conn, "investigation_execution_events"):
+                return []
+            rows = conn.execute(
+                "SELECT e.* FROM investigation_execution_events e "
+                "JOIN investigations v ON v.id = e.investigation_id "
+                "AND v.tenant_id = e.tenant_id "
+                "JOIN incidents i ON i.id = v.incident_id "
+                "AND i.tenant_id = v.tenant_id AND i.id = e.incident_id "
+                "WHERE e.investigation_id = ? AND e.tenant_id = ? "
+                "ORDER BY e.sequence ASC LIMIT ?",
+                (investigation_id, tenant_id, limit),
+            ).fetchall()
+            return [self._execution_event_from_row(row) for row in rows]
+
     # Row converters
 
     def _incident_from_row(self, row: Any) -> Incident:
@@ -1121,5 +1244,15 @@ class IncidentRepository:
         data["metadata"] = _json_loads(data.get("metadata")) or {}
         tenant_id = data.pop("tenant_id", None)
         obj = IncidentEvent(**data)
+        obj._tenant_id = tenant_id
+        return obj
+
+    def _execution_event_from_row(self, row: Any) -> InvestigationExecutionEvent:
+        data = dict(row) if not isinstance(row, dict) else dict(row)
+        data.pop("dedupe_key", None)
+        data["metadata"] = _json_loads(data.get("metadata")) or {}
+        data["evidence_ids"] = _json_loads(data.get("evidence_ids")) or []
+        tenant_id = data.pop("tenant_id", None)
+        obj = InvestigationExecutionEvent(**data)
         obj._tenant_id = tenant_id
         return obj

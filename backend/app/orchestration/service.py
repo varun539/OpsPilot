@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import inspect
+import logging
 import os
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
+from time import perf_counter
 from typing import Any
 
 from backend.app.agent import OpsPilotAgent
@@ -26,6 +28,7 @@ from backend.app.error_safety import (
     safe_error_code,
 )
 from backend.app.incidents import IncidentService
+from backend.app.incidents import execution_events as events
 from backend.app.incidents.exceptions import (
     ApprovalNotFoundError,
     DuplicateRecordError,
@@ -51,6 +54,13 @@ from backend.app.tenant_registry import (
 )
 
 ACTIVE_WORKFLOW_STATUSES = {"created", "running", "awaiting_approval", "resuming"}
+
+logger = logging.getLogger("opspilot.investigation_timeline")
+
+
+def _new_attempt_id() -> str:
+    """Return a fresh identifier for one graph invocation attempt."""
+    return f"attempt-{uuid.uuid4().hex}"
 
 
 def _checkpoint_path_from_env() -> str | None:
@@ -356,6 +366,51 @@ class InvestigationOrchestrationService:
             "planner_error": PLANNER_EXECUTION_FAILED if had_error else None,
         }
 
+    def _emit_event(
+        self,
+        investigation_id: str,
+        *,
+        tenant: TenantContext,
+        event_type: str,
+        stage: str,
+        status: str,
+        summary: str | None = None,
+        metadata: dict[str, Any] | None = None,
+        duration_ms: int | None = None,
+        evidence_ids: list[str] | None = None,
+        dedupe_key: str | None = None,
+    ) -> None:
+        """Persist an execution event without changing workflow behaviour."""
+        try:
+            self.incident_service.record_execution_event(
+                investigation_id,
+                tenant=tenant,
+                event_type=event_type,
+                stage=stage,
+                status=status,
+                summary=summary,
+                metadata=metadata,
+                duration_ms=duration_ms,
+                evidence_ids=evidence_ids,
+                dedupe_key=dedupe_key,
+            )
+        except Exception as exc:
+            # Timeline persistence is observability, not a workflow precondition.
+            # Keep the failure diagnosable without logging exception text,
+            # metadata, prompts, credentials or a traceback.
+            logger.warning(
+                "Investigation execution event persistence failed: event_type=%s exception=%s",
+                event_type,
+                type(exc).__name__,
+            )
+            return
+
+    def _event_recorder(self, investigation_id: str, *, tenant: TenantContext):
+        def record(payload: dict[str, Any]) -> None:
+            self._emit_event(investigation_id, tenant=tenant, **payload)
+
+        return record
+
     def _prepare_request(self, incident: Any, payload: Any) -> InvestigationRequest:
         fallback_question = (
             f"Investigate incident {getattr(incident, 'incident_number', '')}: "
@@ -483,6 +538,7 @@ class InvestigationOrchestrationService:
         error_code: str,
         *,
         tenant: TenantContext,
+        attempt_id: str | None = None,
     ) -> None:
         if not isinstance(tenant, TenantContext):
             raise MissingTenantContextError("tenant context is required")
@@ -492,6 +548,19 @@ class InvestigationOrchestrationService:
             workflow_status="resume_failed",
             last_error=error_code,
             tenant=tenant,
+        )
+        self._emit_event(
+            investigation_id,
+            tenant=tenant,
+            event_type="workflow_resumed",
+            stage=events.STAGE_RESUME,
+            status=events.STATUS_FAILED,
+            summary="Checkpoint-based workflow resumption failed.",
+            metadata={
+                "error_code": error_code,
+                "decision": decision,
+                "attempt_id": attempt_id,
+            },
         )
         if incident_id:
             self.incident_service.record_incident_event(
@@ -532,6 +601,7 @@ class InvestigationOrchestrationService:
 
         request = self._prepare_request(incident, payload)
         thread_id = self._thread_id()
+        attempt_id = _new_attempt_id()
 
         try:
             investigation = self.incident_service.create_investigation(
@@ -540,6 +610,7 @@ class InvestigationOrchestrationService:
                 status=InvestigationStatus.started.value,
                 workflow_status="created",
                 thread_id=thread_id,
+                execution_attempt_id=attempt_id,
                 summary=None,
             )
         except DuplicateRecordError:
@@ -569,7 +640,18 @@ class InvestigationOrchestrationService:
             actor=getattr(principal, "subject", None),
             metadata={"investigation_id": investigation.id},
         )
+        self._emit_event(
+            investigation.id,
+            tenant=tenant,
+            event_type="investigation_received",
+            stage=events.STAGE_RECEIVED,
+            status=events.STATUS_COMPLETED,
+            summary="Investigation accepted and queued for the workflow.",
+            metadata={"thread_id": thread_id, "attempt_id": attempt_id},
+            dedupe_key="investigation_received",
+        )
 
+        graph_started = perf_counter()
         try:
             # The verified tenant is forwarded explicitly: retrieval must never
             # have to re-derive scope from the request or from graph state.
@@ -579,6 +661,12 @@ class InvestigationOrchestrationService:
             }
             if _accepts_keyword(self.agent.investigate, "investigation_id"):
                 investigate_kwargs["investigation_id"] = investigation.id
+            if _accepts_keyword(self.agent.investigate, "event_recorder"):
+                investigate_kwargs["event_recorder"] = self._event_recorder(
+                    investigation.id, tenant=tenant
+                )
+            if _accepts_keyword(self.agent.investigate, "attempt_id"):
+                investigate_kwargs["attempt_id"] = attempt_id
             state = self.agent.investigate(request, **investigate_kwargs)
         except Exception as exc:
             # Only a stable code is persisted; the exception text never is.
@@ -586,6 +674,17 @@ class InvestigationOrchestrationService:
                 exc,
                 stage="investigation_start",
                 code=INVESTIGATION_EXECUTION_FAILED,
+            )
+            self._emit_event(
+                investigation.id,
+                tenant=tenant,
+                event_type="workflow_finished",
+                stage=events.STAGE_COMPLETION,
+                status=events.STATUS_FAILED,
+                summary="Investigation workflow failed during execution.",
+                metadata={"error_code": error_code, "attempt_id": attempt_id},
+                duration_ms=max(0, int((perf_counter() - graph_started) * 1000)),
+                dedupe_key="workflow_finished:failed",
             )
             self.incident_service.update_investigation(
                 investigation.id,
@@ -685,6 +784,21 @@ class InvestigationOrchestrationService:
                     "approval_id": getattr(approval, "id", None),
                 },
             )
+            self._emit_event(
+                investigation.id,
+                tenant=tenant,
+                event_type="approval_pending",
+                stage=events.STAGE_APPROVAL,
+                status=events.STATUS_AWAITING_APPROVAL,
+                summary="Approval request persisted for an authorized human decision.",
+                metadata={
+                    "approval_id": getattr(approval, "id", None),
+                    "report_valid": report_valid,
+                    "generation_status": report_status,
+                    "attempt_id": attempt_id,
+                },
+                dedupe_key=f"approval_pending:{getattr(approval, 'id', 'unknown')}",
+            )
             return InvestigationStartResponse(
                 incident_id=incident_id,
                 investigation_id=investigation.id,
@@ -749,6 +863,30 @@ class InvestigationOrchestrationService:
             tenant=tenant,
             actor=getattr(principal, "subject", None),
             metadata={"investigation_id": investigation.id},
+        )
+        self._emit_event(
+            investigation.id,
+            tenant=tenant,
+            event_type="workflow_finished",
+            stage=events.STAGE_COMPLETION,
+            status=(
+                events.STATUS_COMPLETED
+                if final_status == "completed"
+                else events.STATUS_FAILED
+            ),
+            summary=(
+                "Investigation workflow completed."
+                if final_status == "completed"
+                else "Investigation workflow did not complete."
+            ),
+            metadata={
+                "execution_status": execution_status,
+                "report_valid": report_valid,
+                "generation_status": report_status,
+                "attempt_id": attempt_id,
+            },
+            duration_ms=max(0, int((perf_counter() - graph_started) * 1000)),
+            dedupe_key=f"workflow_finished:{final_status}",
         )
         return InvestigationStartResponse(
             incident_id=incident_id,
@@ -889,9 +1027,26 @@ class InvestigationOrchestrationService:
                 },
             )
 
+        self._emit_event(
+            investigation_id,
+            tenant=tenant,
+            event_type="approval_decision",
+            stage=events.STAGE_APPROVAL,
+            status=events.STATUS_COMPLETED,
+            summary=f"Human decision recorded: {decision}.",
+            metadata={
+                "approval_id": approval.id,
+                "decision": decision,
+                "decided_by": getattr(principal, "subject", None),
+                "reason": reason,
+            },
+            dedupe_key=f"approval_decision:{approval.id}:{decision}",
+        )
+
         # Concurrency-safe claim: only one caller can move an investigation
         # into resuming. A resume_failed investigation may be retried with the
         # same recorded decision; two concurrent retries cannot both win.
+        retrying_after_failure = investigation.workflow_status == "resume_failed"
         with self.incident_service.database.transaction() as conn:
             cur = conn.execute(
                 "UPDATE investigations SET workflow_status = ?, updated_at = ? "
@@ -916,6 +1071,48 @@ class InvestigationOrchestrationService:
                     raise InvalidStateTransitionError("investigation is already being resumed")
                 raise InvalidStateTransitionError("investigation is not awaiting approval")
 
+        # The first approval resume continues the start attempt, so a replayed
+        # human-review interruption is still deduplicated. A genuine retry
+        # after a failed resume gets a new attempt identifier, so failed stages
+        # and their successful retries remain distinct observations.
+        resume_attempt_id = investigation.execution_attempt_id
+        if retrying_after_failure or not resume_attempt_id:
+            resume_attempt_id = _new_attempt_id()
+            try:
+                self.incident_service.update_investigation(
+                    investigation_id,
+                    tenant=tenant,
+                    execution_attempt_id=resume_attempt_id,
+                )
+            except Exception as exc:
+                error_code = safe_error_code(
+                    exc, stage="approval_resume", code=APPROVAL_RESUME_FAILED
+                )
+                self._mark_resume_failed(
+                    investigation_id,
+                    incident_id,
+                    principal,
+                    decision,
+                    error_code,
+                    tenant=tenant,
+                    attempt_id=resume_attempt_id,
+                )
+                raise InvestigationResumeError("workflow resume state persistence failed")
+
+        self._emit_event(
+            investigation_id,
+            tenant=tenant,
+            event_type="workflow_resumed",
+            stage=events.STAGE_RESUME,
+            status=events.STATUS_RESUMING,
+            summary="Resuming the investigation from its persisted checkpoint.",
+            metadata={
+                "approval_id": approval.id,
+                "decision": decision,
+                "attempt_id": resume_attempt_id,
+            },
+        )
+
         thread_id = getattr(investigation, "thread_id", None)
         if not thread_id:
             self._mark_resume_failed(
@@ -925,6 +1122,7 @@ class InvestigationOrchestrationService:
                 decision,
                 RESUME_STATE_UNAVAILABLE,
                 tenant=tenant,
+                attempt_id=resume_attempt_id,
             )
             raise InvestigationResumeError("missing workflow thread id")
 
@@ -936,6 +1134,12 @@ class InvestigationOrchestrationService:
             }
             if _accepts_keyword(self.agent.resume, "reviewer_comment"):
                 resume_kwargs["reviewer_comment"] = reason
+            if _accepts_keyword(self.agent.resume, "event_recorder"):
+                resume_kwargs["event_recorder"] = self._event_recorder(
+                    investigation_id, tenant=tenant
+                )
+            if _accepts_keyword(self.agent.resume, "attempt_id"):
+                resume_kwargs["attempt_id"] = resume_attempt_id
             state = self.agent.resume(**resume_kwargs)
         except Exception as exc:
             self._mark_resume_failed(
@@ -945,6 +1149,7 @@ class InvestigationOrchestrationService:
                 decision,
                 safe_error_code(exc, stage="approval_resume", code=APPROVAL_RESUME_FAILED),
                 tenant=tenant,
+                attempt_id=resume_attempt_id,
             )
             raise InvestigationResumeError("workflow resume failed")
 
@@ -952,6 +1157,22 @@ class InvestigationOrchestrationService:
             execution_status = (state or {}).get("execution_status", "pending")
             approval_status = (state or {}).get("approval_status", decision)
             report_valid, report_status = self._report_state(state or {})
+            self._emit_event(
+                investigation_id,
+                tenant=tenant,
+                event_type="workflow_resumed",
+                stage=events.STAGE_RESUME,
+                status=events.STATUS_COMPLETED,
+                summary="Workflow resumed from the persisted checkpoint.",
+                metadata={
+                    "approval_id": approval.id,
+                    "decision": decision,
+                    "execution_status": execution_status,
+                    "report_valid": report_valid,
+                    "generation_status": report_status,
+                    "attempt_id": resume_attempt_id,
+                },
+            )
             self._persist_resume_output(investigation_id, state or {}, tenant=tenant)
         except Exception as exc:
             self._mark_resume_failed(
@@ -963,6 +1184,7 @@ class InvestigationOrchestrationService:
                     exc, stage="result_persistence", code=RESUME_PERSISTENCE_FAILED
                 ),
                 tenant=tenant,
+                attempt_id=resume_attempt_id,
             )
             raise InvestigationResumeError("workflow result persistence failed")
 
@@ -1025,6 +1247,31 @@ class InvestigationOrchestrationService:
             tenant=tenant,
             actor=getattr(principal, "subject", None),
             metadata={"investigation_id": investigation_id},
+        )
+        self._emit_event(
+            investigation_id,
+            tenant=tenant,
+            event_type="workflow_finished",
+            stage=events.STAGE_COMPLETION,
+            status=(
+                events.STATUS_COMPLETED
+                if final_workflow_status == "completed"
+                else events.STATUS_FAILED
+            ),
+            summary=(
+                "Investigation workflow completed after human review."
+                if final_workflow_status == "completed"
+                else "Investigation workflow did not complete after human review."
+            ),
+            metadata={
+                "approval_id": approval.id,
+                "decision": decision,
+                "execution_status": execution_status,
+                "report_valid": report_valid,
+                "generation_status": report_status,
+                "attempt_id": resume_attempt_id,
+            },
+            dedupe_key=f"workflow_finished:{approval.id}:{final_workflow_status}",
         )
 
         return InvestigationApprovalResponse(

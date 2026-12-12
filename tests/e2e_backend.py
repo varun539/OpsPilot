@@ -17,6 +17,7 @@ from backend.app.agent.models import InvestigationPlan
 from backend.app.auth.config import AuthSettings
 from backend.app.main import create_app
 from backend.app.rag.models import InvestigationReport
+from tests.conftest import TEST_TENANT_ID, provision_tenant_database
 
 EVIDENCE_CHUNK_ID = "kb-e2e-1"
 
@@ -86,13 +87,14 @@ class FakeProvider:
         result.output = output
         result.usage = None
         result.model = "fake-deterministic"
+        result.metadata = {"provider": "fake-deterministic"}
         return result
 
 
 class FakeRetrievalEngine:
     """Deterministic knowledge retrieval with a stable chunk ID."""
 
-    def search(self, query: str, top_k: int = 5, filters=None):
+    def search(self, query: str, tenant=None, top_k: int = 5, filters=None):
         return [
             {
                 "chunk_id": EVIDENCE_CHUNK_ID,
@@ -125,6 +127,10 @@ if os.getenv("OPSPILOT_E2E_PRESERVE") != "1":
     _remove(app_db)
     _remove(checkpoint_db)
 
+# The application requires an explicitly provisioned tenant schema. The E2E
+# harness uses its own temporary database and the canonical test tenant.
+provision_tenant_database(app_db, tenant_id=TEST_TENANT_ID)
+
 app = create_app(
     db_path=app_db,
     checkpoint_db_path=checkpoint_db,
@@ -132,7 +138,13 @@ app = create_app(
         host="127.0.0.1",
         auth_mode="development",
         dev_auth_enabled=True,
-        cors_origins=["http://localhost:3000", "http://127.0.0.1:3000"],
+        dev_tenant_id=TEST_TENANT_ID,
+        cors_origins=[
+            "http://localhost:3000",
+            "http://127.0.0.1:3000",
+            "http://localhost:3001",
+            "http://127.0.0.1:3001",
+        ],
     ),
     llm_provider=FakeProvider(),
     retrieval_engine=FakeRetrievalEngine(),
