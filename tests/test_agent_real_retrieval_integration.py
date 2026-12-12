@@ -35,6 +35,7 @@ from backend.app.orchestration.service import InvestigationOrchestrationService
 from backend.app.rag.citation_validator import CitationValidator
 from backend.app.rag.generator import RAGService
 from backend.app.rag.models import EvidenceReference, InvestigationReport
+from backend.app.retrieval_scope import synthetic_corpus_gate
 
 pytestmark = pytest.mark.skipif(
     os.getenv("OPSPILOT_LOCAL_EMBEDDING_TESTS") != "1",
@@ -240,10 +241,22 @@ def _local_runtime() -> dict[str, Any]:
             local_files_only=True,
             tenant_id=TENANT_ID,
         )
-        semantic = SemanticSearchEngine(store, model=model, expected_dimension=EXPECTED_DIMENSION)
-        bm25 = BM25SearchEngine(store)
+        # Temporary synthetic corpus: use the repository's test-only open gate.
+        # The production gate stays closed and is never modified.
+        gate = synthetic_corpus_gate()
+        semantic = SemanticSearchEngine(
+            store,
+            model=model,
+            expected_dimension=EXPECTED_DIMENSION,
+            isolation_gate=gate,
+        )
+        bm25 = BM25SearchEngine(store, isolation_gate=gate)
         bm25.build_index(tenant=TENANT)
-        hybrid = HybridSearchEngine(semantic_engine=semantic, bm25_engine=bm25)
+        hybrid = HybridSearchEngine(
+            semantic_engine=semantic,
+            bm25_engine=bm25,
+            isolation_gate=gate,
+        )
     except Exception:
         store.close()
         shutil.rmtree(tempdir, ignore_errors=True)
@@ -295,8 +308,12 @@ def _orchestration(
 
 
 def _graph_state(orchestration: InvestigationOrchestrationService, thread_id: str) -> dict:
+    # The investigation runs on the per-tenant graph, which owns the tenant's
+    # SQLite saver. Reading ``orchestration.agent.graph`` would hit the shared,
+    # unused saver and return an empty state.
     config = {"configurable": {"thread_id": thread_id}}
-    snapshot = orchestration.agent.graph.get_state(config)
+    graph = orchestration.graph_manager.get_graph(TENANT)
+    snapshot = graph.get_state(config)
     return dict(getattr(snapshot, "values", None) or {})
 
 
@@ -329,7 +346,10 @@ def test_inc011_runs_through_graph_with_real_retrieval(
     tmp_path: Path, local_retrieval: dict[str, Any]
 ) -> None:
     case = _incident_case()
-    expected_docs = set(case.expected.relevant_doc_ids)
+    # Stored document ids are tenant-namespaced by the indexer.
+    expected_docs = {
+        f"{TENANT_ID}#{doc_id}" for doc_id in case.expected.relevant_doc_ids
+    }
     provider = ScriptedEvidenceProvider()
     incident_service, orchestration = _orchestration(
         app_db=tmp_path / "app.sqlite",
@@ -373,7 +393,9 @@ def test_inc011_runs_through_graph_with_real_retrieval(
         assert state["evidence_status"] == "sufficient"
 
         # Same engine, query and window as standalone local retrieval.
-        direct = local_retrieval["hybrid"].search(case.request.question, top_k=5)
+        direct = local_retrieval["hybrid"].search(
+            case.request.question, tenant=TENANT, top_k=5
+        )
         assert [item.chunk_id for item in direct] == chunk_ids
 
         # The generator saw exactly the retrieved evidence, in rank order.
@@ -464,12 +486,14 @@ def test_invented_citations_are_rejected_against_real_evidence(
     local_retrieval: dict[str, Any],
 ) -> None:
     case = _incident_case()
-    evidence = local_retrieval["hybrid"].search(case.request.question, top_k=5)
+    evidence = local_retrieval["hybrid"].search(
+        case.request.question, tenant=TENANT, top_k=5
+    )
     assert evidence
 
     honest = ScriptedEvidenceProvider()
     accepted = RAGService(local_retrieval["hybrid"], honest).investigate_with_evidence(
-        case.request.question, evidence
+        case.request.question, evidence, tenant=TENANT
     )
     assert accepted.generation_status == "success"
     assert accepted.citation_valid is True
@@ -477,7 +501,7 @@ def test_invented_citations_are_rejected_against_real_evidence(
 
     inventing = ScriptedEvidenceProvider(invented_chunk_id=INVENTED_CHUNK_ID)
     rejected = RAGService(local_retrieval["hybrid"], inventing).investigate_with_evidence(
-        case.request.question, evidence
+        case.request.question, evidence, tenant=TENANT
     )
     assert rejected.generation_status == "citation_validation_failed"
     assert rejected.citation_valid is False
