@@ -126,6 +126,9 @@ class InvestigationPlanner:
         # Populated when a configured provider fails and the deterministic
         # fallback plan is used, so callers can surface the degradation.
         self.last_error: str | None = None
+        # Genuine provider/model/usage metadata from the last successful call.
+        # Empty when the deterministic fallback was used.
+        self.last_metadata: dict[str, Any] = {}
 
     def plan(
         self,
@@ -135,6 +138,7 @@ class InvestigationPlanner:
     ) -> tuple[InvestigationPlan, bool]:
         """Return a plan and whether the LLM provider was used."""
         self.last_error = None
+        self.last_metadata = {}
         fallback = self._fallback_plan(request, available_inputs)
         if self.llm_provider is None:
             return fallback, False
@@ -165,6 +169,24 @@ class InvestigationPlanner:
             self._validate_plan(plan, available_inputs)
             if not plan.fallback:
                 plan = plan.model_copy(update={"fallback": False})
+            usage = getattr(result, "usage", None)
+            self.last_metadata = {
+                "provider": str((getattr(result, "metadata", None) or {}).get("provider", "")),
+                "model": str(getattr(result, "model", "") or ""),
+                "usage": (
+                    {
+                        field_name: getattr(usage, field_name)
+                        for field_name in (
+                            "prompt_tokens",
+                            "completion_tokens",
+                            "total_tokens",
+                        )
+                        if getattr(usage, field_name, None) is not None
+                    }
+                    if usage is not None
+                    else None
+                ),
+            }
             return plan, True
         except Exception as exc:
             self.last_error = redact_text(f"{type(exc).__name__}: {exc}")[:300]

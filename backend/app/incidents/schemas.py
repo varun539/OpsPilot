@@ -137,6 +137,7 @@ class InvestigationCreate(BaseModel):
     planner_used: bool | None = None
     planner_status: str | None = None
     planner_error: str | None = None
+    execution_attempt_id: str | None = None
 
 
 class ApprovalCreate(BaseModel):

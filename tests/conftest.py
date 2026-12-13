@@ -15,11 +15,32 @@ import pytest
 
 from backend.app.auth.models import TenantContext
 from backend.app.incidents.database import ApplicationDatabase
-from backend.app.storage.migrations import run_migration
+from backend.app.storage.migrations import MIGRATION_VERSION, run_migration
 
 # Synthetic tenant used by tests that exercise tenant-scoped writes.
 TEST_TENANT_ID = "test-tenant-01"
 TEST_TENANT_SUBJECT = "test-operator"
+
+
+def _is_already_migrated(path: Path) -> bool:
+    """Return whether ``path`` has already been migrated to this build's version.
+
+    Reusing an already-migrated database (for example across a simulated
+    process restart) must not re-run the migration: the migration refuses a
+    populated database without a legacy tenant id, which is irrelevant once the
+    tenant schema is already in place.
+    """
+    try:
+        connection = sqlite3.connect(str(path))
+    except sqlite3.Error:
+        return False
+    try:
+        row = connection.execute("SELECT MAX(version) FROM schema_migrations").fetchone()
+    except sqlite3.Error:
+        return False
+    finally:
+        connection.close()
+    return bool(row and row[0] is not None and int(row[0]) >= MIGRATION_VERSION)
 
 
 def provision_tenant_database(db_path: str | Path, *, tenant_id: str = TEST_TENANT_ID) -> Path:
@@ -31,7 +52,8 @@ def provision_tenant_database(db_path: str | Path, *, tenant_id: str = TEST_TENA
     """
     path = Path(db_path)
     ApplicationDatabase(path).initialize()
-    run_migration(path)
+    if not _is_already_migrated(path):
+        run_migration(path)
     connection = sqlite3.connect(str(path))
     try:
         connection.execute("PRAGMA foreign_keys = ON")

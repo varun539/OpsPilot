@@ -1,5 +1,35 @@
 import { defineConfig, devices } from "@playwright/test";
 
+const apiUrl =
+  process.env.OPSPILOT_E2E_API_URL ??
+  `http://127.0.0.1:${process.env.OPSPILOT_E2E_API_PORT ?? "8000"}`;
+
+const authenticatedWebServer = {
+  command: "npm run dev",
+  url: "http://localhost:3000",
+  reuseExistingServer: false,
+  timeout: 120_000,
+  env: {
+    NEXT_PUBLIC_OPSPILOT_API_URL: apiUrl,
+    NEXT_PUBLIC_OPSPILOT_DEV_AUTH: "true",
+  },
+};
+
+const unconfiguredWebServer = {
+  // A production build with no OIDC configuration and no development-auth
+  // flag. This also proves that dev auth is not compiled into a normal
+  // production build.
+  command: "npm run build && npm run start -- --port 3001",
+  url: "http://localhost:3001",
+  reuseExistingServer: false,
+  timeout: 180_000,
+  env: {
+    NEXT_DIST_DIR: ".next-unconfigured",
+    NEXT_PUBLIC_OPSPILOT_API_URL: apiUrl,
+    NEXT_PUBLIC_OPSPILOT_DEV_AUTH: "",
+  },
+};
+
 /**
  * Browser end-to-end tests exercise a real Next.js frontend and a real FastAPI
  * backend over HTTP. The backend is started by the global setup with temporary
@@ -32,30 +62,8 @@ export default defineConfig({
       use: { ...devices["Desktop Chrome"], baseURL: "http://localhost:3001" },
     },
   ],
-  webServer: [
-    {
-      command: "npm run dev",
-      url: "http://localhost:3000",
-      reuseExistingServer: false,
-      timeout: 120_000,
-      env: {
-        NEXT_PUBLIC_OPSPILOT_API_URL: "http://127.0.0.1:8000",
-        NEXT_PUBLIC_OPSPILOT_DEV_AUTH: "true",
-      },
-    },
-    {
-      // A production build with no OIDC configuration and no development-auth
-      // flag. This also proves that dev auth is not compiled into a normal
-      // production build.
-      command: "npm run build && npm run start -- --port 3001",
-      url: "http://localhost:3001",
-      reuseExistingServer: false,
-      timeout: 180_000,
-      env: {
-        NEXT_DIST_DIR: ".next-unconfigured",
-        NEXT_PUBLIC_OPSPILOT_API_URL: "http://127.0.0.1:8000",
-        NEXT_PUBLIC_OPSPILOT_DEV_AUTH: "",
-      },
-    },
-  ],
+  webServer:
+    process.env.OPSPILOT_E2E_SKIP_UNCONFIGURED === "1"
+      ? [authenticatedWebServer]
+      : [authenticatedWebServer, unconfiguredWebServer],
 });

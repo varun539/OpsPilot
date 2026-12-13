@@ -19,7 +19,13 @@ SYSTEM_PROMPT = (
     "retrieved evidence.\n\n"
     "All recommended actions require human review. Do not present a hypothesis as "
     "a verified root cause without supporting evidence. Set evidence_status to "
-    '"insufficient" when the evidence does not directly support a conclusion.'
+    '"insufficient" when the evidence does not directly support a conclusion.\n\n'
+    "Citation fields are identifiers, not prose: every entry of "
+    "``supporting_chunk_ids`` and the ``chunk_id`` of every "
+    "``supporting_evidence`` item must be an exact chunk ID copied from the "
+    "supplied evidence. Never put explanations, summaries, or any other text in "
+    "those fields; put the explanation in the hypothesis, action, or evidence "
+    "``reason`` field instead."
 )
 
 

@@ -55,6 +55,7 @@ CREATE TABLE IF NOT EXISTS investigations (
     planner_used INTEGER,
     planner_status TEXT,
     planner_error TEXT,
+    execution_attempt_id TEXT,
     started_at TEXT NOT NULL,
     completed_at TEXT,
     created_at TEXT NOT NULL,
@@ -119,6 +120,30 @@ CREATE TABLE IF NOT EXISTS incident_events (
     FOREIGN KEY (incident_id) REFERENCES incidents(id) ON DELETE RESTRICT
 );
 CREATE INDEX IF NOT EXISTS idx_incident_events_incident_id ON incident_events(incident_id);
+
+CREATE TABLE IF NOT EXISTS investigation_execution_events (
+    id TEXT PRIMARY KEY,
+    investigation_id TEXT NOT NULL,
+    incident_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE RESTRICT,
+    sequence INTEGER NOT NULL,
+    event_type TEXT NOT NULL,
+    stage TEXT NOT NULL,
+    status TEXT NOT NULL,
+    occurred_at TEXT NOT NULL,
+    duration_ms INTEGER,
+    summary TEXT,
+    metadata TEXT NOT NULL DEFAULT '{}',
+    evidence_ids TEXT NOT NULL DEFAULT '[]',
+    dedupe_key TEXT,
+    FOREIGN KEY (investigation_id) REFERENCES investigations(id) ON DELETE RESTRICT,
+    UNIQUE (investigation_id, sequence)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_execution_events_dedupe
+    ON investigation_execution_events(investigation_id, dedupe_key)
+    WHERE dedupe_key IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_execution_events_investigation
+    ON investigation_execution_events(investigation_id, sequence);
 """
 
 
@@ -205,6 +230,8 @@ class ApplicationDatabase:
                 "planner_used": "INTEGER",
                 "planner_status": "TEXT",
                 "planner_error": "TEXT",
+                # Stable per-invocation identifier used only for event dedupe.
+                "execution_attempt_id": "TEXT",
             }
             for column, ddl in migrations.items():
                 if column not in columns:

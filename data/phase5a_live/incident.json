@@ -1,0 +1,81 @@
+{
+  "synthetic": true,
+  "disclaimer": "Controlled synthetic scenario inspired by DataAgent-X engineering context. Not a verified production incident. No real customer data, credentials or production logs.",
+  "incident": {
+    "title": "DataAgent-X API intermittent HTTP 503 after peak-traffic ramp",
+    "description": "The DataAgent-X FastAPI API intermittently returns HTTP 503 for dataset query and export endpoints during peak traffic. Requests fail after roughly 2 seconds with database connection acquisition timeouts. The service itself is healthy enough to accept connections, and failures are concentrated on endpoints that hold a database session for the duration of a long query.",
+    "severity": "high",
+    "priority": "high",
+    "environment": "production",
+    "service_name": "dataagent-x-api"
+  },
+  "request": {
+    "question": "Why is the DataAgent-X FastAPI API intermittently returning HTTP 503 errors during peak traffic, and what does the database connection-pool configuration indicate about the cause?",
+    "incident_context": "Synthetic portfolio demonstration for OpsPilot. Service: DataAgent-X API (FastAPI, async endpoints, SQLAlchemy engine over PostgreSQL). Deployment: 4 Uvicorn workers behind a load balancer. Impact: intermittent 503 responses on /v1/datasets/query and /v1/datasets/export. Onset: about 20 minutes after a traffic ramp. No database failover, no network partition and no authentication errors were reported.",
+    "http_status": 503,
+    "logs": "2026-12-10T09:14:02.118Z INFO  dataagent-x-api request_id=req-7f3a21 path=/v1/datasets/query status=200 duration_ms=184\n2026-12-10T09:14:03.402Z INFO  dataagent-x-api request_id=req-7f3a22 path=/v1/datasets/query status=200 duration_ms=211\n2026-12-10T09:14:07.884Z WARN  dataagent-x-api.request_id=req-7f3a2b pool=async_engine pool_size=5 overflow=0 checked_out=5\n2026-12-10T09:14:07.886Z ERROR dataagent-x-api request_id=req-7f3a2b path=/v1/datasets/export status=503 duration_ms=2004\n2026-12-10T09:14:07.887Z ERROR sqlalchemy.pool.impl.AsyncAdaptedQueuePool QueuePool limit of size 5 overflow 0 reached, connection timed out, timeout 2.00 (Background on this error at: https://sqlalche.me/e/20/3o7r)\n2026-12-10T09:14:07.887Z ERROR dataagent-x-api internal_error request_id=req-7f3a2b exc=sqlalchemy.exc.TimeoutError: QueuePool limit of size 5 overflow 0 reached, connection timed out, timeout 2.00\n2026-12-10T09:14:11.221Z WARN  dataagent-x-api.request_id=req-7f3a34 pool=async_engine pool_size=5 overflow=0 checked_out=5\n2026-12-10T09:14:11.223Z ERROR dataagent-x-api request_id=req-7f3a34 path=/v1/datasets/query status=503 duration_ms=2002\n2026-12-10T09:14:11.223Z ERROR dataagent-x-api internal_error request_id=req-7f3a34 exc=sqlalchemy.exc.TimeoutError: QueuePool limit of size 5 overflow 0 reached\n2026-12-10T09:14:15.019Z WARN  dataagent-x-api.request_id=req-7f3a3f pool=async_engine pool_size=5 overflow=0 checked_out=5\n2026-12-10T09:14:15.020Z ERROR dataagent-x-api request_id=req-7f3a3f path=/v1/datasets/export status=503 duration_ms=2001\n2026-12-10T09:14:15.021Z ERROR asyncpg.exceptions.ConnectionDoesNotExistError connection was closed in the middle of operation\n2026-12-10T09:14:18.554Z INFO  dataagent-x-api request_id=req-7f3a48 path=/v1/datasets/query status=200 duration_ms=203\n2026-12-10T09:14:22.907Z ERROR dataagent-x-api request_id=req-7f3a51 path=/v1/datasets/export status=503 duration_ms=2003\n2026-12-10T09:14:22.908Z ERROR dataagent-x-api internal_error request_id=req-7f3a51 exc=sqlalchemy.exc.TimeoutError: QueuePool limit of size 5 overflow 0 reached\n2026-12-10T09:14:26.330Z WARN  dataagent-x-api.request_id=req-7f3a5c pool=async_engine pool_size=5 overflow=0 checked_out=5\n2026-12-10T09:14:26.331Z ERROR dataagent-x-api request_id=req-7f3a5c path=/v1/datasets/query status=503 duration_ms=2001\n2026-12-10T09:14:30.002Z INFO  dataagent-x-api load_balancer upstream_5xx_rate=0.31 window=60s",
+    "configuration": {
+      "DATABASE_URL": "postgresql+asyncpg://dataagent_app@db.internal:5432/dataagentx",
+      "DB_POOL_SIZE": 5,
+      "DB_MAX_OVERFLOW": 0,
+      "DB_POOL_TIMEOUT_SECONDS": 2,
+      "DB_POOL_RECYCLE_SECONDS": -1,
+      "DB_POOL_PRE_PING": false,
+      "DB_POOL_USE_LIFO": false,
+      "DB_STATEMENT_TIMEOUT_MS": 0,
+      "UVICORN_WORKERS": 4,
+      "ASYNC_DB_POOL_ENABLED": true
+    },
+    "configuration_rules": {
+      "DB_POOL_SIZE": { "type": "int", "min": 10, "required": true },
+      "DB_MAX_OVERFLOW": { "type": "int", "min": 10, "required": true },
+      "DB_POOL_TIMEOUT_SECONDS": { "type": "int", "min": 30, "required": true },
+      "DB_POOL_RECYCLE_SECONDS": { "type": "int", "min": 300, "required": true },
+      "DB_POOL_PRE_PING": { "type": "bool", "required": true },
+      "DB_STATEMENT_TIMEOUT_MS": { "type": "int", "min": 1000, "required": true }
+    },
+    "database_error": "sqlalchemy.exc.TimeoutError: QueuePool limit of size 5 overflow 0 reached, connection timed out, timeout 2.00 (Background on this error at: https://sqlalche.me/e/20/3o7r). Caused by: asyncpg.exceptions.ConnectionDoesNotExistError: connection was closed in the middle of operation.",
+    "events": [
+      {
+        "event_id": "evt-001",
+        "timestamp": "2026-12-10T09:13:40Z",
+        "component": "dataagent-x-api",
+        "message": "Traffic ramp begins; active requests exceed baseline by 3.4x",
+        "correlation_id": "rollout-2026-12-10-peak",
+        "dependencies": ["postgres-primary"]
+      },
+      {
+        "event_id": "evt-002",
+        "timestamp": "2026-12-10T09:14:07Z",
+        "component": "dataagent-x-api",
+        "message": "sqlalchemy.exc.TimeoutError: QueuePool limit of size 5 overflow 0 reached",
+        "correlation_id": "req-7f3a2b",
+        "dependencies": ["postgres-primary"]
+      },
+      {
+        "event_id": "evt-003",
+        "timestamp": "2026-12-10T09:14:11Z",
+        "component": "dataagent-x-api",
+        "message": "HTTP 503 returned for /v1/datasets/query after 2002 ms",
+        "correlation_id": "req-7f3a34",
+        "dependencies": ["postgres-primary"]
+      },
+      {
+        "event_id": "evt-004",
+        "timestamp": "2026-12-10T09:14:15Z",
+        "component": "dataagent-x-api",
+        "message": "asyncpg.exceptions.ConnectionDoesNotExistError: connection was closed in the middle of operation",
+        "correlation_id": "req-7f3a3f",
+        "dependencies": ["postgres-primary", "pgbouncer"]
+      },
+      {
+        "event_id": "evt-005",
+        "timestamp": "2026-12-10T09:14:26Z",
+        "component": "dataagent-x-api",
+        "message": "Pool saturation observed with checked_out=5 and overflow=0",
+        "correlation_id": "req-7f3a5c",
+        "dependencies": ["postgres-primary"]
+      }
+    ]
+  }
+}

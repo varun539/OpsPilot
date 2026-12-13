@@ -212,13 +212,6 @@ class HybridSearchEngine:
         self.max_chunks_per_document = self._normalize_cap(max_chunks_per_document)
         self.reranker = reranker
 
-        self.readiness_gate = TenantReadinessGate(
-            registry=tenant_registry,
-            store=self.store,
-            settings_service=settings_service,
-            production_gate=self.isolation_gate,
-        )
-
         # Semantic engine.
         if semantic_engine is not None:
             self.semantic_engine = semantic_engine
@@ -265,6 +258,22 @@ class HybridSearchEngine:
                 )
             except Exception:  # pragma: no cover - defensive
                 self.bm25_engine = None
+
+        # When callers inject prebuilt engines (the production runtime does),
+        # no ``store`` argument is supplied. The readiness gate must still count
+        # this tenant's records, so derive the store from an injected engine
+        # instead of reporting every tenant as having an empty corpus.
+        if self.store is None:
+            self.store = getattr(self.semantic_engine, "store", None) or getattr(
+                self.bm25_engine, "store", None
+            )
+
+        self.readiness_gate = TenantReadinessGate(
+            registry=tenant_registry,
+            store=self.store,
+            settings_service=settings_service,
+            production_gate=self.isolation_gate,
+        )
 
     # ------------------------------------------------------------------ #
     # Helpers

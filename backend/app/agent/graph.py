@@ -63,15 +63,18 @@ def build_investigation_graph(
     checkpointer: Any = None,
 ) -> Any:
     graph = StateGraph(InvestigationState, context_schema=InvestigationContext)
-    graph.add_node("validate_request", _bind(validate_request))
-    graph.add_node("classify_incident", _bind(classify_incident))
+    graph.add_node("validate_request", _bind_with_context(validate_request))
+    graph.add_node("classify_incident", _bind_with_context(classify_incident))
     graph.add_node(
         "retrieve_knowledge",
         _bind_with_context(retrieve_knowledge, retrieval_engine=retrieval_engine),
     )
-    graph.add_node("plan_investigation", _bind(plan_investigation, llm_provider=llm_provider))
-    graph.add_node("execute_diagnostics", _bind(execute_diagnostics))
-    graph.add_node("correlate_findings", _bind(correlate_findings))
+    graph.add_node(
+        "plan_investigation",
+        _bind_with_context(plan_investigation, llm_provider=llm_provider),
+    )
+    graph.add_node("execute_diagnostics", _bind_with_context(execute_diagnostics))
+    graph.add_node("correlate_findings", _bind_with_context(correlate_findings))
     graph.add_node(
         "synthesize_report",
         _bind_with_context(
@@ -80,9 +83,9 @@ def build_investigation_graph(
             rag_service=rag_service,
         ),
     )
-    graph.add_node("validate_report", _bind(validate_report))
-    graph.add_node("human_review", _bind(human_review))
-    graph.add_node("finalize", _bind(finalize))
+    graph.add_node("validate_report", _bind_with_context(validate_report))
+    graph.add_node("human_review", _bind_with_context(human_review))
+    graph.add_node("finalize", _bind_with_context(finalize))
 
     graph.add_edge(START, "validate_request")
     graph.add_conditional_edges(

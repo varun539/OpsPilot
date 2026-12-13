@@ -68,6 +68,41 @@ test("complete incident to investigation to approval journey", async ({
   const pendingApproval = await getApprovalViaApi(request, investigationId);
   expect(pendingApproval.status).toBe("pending");
 
+  const timelineResponse = await request.get(
+    `${API_URL}/api/v1/investigations/${investigationId}/timeline`,
+  );
+  expect(timelineResponse.status()).toBe(200);
+  const timeline = (await timelineResponse.json()) as Array<{
+    event_type: string;
+    status: string;
+  }>;
+  expect(timeline.map((item) => item.event_type)).toEqual(
+    expect.arrayContaining([
+      "request_validation",
+      "incident_classified",
+      "knowledge_retrieved",
+      "investigation_planned",
+      "diagnostic_tool",
+      "report_generated",
+      "report_validated",
+      "human_review_requested",
+    ]),
+  );
+  expect(timeline.some((item) => item.status === "awaiting_approval")).toBe(true);
+
+  // The browser renders the same persisted execution data.
+  await page.getByRole("button", { name: /Execution timeline/ }).click();
+  await expect(page.getByTestId("execution-timeline")).toBeVisible();
+  await expect(page.getByText("Knowledge retrieval").first()).toBeVisible();
+  await expect(page.getByText("AI investigation planning")).toBeVisible();
+  await expect(
+    page.getByRole("heading", { name: "Diagnostic tools" }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("heading", { name: "RAG report and citation validation" }),
+  ).toBeVisible();
+  await expect(page.getByText("awaiting approval").first()).toBeVisible();
+
   // 4. Review the pending approval in the browser and approve it.
   await openApprovalReview(page, title);
   await expect(
@@ -117,6 +152,15 @@ test("complete incident to investigation to approval journey", async ({
   await expect(page.getByTestId("workflow-status-badge").first()).toContainText(
     "completed",
   );
+
+  // The persisted execution events survive the browser reload.
+  await page.getByRole("button", { name: /Execution timeline/ }).click();
+  await expect(page.getByTestId("execution-timeline")).toBeVisible();
+  await expect(
+    page
+      .getByTestId("timeline-event-workflow_finished")
+      .getByText(/Investigation workflow completed after human review/),
+  ).toBeVisible();
 
   // 8. The approval queue now shows the recorded decision.
   await page.goto("/approvals");

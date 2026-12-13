@@ -18,6 +18,7 @@ export type InvestigationStartResponse = components["schemas"]["InvestigationSta
 export type InvestigationApprovalRequest = components["schemas"]["InvestigationApprovalRequest"];
 export type InvestigationApprovalResponse = components["schemas"]["InvestigationApprovalResponse"];
 
+export type InvestigationExecutionEvent = components["schemas"]["InvestigationExecutionEvent"];
 export type Evidence = components["schemas"]["Evidence"];
 export type Approval = components["schemas"]["Approval"];
 export type ApprovalQueueItem = components["schemas"]["ApprovalQueueItem"];

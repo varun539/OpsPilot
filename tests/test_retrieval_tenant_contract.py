@@ -673,3 +673,19 @@ def test_sanitized_tenant_errors_are_unchanged() -> None:
     assert TENANT_B not in json.dumps(mismatch.as_metadata())
 
     assert PRODUCTION_ISOLATION_GATE.closed
+
+
+# 24. Regression: injected engines must still expose the store to the
+# readiness gate. The production runtime constructs the hybrid engine from
+# prebuilt semantic/BM25 engines without a separate ``store`` argument; before
+# this fix every tenant looked like it had an empty corpus, so retrieval
+# returned [] even with an open gate.
+def test_hybrid_derives_store_from_injected_engines() -> None:
+    from backend.app.retrieval.hybrid_search import HybridSearchEngine
+
+    store = SimpleNamespace()
+    semantic = SimpleNamespace(store=store)
+    bm25 = SimpleNamespace(store=store)
+    hybrid = HybridSearchEngine(semantic_engine=semantic, bm25_engine=bm25)
+    assert hybrid.store is store
+    assert hybrid.readiness_gate.store is store
