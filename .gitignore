@@ -90,3 +90,7 @@ evaluation-results/
 /phase26_*.log
 /pytest_full.log
 /test_migration*.py
+
+# Local recovery and generated rehearsal artifacts
+*.bundle
+frontend/.next-rehearsal/
