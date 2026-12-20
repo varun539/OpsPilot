@@ -6,7 +6,17 @@ import json
 import re
 from typing import Any
 
-from .exceptions import LLMIncompleteOutputError, LLMResponseError
+from pydantic import ValidationError
+
+from .exceptions import (
+    DIAG_EMPTY_OUTPUT,
+    DIAG_INVALID_JSON,
+    DIAG_PYDANTIC_VALIDATION,
+    LLMDiagnostic,
+    LLMIncompleteOutputError,
+    LLMResponseError,
+    sanitize_validation_errors,
+)
 
 _FENCE = re.compile(r"```(?:json)?\s*(.*?)```", re.IGNORECASE | re.DOTALL)
 
@@ -44,7 +54,10 @@ def parse_structured_output(
     exception remains chained for server-side diagnosis.
     """
     if not isinstance(text, str) or not text.strip():
-        raise LLMIncompleteOutputError(f"{provider_label} returned no output")
+        raise LLMIncompleteOutputError(
+            f"{provider_label} returned no output",
+            diagnostic=LLMDiagnostic(DIAG_EMPTY_OUTPUT),
+        )
 
     candidate = text.strip()
     fenced = _FENCE.search(candidate)
@@ -53,17 +66,38 @@ def parse_structured_output(
     start = candidate.find("{")
     end = candidate.rfind("}")
     if start == -1 or end < start:
-        raise LLMResponseError(f"{provider_label} output was not a JSON object")
+        raise LLMResponseError(
+            f"{provider_label} output was not a JSON object",
+            diagnostic=LLMDiagnostic(DIAG_INVALID_JSON),
+        )
     candidate = candidate[start : end + 1]
     try:
         payload = json.loads(candidate)
     except (TypeError, ValueError) as exc:
-        raise LLMResponseError(f"{provider_label} output was not valid JSON") from exc
+        raise LLMResponseError(
+            f"{provider_label} output was not valid JSON",
+            diagnostic=LLMDiagnostic(DIAG_INVALID_JSON),
+        ) from exc
     if not isinstance(payload, dict):
-        raise LLMResponseError(f"{provider_label} output was not a JSON object")
+        raise LLMResponseError(
+            f"{provider_label} output was not a JSON object",
+            diagnostic=LLMDiagnostic(DIAG_INVALID_JSON),
+        )
     try:
         return output_schema.model_validate(payload)
+    except ValidationError as exc:
+        # Pydantic validation failures are recorded with safe, bounded
+        # ``{"path", "type"}`` entries. The exception message, input values and
+        # error context are never stored in the diagnostic.
+        raise LLMResponseError(
+            f"{provider_label} output failed schema validation",
+            diagnostic=LLMDiagnostic(
+                DIAG_PYDANTIC_VALIDATION,
+                validation_errors=sanitize_validation_errors(exc.errors()),
+            ),
+        ) from exc
     except Exception as exc:
         raise LLMResponseError(
-            f"{provider_label} output failed schema validation"
+            f"{provider_label} output failed schema validation",
+            diagnostic=LLMDiagnostic(DIAG_PYDANTIC_VALIDATION),
         ) from exc

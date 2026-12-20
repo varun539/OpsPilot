@@ -1,4 +1,4 @@
-import { render, screen, within } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -340,9 +340,9 @@ describe("ShowcasePage", () => {
     render(<ShowcasePage />);
     await screen.findAllByText("API incident alpha");
 
-    await user.type(
+    fireEvent.change(
       screen.getByLabelText("Search fictional incidents"),
-      "no-such-fictional-incident",
+      { target: { value: "no-such-fictional-incident" } },
     );
 
     expect(screen.getByText("No incidents match these filters")).toBeInTheDocument();

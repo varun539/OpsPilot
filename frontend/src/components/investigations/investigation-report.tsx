@@ -5,7 +5,12 @@ import { Card, CardBody, CardHeader } from "@/components/ui/card";
 import { EmptyState } from "@/components/ui/feedback";
 import { JsonViewer } from "@/components/ui/json-viewer";
 import type { InvestigationReport } from "@/lib/api/types";
-import { titleCase } from "@/lib/format";
+import {
+  formatComponents,
+  formatIncidentCategory,
+  normalizeSeverity,
+  titleCase,
+} from "@/lib/format";
 
 function asReport(value: Record<string, unknown> | null): InvestigationReport | null {
   if (!value) return null;
@@ -103,6 +108,8 @@ export function InvestigationReportView({
 }) {
   const parsed = asReport(report);
   const generationState = reportGenerationState(report);
+  const showInsufficientNotice =
+    generationState === "insufficient_evidence" || parsed?.evidence_status === "insufficient";
 
   if (generationState === "failed") {
     const errors = parsed?.validation_errors ?? parsed?.errors ?? [];
@@ -177,7 +184,7 @@ export function InvestigationReportView({
 
   return (
     <div className="space-y-4">
-      {generationState === "insufficient_evidence" ? (
+      {showInsufficientNotice ? (
         <p
           role="note"
           className="flex items-start gap-2 rounded border border-[#54411b] bg-[#251f10] px-3 py-2 text-xs text-[#fcd34d]"
@@ -211,15 +218,13 @@ export function InvestigationReportView({
             {parsed?.summary ?? summary}
           </p>
           <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-muted">
-            {parsed?.incident_category ? <span>Category: {parsed.incident_category}</span> : null}
+            <span>Category: {formatIncidentCategory(parsed?.incident_category)}</span>
             {severity ? (
               <span className="inline-flex items-center gap-1">
-                Incident severity: <SeverityBadge severity={severity} />
+                Incident severity: <SeverityBadge severity={normalizeSeverity(severity) ?? severity} />
               </span>
             ) : null}
-            {parsed?.affected_components?.length ? (
-              <span>Affected: {parsed.affected_components.join(", ")}</span>
-            ) : null}
+            <span>Affected: {formatComponents(parsed?.affected_components)}</span>
           </div>
         </CardBody>
       </Card>
@@ -307,7 +312,7 @@ export function InvestigationReportView({
                     </p>
                     <p className="mt-0.5 text-[11px] text-muted">{action.rationale}</p>
                     <div className="mt-1 flex flex-wrap items-center gap-2 text-[10px] uppercase tracking-wide text-muted">
-                      {action.risk_level ? <span>Risk: {action.risk_level}</span> : null}
+                      {action.risk_level ? <span>Risk: {titleCase(action.risk_level)}</span> : null}
                       {action.requires_human_review ? <span>Human review required</span> : null}
                     </div>
                   </li>

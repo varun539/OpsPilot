@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from .models import RetrievedEvidence
@@ -18,6 +18,7 @@ class EvidenceContext:
     truncated: bool = False
     max_chunks: int = 0
     max_context_chars: int = 0
+    allowed_chunk_ids: list[str] = field(default_factory=list)
 
 
 class ContextBuilder:
@@ -72,6 +73,7 @@ class ContextBuilder:
             truncated=truncated,
             max_chunks=self.max_chunks,
             max_context_chars=self.max_context_chars,
+            allowed_chunk_ids=[item.chunk_id for item in items],
         )
 
     @staticmethod

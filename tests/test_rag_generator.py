@@ -8,6 +8,7 @@ from backend.app.auth.models import TenantContext
 from backend.app.llm.base import LLMResult
 from backend.app.rag.generator import RAGService
 from backend.app.rag.models import InvestigationReport
+from backend.app.rag.prompts import SYSTEM_PROMPT, build_user_prompt
 
 TENANT = TenantContext("test-tenant-01", "test-operator")
 
@@ -148,3 +149,80 @@ def test_invalid_question():
     service = RAGService(retrieval_engine=FakeRetrieval([]), llm_provider=FakeProvider())
     with pytest.raises(ValueError):
         service.investigate("   ", tenant=TENANT)
+
+
+def test_system_prompt_mandates_supporting_chunk_ids():
+    assert "supporting_chunk_ids" in SYSTEM_PROMPT
+    assert "MUST contain a non-empty" in SYSTEM_PROMPT
+    assert "Never omit this field" in SYSTEM_PROMPT
+    assert "exact ``chunk_id``" in SYSTEM_PROMPT
+    assert "do not invent" in SYSTEM_PROMPT.lower() or "Do not invent" in SYSTEM_PROMPT
+    assert "evidence_status" in SYSTEM_PROMPT
+
+
+def test_build_user_prompt_includes_allowed_chunk_ids():
+    prompt = build_user_prompt(
+        "question",
+        "[EVIDENCE 1]\nchunk_id: c1\n",
+        allowed_chunk_ids=["c1", "c2"],
+    )
+    assert "Allowed evidence chunk IDs" in prompt
+    assert "c1" in prompt
+    assert "c2" in prompt
+
+
+def test_build_user_prompt_omits_allowed_ids_when_none():
+    prompt = build_user_prompt("question", "[EVIDENCE 1]\nchunk_id: c1\n")
+    assert "Allowed evidence chunk IDs" not in prompt
+
+
+def test_generator_supplies_allowed_chunk_ids_in_prompt():
+    class CapturingProvider:
+        def __init__(self):
+            self.model = "fake"
+            self.captured_prompt = None
+
+        def generate_structured(self, **kwargs):
+            self.captured_prompt = kwargs.get("user_input", "")
+            return LLMResult(
+                output=_report_dict(),
+                model=self.model,
+                usage={"total_tokens": 10},
+            )
+
+    retrieval = FakeRetrieval(_evidence())
+    provider = CapturingProvider()
+    service = RAGService(retrieval_engine=retrieval, llm_provider=provider)
+    response = service.investigate("pool exhausted", top_k=3, tenant=TENANT)
+    assert response.generation_status == "success"
+    assert provider.captured_prompt is not None
+    assert "Allowed evidence chunk IDs" in provider.captured_prompt
+    assert "c1" in provider.captured_prompt
+
+
+def _report_dict():
+    return {
+        "summary": "Likely pool exhaustion.",
+        "incident_category": "database",
+        "affected_components": ["db"],
+        "evidence_status": "sufficient",
+        "root_cause_hypotheses": [
+            {
+                "title": "Pool exhaustion",
+                "explanation": "Connections not released.",
+                "supporting_chunk_ids": ["c1"],
+                "evidence_strength": "medium",
+            }
+        ],
+        "recommended_actions": [
+            {
+                "description": "Inspect pool",
+                "rationale": "Evidence supports inspection.",
+                "supporting_chunk_ids": ["c1"],
+                "risk_level": "low",
+                "requires_human_review": True,
+            }
+        ],
+        "missing_information": [],
+        "limitations": [],
+    }

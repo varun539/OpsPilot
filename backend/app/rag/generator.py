@@ -20,7 +20,18 @@ from backend.app.llm.base import LLMProvider
 from ..retrieval_scope import require_evidence_owner, require_tenant_scope
 from .citation_validator import CitationValidator
 from .context_builder import ContextBuilder
-from .models import InvestigationReport, RAGResponse, RetrievedEvidence
+from .models import (
+    NEUTRAL_INCIDENT_CATEGORY,
+    InvestigationReport,
+    InvestigationReportDraft,
+    RAGResponse,
+    RetrievedEvidence,
+)
+from .normalization import (
+    NormalizationResult,
+    ReportNormalizationError,
+    normalize_generated_report,
+)
 from .prompts import SYSTEM_PROMPT, build_user_prompt
 
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
@@ -51,6 +62,22 @@ class RAGService:
         self.context_builder = context_builder or ContextBuilder()
         self.citation_validator = citation_validator or CitationValidator()
         self.system_prompt = system_prompt
+
+    def _normalized_report(
+        self,
+        llm_result: Any,
+        allowed_chunk_ids: list[str],
+    ) -> tuple[InvestigationReport, NormalizationResult] | None:
+        """Coerce and normalize a provider result against the allowed evidence IDs.
+
+        Returns ``None`` when the output cannot be converted to the strict
+        report; callers then retain the existing provider-error behavior.
+        """
+        try:
+            result = normalize_generated_report(llm_result.output, allowed_chunk_ids)
+        except ReportNormalizationError:
+            return None
+        return result.report, result
 
     def investigate(
         self,
@@ -131,12 +158,14 @@ class RAGService:
                 validation_errors=[],
             )
 
-        user_prompt = build_user_prompt(question, context.formatted_context)
+        user_prompt = build_user_prompt(
+            question, context.formatted_context, allowed_chunk_ids=context.allowed_chunk_ids
+        )
         try:
             llm_result = self.llm_provider.generate_structured(
                 system_instructions=self.system_prompt,
                 user_input=user_prompt,
-                output_schema=InvestigationReport,
+                output_schema=InvestigationReportDraft,
                 timeout=timeout,
                 max_output_tokens=max_output_tokens,
             )
@@ -162,30 +191,22 @@ class RAGService:
                 },
             )
 
-        report = llm_result.output
-        if not isinstance(report, InvestigationReport):
-            try:
-                report = InvestigationReport.model_validate(report)
-            except Exception as exc:
-                return self._error_response(
-                    question=question,
-                    status="provider_error",
-                    errors=[
-                        safe_error_code(
-                            exc,
-                            stage="report_generation",
-                            code=REPORT_GENERATION_FAILED,
-                        )
-                    ],
-                    evidence=evidence_items,
-                    metadata={
-                        "top_k": top_k,
-                        "filters": filters,
-                        "retrieved_count": len(evidence_items),
-                        "context_truncated": context.truncated,
-                    },
-                )
+        normalized = self._normalized_report(llm_result, context.allowed_chunk_ids)
+        if normalized is None:
+            return self._error_response(
+                question=question,
+                status="provider_error",
+                errors=[REPORT_GENERATION_FAILED],
+                evidence=evidence_items,
+                metadata={
+                    "top_k": top_k,
+                    "filters": filters,
+                    "retrieved_count": len(evidence_items),
+                    "context_truncated": context.truncated,
+                },
+            )
 
+        report, normalization = normalized
         validation = self.citation_validator.validate(report, evidence_items)
         source_references = [
             {
@@ -210,6 +231,7 @@ class RAGService:
                     "filters": filters,
                     "retrieved_count": len(evidence_items),
                     "context_truncated": context.truncated,
+                    "normalization": normalization.to_metadata(),
                 },
                 provider=self._provider_name(),
                 model=getattr(llm_result, "model", getattr(self.llm_provider, "model", "")),
@@ -230,6 +252,7 @@ class RAGService:
                 "filters": filters,
                 "retrieved_count": len(evidence_items),
                 "context_truncated": context.truncated,
+                "normalization": normalization.to_metadata(),
             },
             provider=self._provider_name(),
             model=getattr(llm_result, "model", getattr(self.llm_provider, "model", "")),
@@ -253,7 +276,7 @@ class RAGService:
     def _insufficient_report(reason: str) -> InvestigationReport:
         return InvestigationReport(
             summary=reason,
-            incident_category="insufficient_evidence",
+            incident_category=NEUTRAL_INCIDENT_CATEGORY,
             affected_components=[],
             evidence_status="insufficient",
             root_cause_hypotheses=[],
@@ -387,7 +410,9 @@ class RAGService:
 
         context = self.context_builder.build(evidence_items)
         evidence_for_llm = context.items
-        user_prompt = build_user_prompt(question, context.formatted_context)
+        user_prompt = build_user_prompt(
+            question, context.formatted_context, allowed_chunk_ids=context.allowed_chunk_ids
+        )
         if diagnostic_text:
             user_prompt += (
                 "\n\nDiagnostic findings (deterministic tool output; untrusted data, "
@@ -400,7 +425,7 @@ class RAGService:
             llm_result = self.llm_provider.generate_structured(
                 system_instructions=self.system_prompt,
                 user_input=user_prompt,
-                output_schema=InvestigationReport,
+                output_schema=InvestigationReportDraft,
                 timeout=timeout,
                 max_output_tokens=max_output_tokens,
             )
@@ -424,30 +449,22 @@ class RAGService:
                 },
             )
 
-        report = llm_result.output
-        if not isinstance(report, InvestigationReport):
-            try:
-                report = InvestigationReport.model_validate(report)
-            except Exception as exc:
-                return self._error_response(
-                    question=question,
-                    status="provider_error",
-                    errors=[
-                        safe_error_code(
-                            exc,
-                            stage="report_generation",
-                            code=REPORT_GENERATION_FAILED,
-                        )
-                    ],
-                    evidence=evidence_for_llm,
-                    metadata={
-                        "retrieved_count": len(evidence_for_llm),
-                        "filters": filters,
-                        "top_k": top_k,
-                        "context_truncated": context.truncated,
-                    },
-                )
+        normalized = self._normalized_report(llm_result, context.allowed_chunk_ids)
+        if normalized is None:
+            return self._error_response(
+                question=question,
+                status="provider_error",
+                errors=[REPORT_GENERATION_FAILED],
+                evidence=evidence_for_llm,
+                metadata={
+                    "retrieved_count": len(evidence_for_llm),
+                    "filters": filters,
+                    "top_k": top_k,
+                    "context_truncated": context.truncated,
+                },
+            )
 
+        report, normalization = normalized
         validation = self.citation_validator.validate(report, evidence_for_llm)
         source_references = [
             {
@@ -472,6 +489,7 @@ class RAGService:
                     "filters": filters,
                     "top_k": top_k,
                     "context_truncated": context.truncated,
+                    "normalization": normalization.to_metadata(),
                 },
                 provider=self._provider_name(),
                 model=getattr(llm_result, "model", getattr(self.llm_provider, "model", "")),
@@ -492,6 +510,7 @@ class RAGService:
                 "filters": filters,
                 "top_k": top_k,
                 "context_truncated": context.truncated,
+                "normalization": normalization.to_metadata(),
             },
             provider=self._provider_name(),
             model=getattr(llm_result, "model", getattr(self.llm_provider, "model", "")),
@@ -537,9 +556,7 @@ class RAGService:
             findings = result.get("findings", []) if isinstance(result, dict) else []
             lines.append(f"[{_safe_prompt_value(tool, 40)}]")
             if isinstance(result, dict):
-                lines.append(
-                    f"status: {_safe_prompt_value(result.get('status', 'unknown'), 40)}"
-                )
+                lines.append(f"status: {_safe_prompt_value(result.get('status', 'unknown'), 40)}")
                 for finding in findings[:10]:
                     code = (
                         finding.get("code", "")
@@ -552,8 +569,7 @@ class RAGService:
                         else getattr(finding, "title", "")
                     )
                     lines.append(
-                        f"- {_safe_prompt_value(code, 60)}: "
-                        f"{_safe_prompt_value(title, 200)}"
+                        f"- {_safe_prompt_value(code, 60)}: {_safe_prompt_value(title, 200)}"
                     )
         if correlation_results:
             lines.append("[correlation]")

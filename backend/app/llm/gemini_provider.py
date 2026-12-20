@@ -16,8 +16,15 @@ import httpx
 from .base import LLMResult, LLMUsage
 from .config import LLMConfig, bounded_max_output_tokens, bounded_timeout
 from .exceptions import (
+    DIAG_HTTP_RESPONSE,
+    DIAG_MISSING_CANDIDATE,
+    DIAG_NON_JSON,
+    DIAG_OUTPUT_TRUNCATION,
+    DIAG_REFUSAL,
+    DIAG_TRANSPORT_ERROR,
     LLMAuthenticationError,
     LLMConfigurationError,
+    LLMDiagnostic,
     LLMIncompleteOutputError,
     LLMRateLimitError,
     LLMRefusalError,
@@ -59,13 +66,9 @@ class GeminiProvider:
 
     def _ensure_client(self) -> httpx.Client:
         if not self.config.api_key:
-            raise LLMConfigurationError(
-                f"{self.config.api_key_hint} is not configured"
-            )
+            raise LLMConfigurationError(f"{self.config.api_key_hint} is not configured")
         if not self.config.model:
-            raise LLMConfigurationError(
-                "OPSPILOT_LLM_MODEL is required for the Gemini provider"
-            )
+            raise LLMConfigurationError("OPSPILOT_LLM_MODEL is required for the Gemini provider")
         if self._client is None:
             self._client = httpx.Client(
                 timeout=self.config.timeout,
@@ -88,13 +91,8 @@ class GeminiProvider:
     ) -> LLMResult:
         client = self._ensure_client()
         request_timeout = bounded_timeout(self.config, timeout)
-        request_max_tokens = bounded_max_output_tokens(
-            self.config, max_output_tokens
-        )
-        url = (
-            f"{GEMINI_BASE_URL}/models/"
-            f"{quote(self.config.model, safe='')}:generateContent"
-        )
+        request_max_tokens = bounded_max_output_tokens(self.config, max_output_tokens)
+        url = f"{GEMINI_BASE_URL}/models/{quote(self.config.model, safe='')}:generateContent"
         payload = {
             "systemInstruction": {
                 "parts": [{"text": schema_prompt(system_instructions, output_schema)}]
@@ -115,49 +113,82 @@ class GeminiProvider:
                 timeout=request_timeout,
             )
         except httpx.TimeoutException as exc:
-            raise LLMTimeoutError("Gemini request timed out") from exc
+            raise LLMTimeoutError(
+                "Gemini request timed out",
+                diagnostic=LLMDiagnostic(DIAG_TRANSPORT_ERROR),
+            ) from exc
         except httpx.RequestError as exc:
-            raise LLMResponseError("Gemini request failed") from exc
+            raise LLMResponseError(
+                "Gemini request failed",
+                diagnostic=LLMDiagnostic(DIAG_TRANSPORT_ERROR),
+            ) from exc
 
         # Never include response text, request URLs or headers in client-visible
         # errors: the API key travels in a header and provider bodies can echo
         # request content.
         if response.status_code in (401, 403):
-            raise LLMAuthenticationError("Gemini authentication failed")
+            raise LLMAuthenticationError(
+                "Gemini authentication failed",
+                diagnostic=LLMDiagnostic(DIAG_HTTP_RESPONSE, http_status=response.status_code),
+            )
         if response.status_code == 429:
             raise LLMRateLimitError(
-                "Gemini free-tier rate limit or quota exceeded; retry later"
+                "Gemini free-tier rate limit or quota exceeded; retry later",
+                diagnostic=LLMDiagnostic(DIAG_HTTP_RESPONSE, http_status=response.status_code),
             )
         if response.status_code in (408, 504):
-            raise LLMTimeoutError("Gemini request timed out")
+            raise LLMTimeoutError(
+                "Gemini request timed out",
+                diagnostic=LLMDiagnostic(DIAG_HTTP_RESPONSE, http_status=response.status_code),
+            )
         if response.status_code >= 400:
             raise LLMResponseError(
-                f"Gemini API request failed (status {response.status_code})"
+                f"Gemini API request failed (status {response.status_code})",
+                diagnostic=LLMDiagnostic(DIAG_HTTP_RESPONSE, http_status=response.status_code),
             )
 
         try:
             data = response.json()
         except ValueError as exc:
-            raise LLMResponseError("Gemini returned a non-JSON response") from exc
+            raise LLMResponseError(
+                "Gemini returned a non-JSON response",
+                diagnostic=LLMDiagnostic(DIAG_NON_JSON, http_status=response.status_code),
+            ) from exc
         if not isinstance(data, dict):
-            raise LLMResponseError("Gemini returned an unexpected response")
+            raise LLMResponseError(
+                "Gemini returned an unexpected response",
+                diagnostic=LLMDiagnostic(DIAG_NON_JSON, http_status=response.status_code),
+            )
 
         feedback = data.get("promptFeedback") or {}
         if isinstance(feedback, dict) and feedback.get("blockReason"):
-            raise LLMRefusalError("Gemini blocked the request")
+            raise LLMRefusalError(
+                "Gemini blocked the request",
+                diagnostic=LLMDiagnostic(DIAG_REFUSAL),
+            )
 
         candidates = data.get("candidates") or []
         if not candidates or not isinstance(candidates[0], dict):
-            raise LLMIncompleteOutputError("Gemini returned no candidate output")
+            raise LLMIncompleteOutputError(
+                "Gemini returned no candidate output",
+                diagnostic=LLMDiagnostic(DIAG_MISSING_CANDIDATE),
+            )
         candidate = candidates[0]
         finish_reason = str(candidate.get("finishReason") or "")
         if finish_reason in _SAFETY_FINISH_REASONS:
-            raise LLMRefusalError("Gemini declined to produce a report")
+            raise LLMRefusalError(
+                "Gemini declined to produce a report",
+                diagnostic=LLMDiagnostic(DIAG_REFUSAL, finish_reason=finish_reason),
+            )
         if finish_reason == "MAX_TOKENS":
-            raise LLMIncompleteOutputError("Gemini output was truncated at the token limit")
+            raise LLMIncompleteOutputError(
+                "Gemini output was truncated at the token limit",
+                diagnostic=LLMDiagnostic(DIAG_OUTPUT_TRUNCATION, finish_reason="MAX_TOKENS"),
+            )
         if finish_reason and finish_reason != "STOP":
             raise LLMIncompleteOutputError(
-                f"Gemini returned finish reason {finish_reason!r}"
+                f"Gemini returned finish reason {finish_reason!r}",
+                diagnostic=LLMDiagnostic(DIAG_OUTPUT_TRUNCATION, finish_reason=finish_reason),
             )
 
         parts = (candidate.get("content") or {}).get("parts") or []

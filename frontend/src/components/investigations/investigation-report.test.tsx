@@ -160,4 +160,88 @@ describe("InvestigationReportView", () => {
     expect(screen.getByText("Checkout latency runbook")).toBeInTheDocument();
     expect(screen.getByText(/kb-e2e-1/)).toBeInTheDocument();
   });
+
+  it("renders the neutral category for an insufficient report with optional metadata missing", () => {
+    render(
+      <InvestigationReportView
+        report={{
+          summary: "No evidence was available to support a root cause.",
+          incident_category: "API Availability / HTTP 503",
+          evidence_status: "insufficient",
+          generation_status: "success",
+        }}
+        summary={null}
+        suspectedRootCause={null}
+      />,
+    );
+
+    expect(screen.getByText(/Insufficient evidence:/)).toBeInTheDocument();
+    expect(screen.getByText(/Category: API Availability \/ HTTP 503/)).toBeInTheDocument();
+    expect(screen.getByText("Affected: —")).toBeInTheDocument();
+    expect(screen.queryByText("insufficient_evidence")).not.toBeInTheDocument();
+  });
+
+  it("retains and formats a specific category with supporting metadata", () => {
+    render(
+      <InvestigationReportView
+        report={{
+          summary: "Connection pool exhaustion.",
+          incident_category: "database_pool",
+          evidence_status: "sufficient",
+          affected_components: ["database", "redis"],
+          root_cause_hypotheses: [
+            {
+              title: "Pool exhaustion",
+              explanation: "Connections are not released promptly.",
+              supporting_chunk_ids: ["chunk-1"],
+              evidence_strength: "medium",
+            },
+          ],
+          recommended_actions: [
+            {
+              description: "Increase pool size",
+              rationale: "Reduces queueing.",
+              risk_level: "high",
+              requires_human_review: true,
+            },
+          ],
+        }}
+        summary={null}
+        suspectedRootCause={null}
+        severity="HIGH"
+      />,
+    );
+
+    expect(screen.getByText(/Category: Database Pool/)).toBeInTheDocument();
+    expect(screen.getByText(/Affected: database, redis/)).toBeInTheDocument();
+    expect(screen.getByText(/Evidence strength: Medium/)).toBeInTheDocument();
+    expect(screen.getByText(/Risk: High/)).toBeInTheDocument();
+    expect(screen.getByText(/Human review required/)).toBeInTheDocument();
+    expect(screen.getByTestId("severity-badge")).toHaveTextContent("high");
+  });
+
+  it("renders missing optional report metadata safely", () => {
+    render(
+      <InvestigationReportView
+        report={{
+          summary: "Partial report.",
+          evidence_status: "sufficient",
+          root_cause_hypotheses: [
+            { title: "Unknown cause", explanation: "No supporting metadata." },
+          ],
+          recommended_actions: [
+            { description: "Review manually", rationale: "Needs operator context." },
+          ],
+        }}
+        summary={null}
+        suspectedRootCause={null}
+      />,
+    );
+
+    expect(screen.getByText("Category: —")).toBeInTheDocument();
+    expect(screen.getByText("Affected: —")).toBeInTheDocument();
+    expect(screen.queryByText(/Evidence strength:/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/^Risk:/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Human review required/)).not.toBeInTheDocument();
+  });
 });

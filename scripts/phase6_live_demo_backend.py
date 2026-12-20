@@ -55,10 +55,8 @@ output) and appended to ``<workspace>/provider-calls.json``.
 
 from __future__ import annotations
 
-import json
 import os
 import sys
-import time
 from pathlib import Path
 from typing import Any
 
@@ -82,6 +80,7 @@ from backend.app.embeddings import (  # noqa: E402
 from backend.app.incidents.database import ApplicationDatabase  # noqa: E402
 from backend.app.indexing import index_knowledge_base  # noqa: E402
 from backend.app.llm.config import LLMConfig  # noqa: E402
+from backend.app.llm.counting_provider import CountingProvider  # noqa: E402
 from backend.app.llm.factory import create_llm_provider  # noqa: E402
 from backend.app.main import create_app  # noqa: E402
 from backend.app.rag import RAGService  # noqa: E402
@@ -107,52 +106,6 @@ APP_DB = WORKSPACE / "phase6_app.sqlite"
 CHECKPOINT_DB = WORKSPACE / "checkpoints.sqlite"
 CHROMA_DIR = WORKSPACE / "chroma"
 CALLS_FILE = WORKSPACE / "provider-calls.json"
-
-
-class CountingProvider:
-    """Transparent wrapper recording real call metrics; never retries."""
-
-    def __init__(self, inner: Any) -> None:
-        self._inner = inner
-        self.calls: list[dict[str, Any]] = []
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._inner, name)
-
-    @property
-    def provider_name(self) -> str:
-        return str(getattr(self._inner, "provider_name", type(self._inner).__name__))
-
-    @property
-    def model(self) -> str:
-        return str(getattr(self._inner, "model", ""))
-
-    def generate_structured(self, **kwargs: Any) -> Any:
-        started = time.perf_counter()
-        record: dict[str, Any] = {"ok": False, "schema": ""}
-        result = None
-        try:
-            result = self._inner.generate_structured(**kwargs)
-            record["ok"] = True
-            return result
-        finally:
-            record["latency_ms"] = round((time.perf_counter() - started) * 1000, 1)
-            record["schema"] = getattr(kwargs.get("output_schema"), "__name__", "")
-            record["model"] = getattr(result, "model", "") if result is not None else ""
-            usage = getattr(result, "usage", None) if result is not None else None
-            if usage is not None:
-                record["usage"] = {
-                    "prompt_tokens": getattr(usage, "prompt_tokens", None),
-                    "completion_tokens": getattr(usage, "completion_tokens", None),
-                    "total_tokens": getattr(usage, "total_tokens", None),
-                }
-            else:
-                record["usage"] = None
-            self.calls.append(record)
-            try:
-                CALLS_FILE.write_text(json.dumps(self.calls, indent=2), encoding="utf-8")
-            except OSError:
-                pass
 
 
 def _build() -> Any:
@@ -222,7 +175,7 @@ def _build() -> Any:
         settings_service=settings,
     )
 
-    provider = CountingProvider(create_llm_provider(config))
+    provider = CountingProvider(create_llm_provider(config), calls_file=CALLS_FILE)
     runtime = AIRuntime(
         mode="live",
         provider=provider,

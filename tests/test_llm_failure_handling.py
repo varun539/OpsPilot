@@ -234,7 +234,7 @@ def test_rag_service_provider_error_is_not_valid(make) -> None:
     service, orchestration = make(ScriptedProvider(), retrieval=FakeRetrieval(), rag_service=rag)
     _, started = _start(service, orchestration)
 
-    assert failing.calls == ["InvestigationReport"]
+    assert failing.calls == ["InvestigationReportDraft"]
     assert started.workflow_status == "awaiting_approval"
     assert started.report_valid is False
     assert started.report_status == "provider_error"
@@ -439,6 +439,57 @@ def test_successful_generation_reaches_review_and_persists(make) -> None:
     ]
 
 
+# 12b. A recovered report still requires and receives human review.
+def test_missing_hypothesis_ids_are_recovered_before_human_review(make) -> None:
+    provider = ScriptedProvider(
+        report={
+            "summary": "Connection pool exhaustion caused the 500s.",
+            "incident_category": "database",
+            "affected_components": ["api"],
+            "evidence_status": "sufficient",
+            "root_cause_hypotheses": [
+                {
+                    "title": "Pool exhaustion",
+                    "explanation": "Connections were not released.",
+                    # supporting_chunk_ids is intentionally missing.
+                    "evidence_strength": "medium",
+                }
+            ],
+            "recommended_actions": [
+                {
+                    "description": "Inspect pool sizing",
+                    "rationale": "Evidence supports inspection.",
+                    "supporting_chunk_ids": [EVIDENCE_CHUNK_ID],
+                    "risk_level": "low",
+                    "requires_human_review": True,
+                }
+            ],
+        }
+    )
+    service, orchestration = make(provider, retrieval=FakeRetrieval())
+    _, started = _start(service, orchestration)
+
+    assert started.report_valid is True
+    assert started.report_status == "success"
+    assert started.workflow_status == "awaiting_approval"
+
+    investigation = service.get_investigation(started.investigation_id, tenant=TENANT)
+    normalization = investigation.report["retrieval_metadata"]["normalization"]
+    assert normalization["discarded_hypotheses"] == 1
+    assert normalization["all_discarded"] is True
+    assert any(
+        "did not provide verifiable evidence references" in limitation
+        for limitation in investigation.report["limitations"]
+    )
+
+    # Human approval is still mandatory and still completes the investigation.
+    response = orchestration.approve_investigation(
+        started.investigation_id, "approved", reason="verified", tenant=TENANT
+    )
+    assert response.workflow_status == "completed"
+    assert response.report_valid is True
+
+
 # 13. A successful planner call leaves no degradation marker.
 def test_successful_planner_clears_planner_error(make) -> None:
     provider = ScriptedProvider(
@@ -477,3 +528,26 @@ def test_incomplete_output_is_provider_error(make) -> None:
 
     assert started.report_valid is False
     assert started.report_status == "provider_error"
+
+
+# 16. A failed RAG response returned without raising still records a non-null
+#     safe failure code on the persisted report_generated event.
+def test_report_generated_event_records_safe_error_code(make) -> None:
+    failing = ScriptedProvider(
+        report_error=LLMResponseError("Gemini API request failed (status 503)")
+    )
+    rag = RAGService(retrieval_engine=FakeRetrieval(), llm_provider=failing)
+    service, orchestration = make(ScriptedProvider(), retrieval=FakeRetrieval(), rag_service=rag)
+    _, started = _start(service, orchestration)
+
+    assert started.workflow_status == "awaiting_approval"
+    assert started.report_status == "provider_error"
+
+    events = service.list_execution_events(started.investigation_id, tenant=TENANT)
+    report_events = [e for e in events if e.event_type == "report_generated"]
+    assert report_events, "expected a report_generated execution event"
+    error_code = report_events[0].metadata.get("error_code")
+    assert error_code is not None, "error_code must not be null on a failed report"
+    assert error_code == "REPORT_GENERATION_FAILED"
+    assert "Gemini API request failed" not in str(error_code)
+    assert "503" not in str(error_code)

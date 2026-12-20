@@ -62,6 +62,18 @@ def test_empty_retrieval():
     ctx = builder.build([])
     assert ctx.items == []
     assert ctx.formatted_context == ""
+    assert ctx.allowed_chunk_ids == []
+
+
+def test_allowed_chunk_ids_populated():
+    builder = ContextBuilder()
+    ctx = builder.build(
+        [
+            _result("c1", "text one"),
+            _result("c2", "text two"),
+        ]
+    )
+    assert ctx.allowed_chunk_ids == ["c1", "c2"]
 
 
 def test_untrusted_text_preserved():

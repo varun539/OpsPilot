@@ -47,6 +47,12 @@ class RetrievedEvidence(BaseModel):
     final_rank: int | None = None
 
 
+#: Neutral category used when evidence is insufficient and no root-cause
+#: hypothesis is retained. It describes the observed symptom without asserting
+#: a cause.
+NEUTRAL_INCIDENT_CATEGORY = "API Availability / HTTP 503"
+
+
 class EvidenceReference(BaseModel):
     """A structured reference to an evidence chunk."""
 
@@ -63,10 +69,21 @@ class RootCauseHypothesis(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    title: str = Field(min_length=1)
-    explanation: str = Field(min_length=1)
-    supporting_chunk_ids: list[str] = Field(min_length=1)
-    evidence_strength: EvidenceStrength
+    title: str = Field(min_length=1, description="Short title of the hypothesis.")
+    explanation: str = Field(
+        min_length=1, description="Explanation of why this hypothesis is plausible."
+    )
+    supporting_chunk_ids: list[str] = Field(
+        min_length=1,
+        description=(
+            "Non-empty list of exact chunk_id values copied from the supplied "
+            "evidence that support this hypothesis. Every ID must exist in the "
+            "retrieved evidence; do not invent, abbreviate, or substitute IDs."
+        ),
+    )
+    evidence_strength: EvidenceStrength = Field(
+        description="Strength of the supporting evidence: low, medium, or high."
+    )
 
 
 class RecommendedAction(BaseModel):
@@ -74,10 +91,16 @@ class RecommendedAction(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    description: str = Field(min_length=1)
-    rationale: str = Field(min_length=1)
-    supporting_chunk_ids: list[str] = Field(default_factory=list)
-    risk_level: RiskLevel
+    description: str = Field(min_length=1, description="Description of the recommended action.")
+    rationale: str = Field(min_length=1, description="Reasoning for the recommended action.")
+    supporting_chunk_ids: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Exact chunk_id values copied from the supplied evidence that support "
+            "this action. Do not invent or substitute IDs."
+        ),
+    )
+    risk_level: RiskLevel = Field(description="Risk level: low, medium, high, or critical.")
     requires_human_review: bool = True
 
     @field_validator("requires_human_review")
@@ -93,15 +116,37 @@ class InvestigationReport(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    summary: str = Field(min_length=1)
-    incident_category: str = Field(min_length=1)
-    affected_components: list[str] = Field(default_factory=list)
-    evidence_status: EvidenceStatus
-    root_cause_hypotheses: list[RootCauseHypothesis] = Field(default_factory=list)
-    supporting_evidence: list[EvidenceReference | str] = Field(default_factory=list)
-    recommended_actions: list[RecommendedAction] = Field(default_factory=list)
-    missing_information: list[str] = Field(default_factory=list)
-    limitations: list[str] = Field(default_factory=list)
+    summary: str = Field(min_length=1, description="Brief summary of the investigation findings.")
+    incident_category: str = Field(min_length=1, description="Category of the incident.")
+    affected_components: list[str] = Field(
+        default_factory=list, description="List of affected component names."
+    )
+    evidence_status: EvidenceStatus = Field(
+        description=(
+            "Whether the evidence is sufficient to support a conclusion: "
+            "'sufficient' or 'insufficient'."
+        )
+    )
+    root_cause_hypotheses: list[RootCauseHypothesis] = Field(
+        default_factory=list,
+        description=(
+            "List of root-cause hypotheses. Every hypothesis must include a "
+            "non-empty supporting_chunk_ids list of exact evidence chunk IDs."
+        ),
+    )
+    supporting_evidence: list[EvidenceReference | str] = Field(
+        default_factory=list, description="Structured evidence references cited in the report."
+    )
+    recommended_actions: list[RecommendedAction] = Field(
+        default_factory=list,
+        description="Recommended next steps, each requiring human review.",
+    )
+    missing_information: list[str] = Field(
+        default_factory=list, description="Information missing to reach a conclusion."
+    )
+    limitations: list[str] = Field(
+        default_factory=list, description="Limitations of the investigation."
+    )
 
     @model_validator(mode="after")
     def _validate_evidence_rules(self) -> "InvestigationReport":
@@ -111,6 +156,79 @@ class InvestigationReport(BaseModel):
             if not hypothesis.supporting_chunk_ids:
                 raise ValueError("root-cause hypothesis requires supporting chunk ids")
         return self
+
+
+class RootCauseHypothesisDraft(BaseModel):
+    """LLM-boundary hypothesis that tolerates missing or empty citations.
+
+    This is a dedicated draft DTO for provider output. It is not the persisted
+    domain model: ``InvestigationReport`` and ``RootCauseHypothesis`` keep their
+    strict non-empty citation requirement and are used for every persisted or
+    returned report.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    title: str = Field(min_length=1, description="Short title of the hypothesis.")
+    explanation: str = Field(
+        min_length=1, description="Explanation of why this hypothesis is plausible."
+    )
+    supporting_chunk_ids: list[str] | None = Field(
+        default=None,
+        description=(
+            "DRAFT-ONLY boundary: the field may be missing, null, or empty so the "
+            "model output can be inspected safely. Exact allowed chunk IDs are "
+            "enforced deterministically by the report normalizer before a strict "
+            "InvestigationReport is constructed. Never persist this draft directly."
+        ),
+    )
+    evidence_strength: EvidenceStrength = Field(
+        description="Strength of the supporting evidence: low, medium, or high."
+    )
+
+
+class InvestigationReportDraft(BaseModel):
+    """Dedicated LLM-boundary DTO for a structured investigation report draft.
+
+    It mirrors the regular fields of :class:`InvestigationReport` but permits a
+    missing, null, or empty ``supporting_chunk_ids`` list on draft hypotheses.
+    The draft is not the persisted domain model: the shared normalizer discards
+    unverifiable hypotheses and constructs a strict :class:`InvestigationReport`.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    summary: str = Field(min_length=1, description="Brief summary of the investigation findings.")
+    incident_category: str = Field(min_length=1, description="Category of the incident.")
+    affected_components: list[str] = Field(
+        default_factory=list, description="List of affected component names."
+    )
+    evidence_status: EvidenceStatus = Field(
+        description=(
+            "Whether the evidence is sufficient to support a conclusion: "
+            "'sufficient' or 'insufficient'."
+        )
+    )
+    root_cause_hypotheses: list[RootCauseHypothesisDraft] = Field(
+        default_factory=list,
+        description=(
+            "Proposed root-cause hypotheses. Hypotheses without verifiable, "
+            "exact evidence references are discarded before final validation."
+        ),
+    )
+    supporting_evidence: list[EvidenceReference | str] = Field(
+        default_factory=list, description="Structured evidence references cited in the report."
+    )
+    recommended_actions: list[RecommendedAction] = Field(
+        default_factory=list,
+        description="Recommended next steps, each requiring human review.",
+    )
+    missing_information: list[str] = Field(
+        default_factory=list, description="Information missing to reach a conclusion."
+    )
+    limitations: list[str] = Field(
+        default_factory=list, description="Limitations of the investigation."
+    )
 
 
 class RAGResponse(BaseModel):

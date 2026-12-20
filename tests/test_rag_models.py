@@ -79,6 +79,20 @@ def test_hypothesis_requires_supporting_ids():
         InvestigationReport.model_validate(data)
 
 
+def test_hypothesis_rejects_extra_field():
+    data = make_report()
+    data["root_cause_hypotheses"][0]["unsupported_field"] = "leaked"
+    with pytest.raises(ValidationError):
+        InvestigationReport.model_validate(data)
+
+
+def test_hypothesis_rejects_invalid_evidence_strength():
+    data = make_report()
+    data["root_cause_hypotheses"][0]["evidence_strength"] = "extreme"
+    with pytest.raises(ValidationError):
+        InvestigationReport.model_validate(data)
+
+
 def test_rag_response_requires_status():
     with pytest.raises(ValidationError):
         RAGResponse.model_validate(

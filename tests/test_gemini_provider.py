@@ -11,6 +11,15 @@ import pytest
 from backend.app.auth.models import TenantContext
 from backend.app.llm.config import LLMConfig
 from backend.app.llm.exceptions import (
+    DIAG_EMPTY_OUTPUT,
+    DIAG_HTTP_RESPONSE,
+    DIAG_INVALID_JSON,
+    DIAG_MISSING_CANDIDATE,
+    DIAG_NON_JSON,
+    DIAG_OUTPUT_TRUNCATION,
+    DIAG_PYDANTIC_VALIDATION,
+    DIAG_REFUSAL,
+    DIAG_TRANSPORT_ERROR,
     LLMAuthenticationError,
     LLMIncompleteOutputError,
     LLMRateLimitError,
@@ -224,9 +233,7 @@ def test_gemini_timeout_is_mapped() -> None:
 
 def test_gemini_safety_block_is_a_refusal() -> None:
     provider = _provider(
-        lambda request: httpx.Response(
-            200, json={"promptFeedback": {"blockReason": "SAFETY"}}
-        )
+        lambda request: httpx.Response(200, json={"promptFeedback": {"blockReason": "SAFETY"}})
     )
     try:
         with pytest.raises(LLMRefusalError):
@@ -296,9 +303,7 @@ def test_gemini_report_keeps_citation_validation_authoritative() -> None:
         llm_provider=provider,
     )
     try:
-        response = service.investigate(
-            "Synthetic pool exhaustion", tenant=TENANT, top_k=1
-        )
+        response = service.investigate("Synthetic pool exhaustion", tenant=TENANT, top_k=1)
     finally:
         provider.close()
     assert response.provider == "gemini"
@@ -309,18 +314,14 @@ def test_gemini_report_keeps_citation_validation_authoritative() -> None:
 
 def test_gemini_valid_report_preserves_citations_and_usage() -> None:
     provider = _provider(
-        lambda request: httpx.Response(
-            200, json=_gemini_body(json.dumps(_report_dict()))
-        )
+        lambda request: httpx.Response(200, json=_gemini_body(json.dumps(_report_dict())))
     )
     service = RAGService(
         retrieval_engine=_StaticRetrieval(_evidence()),
         llm_provider=provider,
     )
     try:
-        response = service.investigate(
-            "Synthetic pool exhaustion", tenant=TENANT, top_k=1
-        )
+        response = service.investigate("Synthetic pool exhaustion", tenant=TENANT, top_k=1)
     finally:
         provider.close()
     assert response.provider == "gemini"
@@ -329,3 +330,207 @@ def test_gemini_valid_report_preserves_citations_and_usage() -> None:
     assert response.valid is True
     assert response.source_references[0]["chunk_id"] == "c1"
     assert response.usage and response.usage["total_tokens"] == 30
+
+
+def _assert_diagnostic(
+    exc: BaseException,
+    *,
+    category: str,
+    http_status: int | None = None,
+    finish_reason: str | None = None,
+) -> None:
+    assert exc.diagnostic is not None, f"{type(exc).__name__} has no diagnostic"
+    assert exc.diagnostic.category == category
+    assert exc.diagnostic.http_status == http_status
+    assert exc.diagnostic.finish_reason == finish_reason
+
+
+def test_gemini_http_400_records_status_only() -> None:
+    provider = _provider(
+        lambda request: httpx.Response(400, json={"error": {"message": "invalid request body"}})
+    )
+    try:
+        with pytest.raises(LLMResponseError) as excinfo:
+            provider.generate_structured(
+                system_instructions="s",
+                user_input="u",
+                output_schema=InvestigationReport,
+            )
+    finally:
+        provider.close()
+    _assert_diagnostic(
+        excinfo.value,
+        category=DIAG_HTTP_RESPONSE,
+        http_status=400,
+    )
+    # The HTTP status is recorded; the response body is never echoed.
+    assert "invalid request body" not in str(excinfo.value)
+
+
+def test_gemini_transport_error_records_category() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connection refused")
+
+    provider = _provider(handler)
+    try:
+        with pytest.raises(LLMResponseError) as excinfo:
+            provider.generate_structured(
+                system_instructions="s",
+                user_input="u",
+                output_schema=InvestigationReport,
+            )
+    finally:
+        provider.close()
+    _assert_diagnostic(
+        excinfo.value,
+        category=DIAG_TRANSPORT_ERROR,
+        http_status=None,
+    )
+
+
+def test_gemini_non_json_response_records_status() -> None:
+    provider = _provider(lambda request: httpx.Response(200, text="hello world"))
+    try:
+        with pytest.raises(LLMResponseError) as excinfo:
+            provider.generate_structured(
+                system_instructions="s",
+                user_input="u",
+                output_schema=InvestigationReport,
+            )
+    finally:
+        provider.close()
+    _assert_diagnostic(
+        excinfo.value,
+        category=DIAG_NON_JSON,
+        http_status=200,
+    )
+
+
+def test_gemini_missing_candidate_records_category() -> None:
+    provider = _provider(lambda request: httpx.Response(200, json={"candidates": []}))
+    try:
+        with pytest.raises(LLMIncompleteOutputError) as excinfo:
+            provider.generate_structured(
+                system_instructions="s",
+                user_input="u",
+                output_schema=InvestigationReport,
+            )
+    finally:
+        provider.close()
+    _assert_diagnostic(
+        excinfo.value,
+        category=DIAG_MISSING_CANDIDATE,
+        http_status=None,
+    )
+
+
+def test_gemini_safety_finish_reason_is_refusal() -> None:
+    body = _gemini_body("")
+    body["candidates"][0]["finishReason"] = "SAFETY"
+    provider = _provider(lambda request: httpx.Response(200, json=body))
+    try:
+        with pytest.raises(LLMRefusalError) as excinfo:
+            provider.generate_structured(
+                system_instructions="s",
+                user_input="u",
+                output_schema=InvestigationReport,
+            )
+    finally:
+        provider.close()
+    _assert_diagnostic(
+        excinfo.value,
+        category=DIAG_REFUSAL,
+        finish_reason="SAFETY",
+    )
+
+
+def test_gemini_max_tokens_truncation_records_category() -> None:
+    body = {
+        "candidates": [
+            {
+                "content": {"parts": [{"text": '{"summary": "cut'}]},
+                "finishReason": "MAX_TOKENS",
+            }
+        ]
+    }
+    provider = _provider(lambda request: httpx.Response(200, json=body))
+    try:
+        with pytest.raises(LLMIncompleteOutputError) as excinfo:
+            provider.generate_structured(
+                system_instructions="s",
+                user_input="u",
+                output_schema=InvestigationReport,
+            )
+    finally:
+        provider.close()
+    _assert_diagnostic(
+        excinfo.value,
+        category=DIAG_OUTPUT_TRUNCATION,
+        finish_reason="MAX_TOKENS",
+    )
+
+
+def test_gemini_empty_output_records_category() -> None:
+    body = {
+        "candidates": [
+            {
+                "content": {"parts": [{"text": ""}]},
+                "finishReason": "STOP",
+            }
+        ]
+    }
+    provider = _provider(lambda request: httpx.Response(200, json=body))
+    try:
+        with pytest.raises(LLMIncompleteOutputError) as excinfo:
+            provider.generate_structured(
+                system_instructions="s",
+                user_input="u",
+                output_schema=InvestigationReport,
+            )
+    finally:
+        provider.close()
+    _assert_diagnostic(
+        excinfo.value,
+        category=DIAG_EMPTY_OUTPUT,
+        http_status=None,
+    )
+
+
+def test_gemini_invalid_json_records_category() -> None:
+    body = _gemini_body("{invalid json")
+    provider = _provider(lambda request: httpx.Response(200, json=body))
+    try:
+        with pytest.raises(LLMResponseError) as excinfo:
+            provider.generate_structured(
+                system_instructions="s",
+                user_input="u",
+                output_schema=InvestigationReport,
+            )
+    finally:
+        provider.close()
+    _assert_diagnostic(
+        excinfo.value,
+        category=DIAG_INVALID_JSON,
+    )
+
+
+def test_gemini_pydantic_validation_failure_records_category() -> None:
+    invalid = _report_dict()
+    invalid["evidence_status"] = "insufficient"  # hypotheses are forbidden here
+    body = _gemini_body(json.dumps(invalid))
+    provider = _provider(lambda request: httpx.Response(200, json=body))
+    try:
+        with pytest.raises(LLMResponseError) as excinfo:
+            provider.generate_structured(
+                system_instructions="s",
+                user_input="u",
+                output_schema=InvestigationReport,
+            )
+    finally:
+        provider.close()
+    _assert_diagnostic(
+        excinfo.value,
+        category=DIAG_PYDANTIC_VALIDATION,
+    )
+    assert "schema validation" in str(excinfo.value)
+    assert "Pool exhaustion" not in str(excinfo.value)

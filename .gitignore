@@ -94,3 +94,6 @@ evaluation-results/
 # Local recovery and generated rehearsal artifacts
 *.bundle
 frontend/.next-rehearsal/
+
+# Local Phase 6 development data
+/data/local-dev/

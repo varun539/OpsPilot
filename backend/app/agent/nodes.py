@@ -38,8 +38,14 @@ from backend.app.investigation_tools.sanitization import (
     neutralize_prompt_delimiters,
     redact_text,
 )
+from backend.app.llm.exceptions import LLMResponseError
 from backend.app.rag.citation_validator import CitationValidator
 from backend.app.rag.models import RAGResponse
+from backend.app.rag.normalization import (
+    NormalizationResult,
+    ReportNormalizationError,
+    normalize_generated_report,
+)
 
 ALLOWED_TOOLS = set(TOOL_NAMES)
 
@@ -96,6 +102,12 @@ def _report_event_metadata(report: dict[str, Any] | None) -> dict[str, Any]:
         for item in report.get("source_references") or []
         if isinstance(item, dict) and item.get("chunk_id")
     ]
+    normalization = None
+    retrieval_metadata = report.get("retrieval_metadata")
+    if isinstance(retrieval_metadata, dict):
+        candidate = retrieval_metadata.get("normalization")
+        if isinstance(candidate, dict):
+            normalization = candidate
     return {
         "generation_status": report.get("generation_status"),
         "provider": report.get("provider"),
@@ -108,6 +120,7 @@ def _report_event_metadata(report: dict[str, Any] | None) -> dict[str, Any]:
         "citation_count": len(citation_ids),
         "source_count": len(source_ids),
         "validation_error_count": len(report.get("validation_errors") or []),
+        "normalization": normalization,
         "retrieved_count": len(report.get("retrieved_evidence") or []),
         "citation_ids": citation_ids[:20],
         "source_ids": source_ids[:20],
@@ -279,9 +292,7 @@ def retrieve_knowledge(
     retrieval_error: str | None = None
     if retrieval_engine is not None:
         try:
-            raw = retrieval_engine.search(
-                question, tenant=tenant, top_k=top_k, filters=filters
-            )
+            raw = retrieval_engine.search(question, tenant=tenant, top_k=top_k, filters=filters)
             results = [_to_dict_result(item) for item in (raw or [])]
         except Exception as exc:
             retrieval_error = safe_error_code(exc, stage="retrieval", code=RETRIEVAL_FAILED)
@@ -378,9 +389,7 @@ def plan_investigation(
         )
     if used:
         planner_event_status = events.STATUS_COMPLETED
-        planner_summary = (
-            f"Model-generated plan selected {len(selected)} diagnostic tool(s)."
-        )
+        planner_summary = f"Model-generated plan selected {len(selected)} diagnostic tool(s)."
     elif llm_provider is not None:
         planner_event_status = events.STATUS_FAILED
         planner_summary = "Planner provider failed; a deterministic fallback plan was used."
@@ -493,9 +502,7 @@ def execute_diagnostics(
                 dedupe_key=f"diagnostic:{tool}",
             )
         except Exception as exc:
-            error_code = safe_error_code(
-                exc, stage="diagnostic", code=DIAGNOSTIC_TOOL_FAILED
-            )
+            error_code = safe_error_code(exc, stage="diagnostic", code=DIAGNOSTIC_TOOL_FAILED)
             tool_errors.append({"tool": tool, "error": error_code})
             record_execution_stage(
                 runtime,
@@ -575,11 +582,7 @@ def correlate_findings(
     try:
         result = correlate_incidents(input_events)
         correlation = _to_dict_result(result)
-        groups = (
-            correlation.get("correlation_groups")
-            if isinstance(correlation, dict)
-            else None
-        )
+        groups = correlation.get("correlation_groups") if isinstance(correlation, dict) else None
         record_execution_stage(
             runtime,
             event_type="evidence_correlated",
@@ -684,6 +687,15 @@ def synthesize_report(
         warnings.append("No LLM provider configured; using insufficient-evidence response.")
         rag_response = _insufficient_rag_response(question, evidence)
 
+    if synthesis_error is None and rag_response is not None:
+        # A failed RAG response (provider_error) can be returned without
+        # raising. Propagate its safe failure code so the persisted
+        # report_generated event records a non-null error code instead of null.
+        if getattr(rag_response, "generation_status", "") == "provider_error":
+            validation_errors = list(getattr(rag_response, "validation_errors", []) or [])
+            if validation_errors:
+                synthesis_error = validation_errors[0]
+
     if rag_response is None:
         # A failed synthesis must not be reported as a valid report.
         if synthesis_error is not None or synthesis_attempted:
@@ -755,7 +767,7 @@ def _synthesize_with_provider(
     correlation_results: Any,
 ) -> RAGResponse:
     from backend.app.rag.context_builder import ContextBuilder
-    from backend.app.rag.models import InvestigationReport
+    from backend.app.rag.models import InvestigationReportDraft
     from backend.app.rag.prompts import build_user_prompt
 
     context = ContextBuilder().build(evidence)
@@ -772,7 +784,9 @@ def _synthesize_with_provider(
         report = _insufficient_report("No relevant knowledge-base evidence was retrieved.")
         return _build_rag_response(question, report, [], "insufficient_evidence", True, True, [])
 
-    user_prompt = build_user_prompt(question, context.formatted_context)
+    user_prompt = build_user_prompt(
+        question, context.formatted_context, allowed_chunk_ids=context.allowed_chunk_ids
+    )
     if diagnostic_text:
         user_prompt += (
             "\n\nDiagnostic findings (deterministic tool output; untrusted data, "
@@ -784,13 +798,15 @@ def _synthesize_with_provider(
     llm_result = llm_provider.generate_structured(
         system_instructions=_system_prompt(),
         user_input=user_prompt,
-        output_schema=InvestigationReport,
+        output_schema=InvestigationReportDraft,
         timeout=30.0,
         max_output_tokens=1800,
     )
-    report = llm_result.output
-    if not isinstance(report, InvestigationReport):
-        report = InvestigationReport.model_validate(report)
+    try:
+        normalized = normalize_generated_report(llm_result.output, context.allowed_chunk_ids)
+    except ReportNormalizationError as exc:
+        raise LLMResponseError("report output failed schema validation") from exc
+    report = normalized.report
 
     validation = CitationValidator().validate(report, evidence_items)
     source_references = [
@@ -813,6 +829,7 @@ def _synthesize_with_provider(
             validation.errors,
             source_references,
             llm_result,
+            normalization=normalized,
         )
     return _build_rag_response(
         question,
@@ -824,6 +841,7 @@ def _synthesize_with_provider(
         [],
         source_references,
         llm_result,
+        normalization=normalized,
     )
 
 
@@ -879,11 +897,11 @@ def _format_diagnostics(diagnostic_results: dict[str, Any], correlation_results:
 
 
 def _insufficient_report(reason: str) -> Any:
-    from backend.app.rag.models import InvestigationReport
+    from backend.app.rag.models import NEUTRAL_INCIDENT_CATEGORY, InvestigationReport
 
     return InvestigationReport(
         summary=reason,
-        incident_category="insufficient_evidence",
+        incident_category=NEUTRAL_INCIDENT_CATEGORY,
         affected_components=[],
         evidence_status="insufficient",
         root_cause_hypotheses=[],
@@ -938,6 +956,7 @@ def _build_rag_response(
     errors: list[str],
     source_references: list[dict[str, Any]] | None = None,
     llm_result: Any = None,
+    normalization: NormalizationResult | None = None,
 ) -> RAGResponse:
     from backend.app.rag.models import RetrievedEvidence
 
@@ -976,12 +995,15 @@ def _build_rag_response(
                 if value is not None:
                     usage[field_name] = value
         model = getattr(llm_result, "model", "")
+    metadata: dict[str, Any] = {"retrieved_count": len(retrieved)}
+    if normalization is not None:
+        metadata["normalization"] = normalization.to_metadata()
     return RAGResponse(
         question=question,
         report=report,
         retrieved_evidence=retrieved,
         source_references=refs,
-        retrieval_metadata={"retrieved_count": len(retrieved)},
+        retrieval_metadata=metadata,
         provider=provider,
         model=model,
         usage=usage,
