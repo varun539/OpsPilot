@@ -105,7 +105,7 @@ Wrong-issuer and expiry were additionally exercised with cryptographically signe
 ## 10. Exact commands and test counts
 
 - `python -m pytest tests/test_security_auth.py tests/test_auth_jwt.py tests/test_api_auth.py` -> 40 passed.
-- `OPSPILOT_E2E_OIDC_PASSWORD=staging-password OPSPILOT_E2E_BASE_URL=http://127.0.0.1:3002 npx playwright test --config=playwright.staging.config.ts` -> 1 passed.
+- `OPSPILOT_E2E_OIDC_PASSWORD=<local-test-password> OPSPILOT_E2E_BASE_URL=http://127.0.0.1:3002 npx playwright test --config=playwright.staging.config.ts` -> 1 passed.
 - Keycloak 26.8.2 token verification: manual Python `JWTVerifier` check -> accepted, roles `["admin"]`, tenant `staging-tenant-a`.
 - `docker pull quay.io/keycloak/keycloak:26.8.2` -> success.
 

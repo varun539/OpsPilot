@@ -37,7 +37,7 @@
   - `tenant_id` <- user attribute `tenant_id` -> claim `tenant_id`
   - `audience-opspilot-staging-api` -> adds `opspilot-staging-api` to `aud`
 - Realm roles: `viewer`, `operator`, `admin`
-- Synthetic users (password `staging-password`, all enabled):
+- Synthetic users (test-only passwords omitted from this public validation report; all enabled):
   - `tenant-a-admin` -> admin, tenant `staging-tenant-a`
   - `tenant-a-operator` -> operator, tenant `staging-tenant-a`
   - `tenant-a-viewer` -> viewer, tenant `staging-tenant-a`
