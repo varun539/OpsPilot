@@ -4,6 +4,22 @@ OpsPilot is an agentic AI support and incident investigation system with a
 FastAPI backend, a LangGraph investigation workflow, deterministic diagnostic
 tools, retrieval-augmented generation, and a Next.js operations dashboard.
 
+## Public showcase
+
+The public portfolio demo lives at `/showcase` and uses a separate, read-only
+FastAPI service backed only by synthetic JSON fixtures. It does not connect to
+the authenticated application API, customer databases, Gemini, or production
+infrastructure.
+
+The demo deployment uses:
+- Vercel for the Next.js frontend (repository root directory: `frontend`)
+- Render for the standalone showcase API (repository root directory: `showcase-api`)
+
+See [docs/showcase-deployment.md](docs/showcase-deployment.md) for the deployment
+steps, required environment variables, health checks, and free-tier limitations.
+Add the final public URL and current screenshots here after both services have
+been deployed and verified.
+
 ## Local development
 
 Backend (from the repository root):
