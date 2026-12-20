@@ -6,19 +6,21 @@ tools, retrieval-augmented generation, and a Next.js operations dashboard.
 
 ## Public showcase
 
-The public portfolio demo lives at `/showcase` and uses a separate, read-only
-FastAPI service backed only by synthetic JSON fixtures. It does not connect to
-the authenticated application API, customer databases, Gemini, or production
-infrastructure.
+The public portfolio demo is available at **[opspilot-tau.vercel.app/showcase](https://ops-pilot-tau.vercel.app/showcase)**.
+It uses a separate, read-only FastAPI service backed only by synthetic JSON
+fixtures. It does not connect to the authenticated application API, customer
+databases, Gemini, or production infrastructure.
 
-The demo deployment uses:
-- Vercel for the Next.js frontend (repository root directory: `frontend`)
-- Render for the standalone showcase API (repository root directory: `showcase-api`)
+- **Live showcase:** [https://ops-pilot-tau.vercel.app/showcase](https://ops-pilot-tau.vercel.app/showcase)
+- **Showcase API health:** [https://opspilot-13zk.onrender.com/health](https://opspilot-13zk.onrender.com/health)
+- **Showcase API dashboard data:** [https://opspilot-13zk.onrender.com/api/showcase/dashboard](https://opspilot-13zk.onrender.com/api/showcase/dashboard)
 
-See [docs/showcase-deployment.md](docs/showcase-deployment.md) for the deployment
-steps, required environment variables, health checks, and free-tier limitations.
-Add the final public URL and current screenshots here after both services have
-been deployed and verified.
+The demo deployment uses Vercel for the Next.js frontend (`frontend/`) and
+Render for the standalone showcase API (`showcase-api/`). All displayed
+incidents, investigations, approvals, tickets and metrics are fictional.
+
+See [docs/showcase-deployment.md](docs/showcase-deployment.md) for deployment
+steps, environment variables, health checks and free-tier limitations.
 
 ## Local development
 
