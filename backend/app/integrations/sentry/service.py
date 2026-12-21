@@ -33,7 +33,10 @@ logger = logging.getLogger(__name__)
 
 SIGNATURE_HEADER = "Sentry-Hook-Signature"
 TIMESTAMP_HEADER = "Sentry-Hook-Timestamp"
-REQUEST_ID_HEADER = "X-Request-ID"
+RESOURCE_HEADER = "Sentry-Hook-Resource"
+# Sentry officially sends ``Request-ID``; ``X-Request-ID`` is kept as a
+# backward-compatible fallback.
+REQUEST_ID_HEADERS = ("Request-ID", "X-Request-ID")
 SIGNATURE_PREFIX = "sha256="
 
 SENTRY_SOURCE = "sentry"
@@ -96,6 +99,19 @@ def _issue_url(config: SentryIntegrationConfig, issue_id: str) -> str | None:
         return None
     base = config.api_base.rstrip("/")
     return f"{base}/organizations/{config.organization_slug}/issues/{issue_id}/"
+
+
+def _request_id_from_headers(headers: Any) -> str | None:
+    """Extract the request id from Sentry headers.
+
+    Sentry officially sends ``Request-ID``; ``X-Request-ID`` is kept as a
+    backward-compatible fallback. The first present header wins.
+    """
+    for name in REQUEST_ID_HEADERS:
+        value = headers.get(name)
+        if value is not None:
+            return value
+    return None
 
 
 class SentryReceiver:
@@ -186,8 +202,18 @@ class SentryReceiver:
                 return 403, {"status": "rejected", "reason": "unknown installation"}
             installation_id = self.config.installation_id.strip()
 
-        # 5. Validate expected resource and supported actions.
-        if payload.resource not in self.config.allowed_resources:
+        # 5. Resolve the resource from the authoritative Sentry-Hook-Resource
+        # header. Sentry delivers the resource through the HTTP header, not the
+        # JSON body, so a missing header is rejected and an optional body
+        # field never overrides the header value.
+        resource = headers.get(RESOURCE_HEADER)
+        if not isinstance(resource, str) or not resource.strip():
+            return 400, {
+                "status": "rejected",
+                "reason": "unsupported resource",
+            }
+        resource = resource.strip()
+        if resource not in self.config.allowed_resources:
             return 400, {
                 "status": "rejected",
                 "reason": "unsupported resource",
@@ -217,10 +243,11 @@ class SentryReceiver:
         if registry.get(tenant_id) is None:
             return 403, {"status": "rejected", "reason": "tenant not provisioned"}
 
-        # 8. Extract the issue/event identity and incident fields. Ordinary
-        # issue deliveries carry group/event/project at the top level;
-        # issue-alert deliveries (resource=event_alert, action=triggered)
-        # carry event details under data.event per the Sentry documentation.
+        # 8. Extract the issue/event identity and incident fields. Issue-alert
+        # deliveries (resource=event_alert, action=triggered) carry event
+        # details under data.event per the Sentry documentation. Ordinary issue
+        # deliveries prefer the documented data.issue shape and fall back to
+        # legacy top-level group/event/project fields.
         issue_id: str | None = None
         event_id: str | None = ""
         title = "Sentry issue"
@@ -234,7 +261,7 @@ class SentryReceiver:
         last_seen: str | None = None
         times_seen: int | None = None
 
-        if payload.resource == ISSUE_ALERT_RESOURCE:
+        if resource == ISSUE_ALERT_RESOURCE:
             if payload.action != ISSUE_ALERT_ACTION:
                 return 400, {
                     "status": "rejected",
@@ -245,35 +272,51 @@ class SentryReceiver:
                 return 422, {"status": "rejected", "reason": "malformed payload"}
             issue_id = alert_event.issue_id
             event_id = alert_event.event_id or ""
-            title = alert_event.message or "Sentry issue alert"
+            # Title fallback: message, then title, then a safe default.
+            title = alert_event.message or alert_event.title or "Sentry issue alert"
             description = alert_event.message or ""
             environment = alert_event.environment
             level = alert_event.level
+            service_name = alert_event.culprit
         else:
-            group = payload.group
-            if group is None or not group.id:
-                return 422, {"status": "rejected", "reason": "malformed payload"}
-            issue_id = group.id
-            event_event = payload.event
-            event_id = event_event.event_id or "" if event_event is not None else ""
-            title = (
-                group.title
-                or (event_event.message if event_event is not None else None)
-                or "Sentry issue"
-            )
-            description = event_event.message or "" if event_event is not None else ""
-            environment = event_event.environment if event_event is not None else None
-            level = group.level or (event_event.level if event_event is not None else None)
-            service_name = group.culprit
-            project = payload.project
-            project_slug = project.slug if project is not None else None
-            project_name = project.name if project is not None else None
-            first_seen = group.first_seen
-            last_seen = group.last_seen
-            times_seen = group.times_seen
+            # Standard issue delivery: documented data.issue shape first.
+            issue = payload.data.issue if payload.data else None
+            if issue is not None and issue.id:
+                issue_id = issue.id
+                event_id = ""
+                title = issue.title or "Sentry issue"
+                description = issue.title or ""
+                level = issue.level
+                service_name = issue.culprit
+                project = payload.data.project or payload.project
+                project_slug = project.slug if project is not None else None
+                project_name = project.name if project is not None else None
+            else:
+                # Legacy top-level group/event/project fields.
+                group = payload.group
+                if group is None or not group.id:
+                    return 422, {"status": "rejected", "reason": "malformed payload"}
+                issue_id = group.id
+                event_event = payload.event
+                event_id = event_event.event_id or "" if event_event is not None else ""
+                title = (
+                    group.title
+                    or (event_event.message if event_event is not None else None)
+                    or "Sentry issue"
+                )
+                description = event_event.message or "" if event_event is not None else ""
+                environment = event_event.environment if event_event is not None else None
+                level = group.level or (event_event.level if event_event is not None else None)
+                service_name = group.culprit
+                project = payload.project
+                project_slug = project.slug if project is not None else None
+                project_name = project.name if project is not None else None
+                first_seen = group.first_seen
+                last_seen = group.last_seen
+                times_seen = group.times_seen
 
         severity = _normalize_severity(level)
-        effective_request_id = request_id or sanitize_request_id(headers.get(REQUEST_ID_HEADER))
+        effective_request_id = request_id or sanitize_request_id(_request_id_from_headers(headers))
 
         # 8. Durable, idempotent ingestion: deduplicate by Request-ID and by the
         # external issue/event identity, each persisted in its own transaction.
@@ -317,7 +360,7 @@ class SentryReceiver:
             "sentry_issue_id": issue_id,
             "sentry_event_id": event_id or None,
             "sentry_action": payload.action,
-            "sentry_resource": payload.resource,
+            "sentry_resource": resource,
             "sentry_project_slug": project_slug,
             "sentry_project_name": project_name,
             "sentry_environment": environment,
@@ -338,7 +381,7 @@ class SentryReceiver:
             sentry_issue_id=issue_id,
             sentry_event_id=event_id or None,
             sentry_action=payload.action,
-            sentry_resource=payload.resource,
+            sentry_resource=resource,
             incident_id=incident.id,
             status="incident_created",
         )
