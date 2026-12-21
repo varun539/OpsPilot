@@ -1,15 +1,17 @@
-"""Strict Pydantic models for Sentry webhook payloads.
+"""Compatibility-friendly Pydantic models for Sentry webhook payloads.
 
-Only the fields OpsPilot consumes are typed. The top-level envelope forbids
-unknown keys so a malformed or adversarial payload is rejected before it is
-interpreted. Nested models keep the fields we read and ignore the rest, which
-keeps the model compatible with real Sentry deliveries while still validating
-the shape of every consumed field.
+The top-level envelope stays strict (`extra="forbid"`) so a malformed or
+adversarial payload is rejected before it is interpreted. Nested Sentry event
+and data models use `extra="ignore"` so valid Sentry fields that OpsPilot does
+not consume (for example `data.triggered_rule` and `data.issue_alert`) do not
+cause rejection, while every field OpsPilot consumes stays typed and validated.
 
 The documented Sentry webhook envelope carries ``action``, ``actor``, ``data``
-and ``installation.uuid``. ``Sentry-Hook-Installation`` is not a documented
-webhook header, so installation identity is resolved from the payload and
-compared against trusted server-side configuration.
+and ``installation.uuid``. ``resource`` is delivered through the
+``Sentry-Hook-Resource`` HTTP header, not the JSON body, so the body field is
+optional and never authoritative. ``Sentry-Hook-Installation`` is not a
+documented webhook header, so installation identity is resolved from the
+payload and compared against trusted server-side configuration.
 """
 
 from __future__ import annotations
@@ -20,13 +22,13 @@ from pydantic import BaseModel, ConfigDict, Field
 
 
 class SentryInstallation(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="ignore")
 
     uuid: str = Field(min_length=1)
 
 
 class SentryProject(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="ignore")
 
     id: str | None = None
     slug: str | None = Field(default=None, max_length=200)
@@ -37,7 +39,7 @@ class SentryProject(BaseModel):
 class SentryGroup(BaseModel):
     """One Sentry issue (group). Present on ordinary issue deliveries."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="ignore")
 
     id: str | None = Field(default=None, min_length=1)
     title: str | None = Field(default=None, max_length=1000)
@@ -54,7 +56,7 @@ class SentryGroup(BaseModel):
 class SentryEvent(BaseModel):
     """One Sentry event."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="ignore")
 
     event_id: str | None = Field(default=None, max_length=100)
     message: str | None = Field(default=None, max_length=5000)
@@ -68,27 +70,62 @@ class SentryEvent(BaseModel):
 class SentryDataEvent(BaseModel):
     """The event embedded in ``data.event`` on issue-alert deliveries."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="ignore")
 
     event_id: str | None = Field(default=None, max_length=100)
     issue_id: str | None = Field(default=None, max_length=100)
     message: str | None = Field(default=None, max_length=5000)
     level: str | None = Field(default=None, max_length=50)
     environment: str | None = Field(default=None, max_length=200)
+    title: str | None = Field(default=None, max_length=1000)
+    culprit: str | None = Field(default=None, max_length=500)
     web_url: str | None = Field(default=None, max_length=1000)
     issue_url: str | None = Field(default=None, max_length=1000)
+
+
+class SentryTriggeredRule(BaseModel):
+    """The rule that fired an issue alert (carried under ``data``)."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    id: str | None = Field(default=None, max_length=100)
+    name: str | None = Field(default=None, max_length=200)
+
+
+class SentryIssueAlert(BaseModel):
+    """The issue alert that fired (carried under ``data``)."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    id: str | None = Field(default=None, max_length=100)
+    name: str | None = Field(default=None, max_length=200)
+
+
+class SentryIssue(BaseModel):
+    """The issue embedded in ``data.issue`` on standard issue deliveries."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    id: str | None = Field(default=None, min_length=1)
+    title: str | None = Field(default=None, max_length=1000)
+    culprit: str | None = Field(default=None, max_length=500)
+    level: str | None = Field(default=None, max_length=50)
 
 
 class SentryData(BaseModel):
     """The ``data`` envelope of a Sentry webhook delivery."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="ignore")
 
     event: SentryDataEvent | None = None
+    triggered_rule: SentryTriggeredRule | None = None
+    issue_alert: SentryIssueAlert | None = None
+    issue: SentryIssue | None = None
+    project: SentryProject | None = None
 
 
 class SentryActor(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="ignore")
 
     id: str | None = Field(default=None, max_length=100)
     name: str | None = Field(default=None, max_length=200)
@@ -98,7 +135,13 @@ class SentryActor(BaseModel):
 
 
 class SentryWebhookPayload(BaseModel):
-    """The validated envelope of a Sentry webhook delivery."""
+    """The validated envelope of a Sentry webhook delivery.
+
+    The top-level envelope forbids unknown keys. ``resource`` is optional in
+    the body because Sentry delivers it authoritatively through the
+    ``Sentry-Hook-Resource`` HTTP header; a body-supplied resource never
+    overrides the header.
+    """
 
     model_config = ConfigDict(extra="forbid")
 
@@ -107,7 +150,7 @@ class SentryWebhookPayload(BaseModel):
     group: SentryGroup | None = None
     event: SentryEvent | None = None
     action: str = Field(min_length=1, max_length=100)
-    resource: str = Field(min_length=1, max_length=100)
+    resource: str | None = Field(default=None, max_length=100)
     actor: SentryActor | None = None
     context: dict[str, Any] | None = None
     data: SentryData | None = None

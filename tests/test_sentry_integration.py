@@ -154,12 +154,14 @@ def _receiver(db_path, **config_overrides) -> SentryReceiver:
     return SentryReceiver(service=_service(db_path), config=_config(**config_overrides))
 
 
-def _headers(*, signature=None, timestamp=None) -> dict:
+def _headers(*, signature=None, timestamp=None, resource="issue") -> dict:
     h = {}
     if signature is not None:
         h["Sentry-Hook-Signature"] = signature
     if timestamp is not None:
         h["Sentry-Hook-Timestamp"] = str(timestamp)
+    if resource is not None:
+        h["Sentry-Hook-Resource"] = resource
     return h
 
 
@@ -284,7 +286,10 @@ class TestReceiverUnit:
         receiver = _receiver(db_path)
         status, result = receiver.receive(
             body=body,
-            headers=_headers(signature=_signature(WEBHOOK_SECRET, body)),
+            headers=_headers(
+                signature=_signature(WEBHOOK_SECRET, body),
+                resource="event_alert",
+            ),
             request_id="req-alert-1",
         )
         assert status == 202
@@ -442,10 +447,13 @@ class TestReceiverUnit:
 
     def test_unsupported_resource(self, tmp_path):
         db_path = _provision_db(tmp_path)
-        body = _make_body(_payload(resource="transaction"))
+        body = _make_body(_payload(resource="issue"))
         status, result = _receiver(db_path).receive(
             body=body,
-            headers=_headers(signature=_signature(WEBHOOK_SECRET, body)),
+            headers=_headers(
+                signature=_signature(WEBHOOK_SECRET, body),
+                resource="transaction",
+            ),
         )
         assert status == 400
         assert result["reason"] == "unsupported resource"
@@ -465,7 +473,10 @@ class TestReceiverUnit:
         body = _make_body(_alert_payload(action="resolved"))
         status, result = _receiver(db_path).receive(
             body=body,
-            headers=_headers(signature=_signature(WEBHOOK_SECRET, body)),
+            headers=_headers(
+                signature=_signature(WEBHOOK_SECRET, body),
+                resource="event_alert",
+            ),
         )
         assert status == 400
         assert result["reason"] == "unsupported action"
@@ -475,7 +486,10 @@ class TestReceiverUnit:
         body = _make_body(_alert_payload(data=None))
         status, result = _receiver(db_path).receive(
             body=body,
-            headers=_headers(signature=_signature(WEBHOOK_SECRET, body)),
+            headers=_headers(
+                signature=_signature(WEBHOOK_SECRET, body),
+                resource="event_alert",
+            ),
         )
         assert status == 422
         assert result["reason"] == "malformed payload"
@@ -485,7 +499,10 @@ class TestReceiverUnit:
         body = _make_body(_alert_payload(data={"event": {"event_id": "evt-x"}}))
         status, result = _receiver(db_path).receive(
             body=body,
-            headers=_headers(signature=_signature(WEBHOOK_SECRET, body)),
+            headers=_headers(
+                signature=_signature(WEBHOOK_SECRET, body),
+                resource="event_alert",
+            ),
         )
         assert status == 422
         assert result["reason"] == "malformed payload"
@@ -574,6 +591,189 @@ class TestReceiverUnit:
         stored = json.dumps(metadata)
         assert "Database connection timeout" not in stored
         assert "Timeout connecting to primary" not in stored
+
+    def test_valid_alert_with_resource_only_in_header(self, tmp_path):
+        """Sentry delivers resource via the Sentry-Hook-Resource header, not the body."""
+        db_path = _provision_db(tmp_path)
+        payload = _alert_payload()
+        payload.pop("resource", None)
+        body = _make_body(payload)
+        receiver = _receiver(db_path)
+        status, result = receiver.receive(
+            body=body,
+            headers=_headers(
+                signature=_signature(WEBHOOK_SECRET, body),
+                resource="event_alert",
+            ),
+            request_id="req-alert-header",
+        )
+        assert status == 202
+        assert result["status"] == "accepted"
+        assert result["deduplicated"] is False
+        incident_id = result["incident_id"]
+        assert incident_id is not None
+        incident = _service(db_path).get_incident(incident_id, tenant=_tenant_context())
+        assert incident.title == "Alert: high error rate"
+        assert incident.severity == "high"
+        assert incident.environment == "production"
+        receipt = _service(db_path).repository.get_sentry_receipt_by_request_id("req-alert-header")
+        assert receipt is not None
+        assert receipt["sentry_issue_id"] == "issue-alert-42"
+        assert receipt["sentry_event_id"] == "evt-alert-1"
+        assert receipt["sentry_resource"] == "event_alert"
+        assert receipt["sentry_action"] == "triggered"
+
+    def test_body_resource_never_overrides_header(self, tmp_path):
+        """An optional body-supplied resource never overrides the authoritative header."""
+        db_path = _provision_db(tmp_path)
+        payload = _payload(resource="transaction")
+        body = _make_body(payload)
+        status, result = _receiver(db_path).receive(
+            body=body,
+            headers=_headers(
+                signature=_signature(WEBHOOK_SECRET, body),
+                resource="issue",
+            ),
+            request_id="req-body-override",
+        )
+        assert status == 202
+        assert result["status"] == "accepted"
+
+    def test_valid_event_with_additional_sentry_fields(self, tmp_path):
+        """Valid Sentry fields OpsPilot does not consume are ignored, not rejected."""
+        db_path = _provision_db(tmp_path)
+        payload = _alert_payload()
+        payload["data"]["event"]["extra_metric"] = 999
+        payload["data"]["event"]["tags"] = {"environment": "production"}
+        payload["actor"]["extra_actor_field"] = "ignored"
+        body = _make_body(payload)
+        status, result = _receiver(db_path).receive(
+            body=body,
+            headers=_headers(
+                signature=_signature(WEBHOOK_SECRET, body),
+                resource="event_alert",
+            ),
+            request_id="req-extra-fields",
+        )
+        assert status == 202
+        assert result["status"] == "accepted"
+        incident_id = result["incident_id"]
+        assert incident_id is not None
+
+    def test_alert_with_triggered_rule_and_issue_alert_fields(self, tmp_path):
+        """The documented data.triggered_rule and data.issue_alert fields are accepted."""
+        db_path = _provision_db(tmp_path)
+        payload = _alert_payload()
+        payload["data"]["triggered_rule"] = {"id": "rule-1", "name": "High error rate"}
+        payload["data"]["issue_alert"] = {"id": "alert-1", "name": "My alert"}
+        body = _make_body(payload)
+        status, result = _receiver(db_path).receive(
+            body=body,
+            headers=_headers(
+                signature=_signature(WEBHOOK_SECRET, body),
+                resource="event_alert",
+            ),
+            request_id="req-rule-alert",
+        )
+        assert status == 202
+        assert result["status"] == "accepted"
+        incident_id = result["incident_id"]
+        assert incident_id is not None
+
+    def test_missing_resource_header(self, tmp_path):
+        db_path = _provision_db(tmp_path)
+        body = _make_body(_payload())
+        status, result = _receiver(db_path).receive(
+            body=body,
+            headers=_headers(
+                signature=_signature(WEBHOOK_SECRET, body),
+                resource=None,
+            ),
+            request_id="req-no-resource",
+        )
+        assert status == 400
+        assert result["reason"] == "unsupported resource"
+
+    def test_request_id_prefers_request_id_over_x_request_id(self, tmp_path):
+        """Sentry officially sends Request-ID; X-Request-ID is only a fallback."""
+        db_path = _provision_db(tmp_path)
+        body = _make_body(_payload())
+        receiver = _receiver(db_path)
+        headers = _headers(signature=_signature(WEBHOOK_SECRET, body))
+        headers["Request-ID"] = "req-primary"
+        headers["X-Request-ID"] = "req-fallback"
+        status, result = receiver.receive(body=body, headers=headers)
+        assert status == 202
+        assert result["status"] == "accepted"
+        assert result["request_id"] == "req-primary"
+        assert result["deduplicated"] is False
+
+    def test_request_id_falls_back_to_x_request_id(self, tmp_path):
+        db_path = _provision_db(tmp_path)
+        body = _make_body(_payload())
+        receiver = _receiver(db_path)
+        headers = _headers(signature=_signature(WEBHOOK_SECRET, body))
+        headers["X-Request-ID"] = "req-fallback-only"
+        status, result = receiver.receive(body=body, headers=headers)
+        assert status == 202
+        assert result["status"] == "accepted"
+        assert result["request_id"] == "req-fallback-only"
+
+    def test_valid_issue_webhook_using_data_issue(self, tmp_path):
+        """Standard issue webhook using the documented data.issue shape."""
+        db_path = _provision_db(tmp_path)
+        payload = {
+            "installation": {"uuid": INSTALLATION_ID},
+            "action": "created",
+            "resource": "issue",
+            "actor": {"id": "actor-1", "name": "Sentry", "identifier": "sentry"},
+            "data": {
+                "issue": {
+                    "id": "issue-data-42",
+                    "title": "Database connection timeout",
+                    "culprit": "app.db.connect",
+                    "level": "error",
+                },
+                "project": {"id": "proj-1", "slug": "my-app", "name": "My App"},
+            },
+        }
+        body = _make_body(payload)
+        status, result = _receiver(db_path).receive(
+            body=body,
+            headers=_headers(
+                signature=_signature(WEBHOOK_SECRET, body),
+                resource="issue",
+            ),
+            request_id="req-data-issue",
+        )
+        assert status == 202
+        assert result["status"] == "accepted"
+        incident_id = result["incident_id"]
+        assert incident_id is not None
+        incident = _service(db_path).get_incident(incident_id, tenant=_tenant_context())
+        assert incident.title == "Database connection timeout"
+        assert incident.source == "sentry"
+        assert incident.severity == "high"
+        assert incident.service_name == "app.db.connect"
+        assert incident.environment is None
+        receipt = _service(db_path).repository.get_sentry_receipt_by_request_id("req-data-issue")
+        assert receipt is not None
+        assert receipt["sentry_issue_id"] == "issue-data-42"
+        assert receipt["sentry_event_id"] == ""
+        assert receipt["sentry_resource"] == "issue"
+        assert receipt["sentry_action"] == "created"
+        # Project information is recorded in the sentry_ingested incident event
+        # metadata, not on the receipt row.
+        events = _service(db_path).repository.list_incident_events(
+            incident_id, tenant_id=TEST_TENANT_ID
+        )
+        sentry_events = [e for e in events if e.event_type == "sentry_ingested"]
+        assert len(sentry_events) == 1
+        metadata = sentry_events[0].metadata or {}
+        assert metadata.get("sentry_project_slug") == "my-app"
+        assert metadata.get("sentry_project_name") == "My App"
+        assert metadata.get("sentry_issue_id") == "issue-data-42"
+        assert metadata.get("sentry_culprit") == "app.db.connect"
 
 
 class TestInternalIntegrationMode:
@@ -844,6 +1044,7 @@ class TestReceiverIntegrationViaRoute:
             content=body,
             headers={
                 "Sentry-Hook-Signature": _signature(WEBHOOK_SECRET, body),
+                "Sentry-Hook-Resource": "issue",
                 "X-Request-ID": "req-e2e",
             },
         )
@@ -858,6 +1059,7 @@ class TestReceiverIntegrationViaRoute:
             content=body,
             headers={
                 "Sentry-Hook-Signature": _signature(WEBHOOK_SECRET, body),
+                "Sentry-Hook-Resource": "issue",
                 "X-Request-ID": "req-e2e",
             },
         )
@@ -876,6 +1078,7 @@ class TestReceiverIntegrationViaRoute:
             content=body,
             headers={
                 "Sentry-Hook-Signature": _signature(WEBHOOK_SECRET, body),
+                "Sentry-Hook-Resource": "event_alert",
                 "X-Request-ID": "req-e2e-alert",
             },
         )
@@ -910,6 +1113,7 @@ class TestReceiverIntegrationViaRoute:
             content=body,
             headers={
                 "Sentry-Hook-Signature": _signature(WEBHOOK_SECRET, body),
+                "Sentry-Hook-Resource": "issue",
                 "X-Request-ID": "req-e2e-internal",
             },
         )

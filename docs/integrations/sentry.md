@@ -3,14 +3,33 @@
 ## Overview
 
 The Sentry integration ingests Sentry webhook deliveries as OpsPilot incidents.
-It is a pilot integration: a single, explicitly configured Sentry installation is
-mapped to a single OpsPilot tenant, with the tenant mapping resolved
+It is a pilot integration: a single, explicitly configured Sentry installation
+is mapped to a single OpsPilot tenant, with the tenant mapping resolved
 exclusively from trusted server-side configuration.
 
 No LLM, graph, or agent execution happens during webhook delivery. Incident
 creation is the only side effect. Optional Sentry API enrichment runs later,
 only when an operator starts an investigation, using a server-side read-only
 API token.
+
+## Integration modes
+
+Two integration modes are supported:
+
+* **`public`** (default): a publicly installed Sentry app. Requires an
+  explicitly configured installation UUID (`OPSPILOT_SENTRY_INSTALLATION_ID`),
+  which is validated against `installation.uuid` in every webhook payload.
+* **`internal`**: an internal Sentry integration automatically installed on its
+  organization. Internal integrations do not receive installation/uninstallation
+  lifecycle webhooks and an externally retrievable installation UUID may not
+  exist. An installation UUID is optional; when explicitly configured it is
+  validated against the payload, otherwise the HMAC-verified payload is
+  authenticated purely by the configured webhook secret and the fixed tenant
+  mapping.
+
+Set `OPSPILOT_SENTRY_INTEGRATION_MODE` to `"public"` or `"internal"` (default
+`"public"`). The Sentry App UUID (`OPSPILOT_SENTRY_APP_UUID`) is distinct from
+the installation UUID and is never conflated with it.
 
 ## Endpoint
 
@@ -32,23 +51,27 @@ messages or object representations.
 | Variable | Purpose | Required |
 | --- | --- | --- |
 | `OPSPILOT_SENTRY_WEBHOOK_SECRET` | HMAC-SHA256 secret for signature verification | yes |
-| `OPSPILOT_SENTRY_INSTALLATION_ID` | Trusted Sentry installation ID | yes |
+| `OPSPILOT_SENTRY_INSTALLATION_ID` | Trusted Sentry installation UUID | yes in `public` mode; optional in `internal` mode |
 | `OPSPILOT_SENTRY_TENANT_ID` | OpsPilot tenant owned by this installation | yes |
+| `OPSPILOT_SENTRY_INTEGRATION_MODE` | `public` or `internal` | no (default: `public`) |
+| `OPSPILOT_SENTRY_APP_UUID` | Sentry App UUID (identification only) | no |
 | `OPSPILOT_SENTRY_API_TOKEN` | Server-side Sentry API token for enrichment | no |
 | `OPSPILOT_SENTRY_ORGANIZATION_SLUG` | Sentry organization slug for enrichment | no |
-| `OPSPILOT_SENTRY_ALLOWED_RESOURCES` | Comma-separated allowed webhook resources | no (default: `issue,issue.alert`) |
-| `OPSPILOT_SENTRY_ALLOWED_ACTIONS` | Comma-separated allowed webhook actions | no (default: created, regression, resolved, ignored, unignored, deleted, bookmarked, unbookmarked, merged, unmerged) |
+| `OPSPILOT_SENTRY_ALLOWED_RESOURCES` | Comma-separated allowed webhook resources | no (default: `issue,event_alert`) |
+| `OPSPILOT_SENTRY_ALLOWED_ACTIONS` | Comma-separated allowed webhook actions | no (default: created, regression, resolved, ignored, unignored, deleted, bookmarked, unbookmarked, merged, unmerged, triggered) |
 | `OPSPILOT_SENTRY_API_BASE` | Sentry API base URL | no (default: `https://sentry.io/api/0/`) |
 | `OPSPILOT_SENTRY_MAX_REQUEST_BYTES` | Maximum webhook request body size | no (default: 262144 / 256 KiB) |
 | `OPSPILOT_SENTRY_TIMESTAMP_TOLERANCE_SECONDS` | Staleness tolerance for `Sentry-Hook-Timestamp` | no (default: 300) |
 
-The integration is enabled only when `OPSPILOT_SENTRY_WEBHOOK_SECRET`,
-`OPSPILOT_SENTRY_INSTALLATION_ID`, and `OPSPILOT_SENTRY_TENANT_ID` are all set.
-When not configured, the webhook returns `503`.
+In `public` mode the integration is enabled only when
+`OPSPILOT_SENTRY_WEBHOOK_SECRET`, `OPSPILOT_SENTRY_INSTALLATION_ID`, and
+`OPSPILOT_SENTRY_TENANT_ID` are all set. In `internal` mode the installation ID
+is optional, so the integration is enabled when the webhook secret and tenant
+ID are set. When not configured, the webhook returns `503`.
 
 ## Request authentication
 
-The receiver verifies three things before touching the payload:
+The receiver verifies the following before touching the payload:
 
 1. **Body ceiling**: requests larger than `OPSPILOT_SENTRY_MAX_REQUEST_BYTES`
    are rejected with `413` before any signature or parsing work.
@@ -56,28 +79,47 @@ The receiver verifies three things before touching the payload:
    is verified over the exact raw request body using
    `hmac.compare_digest` (constant-time). Missing or invalid signatures return
    `401`.
-3. **Installation**: the `Sentry-Hook-Installation` header must match
-   `OPSPILOT_SENTRY_INSTALLATION_ID`. Mismatched or missing installations
-   return `403`.
+3. **Installation**: the `installation.uuid` field in the payload is compared
+   against `OPSPILOT_SENTRY_INSTALLATION_ID`. Mismatched or missing
+   installations return `403`. In `internal` mode without a configured
+   installation ID this check is skipped. `Sentry-Hook-Installation` is not a
+   documented webhook header and is not used.
+4. **Resource**: the resource is taken from the `Sentry-Hook-Resource` HTTP
+   header and must be in `OPSPILOT_SENTRY_ALLOWED_RESOURCES`. The `resource`
+   field is optional in the JSON body and, when present, never overrides the
+   header. A missing or unsupported resource returns `400`.
 
 An optional `Sentry-Hook-Timestamp` header is checked for staleness against
 `OPSPILOT_SENTRY_TIMESTAMP_TOLERANCE_SECONDS`; stale deliveries return `400`.
 
+## Request identification
+
+Sentry officially sends `Request-ID`. The receiver extracts the request ID from
+`Request-ID`, with `X-Request-ID` as a backward-compatible fallback. The value
+is sanitized before being reflected and is used for durable deduplication.
+
 ## Payload validation
 
-The body is parsed as JSON and validated against strict Pydantic models
+The body is parsed as JSON and validated against Pydantic models
 (`backend/app/integrations/sentry/schemas.py`). The top-level envelope uses
-`extra="forbid"`, so unknown keys are rejected. Only the fields OpsPilot
-consumes are typed: `installation`, `project`, `group`, `event`, `action`,
-`resource`, `actor`, `context`, `data`.
+`extra="forbid"`, so unknown top-level keys are rejected. Nested Sentry event
+and data models use `extra="ignore"`, so valid Sentry fields that OpsPilot does
+not consume (for example `data.triggered_rule` and `data.issue_alert`) do not
+cause rejection, while every field OpsPilot consumes stays typed and
+validated.
+
+`resource` is optional in the body because Sentry delivers it authoritatively
+through the `Sentry-Hook-Resource` header. `installation` is required.
 
 Malformed or non-object payloads return `422`.
 
 ## Resource and action gating
 
-`payload.resource` must be in `OPSPILOT_SENTRY_ALLOWED_RESOURCES` and
-`payload.action` must be in `OPSPILOT_SENTRY_ALLOWED_ACTIONS`. Violations
-return `400` with reason `unsupported resource` or `unsupported action`.
+The resource from the `Sentry-Hook-Resource` header must be in
+`OPSPILOT_SENTRY_ALLOWED_RESOURCES` and `payload.action` must be in
+`OPSPILOT_SENTRY_ALLOWED_ACTIONS`. Violations return `400` with reason
+`unsupported resource` or `unsupported action`. For `resource=event_alert`,
+only `action=triggered` is accepted.
 
 ## Tenant resolution
 
@@ -91,7 +133,8 @@ returns `403` with reason `tenant not provisioned`.
 Each delivery is deduplicated twice, each persisted in its own SQLite
 transaction (single-worker SQLite serializes writers):
 
-1. By `X-Request-ID` (or a sanitized request id derived from the header).
+1. By `Request-ID` (or `X-Request-ID` fallback, or a sanitized request id
+   derived from the header).
 2. By the external identity `(installation_id, issue_id, event_id)`.
 
 A repeated delivery returns `202` with `"deduplicated": true` and references
@@ -107,14 +150,21 @@ The incident is created tenant-owned with:
 
 | Incident field | Source |
 | --- | --- |
-| `title` | `group.title` \| `event.message` \| `"Sentry issue"` |
-| `description` | `event.message` |
+| `title` | `data.event.message` \| `data.event.title` \| `issue.title` \| `group.title` \| `event.message` \| safe default |
+| `description` | `data.event.message` \| `issue.title` \| `event.message` |
 | `severity` | Sentry level → severity map (unknown → `medium`) |
 | `source` | `"sentry"` |
-| `service_name` | `group.culprit` |
-| `environment` | `event.environment` |
+| `service_name` | `data.event.culprit` \| `issue.culprit` \| `group.culprit` |
+| `environment` | `data.event.environment` \| `issue` has no environment \| `event.environment` |
 | `priority` | `"medium"` |
 | `status` | `"open"` |
+
+Issue-alert deliveries (`resource=event_alert`, `action=triggered`) read the
+event from `data.event` (`issue_id`, `event_id`, `message`, `level`,
+`title`, `culprit`, `issue_url`, `web_url`, …). Standard issue deliveries
+(`resource=issue`) read from the documented `data.issue` shape (`id`, `title`,
+`culprit`, `level`) plus `data.project`, falling back to legacy top-level
+`group`/`event`/`project` fields.
 
 Sentry level → OpsPilot severity:
 
@@ -133,9 +183,10 @@ The full webhook payload is never stored. Sanitized Sentry references are
 persisted as incident event metadata under the type `sentry_ingested`, plus a
 durable `sentry_webhook_receipts` row (migration v3). Stored metadata keys
 include `sentry_issue_id`, `sentry_event_id`, `sentry_action`, `sentry_resource`,
-`sentry_project_slug`, `sentry_environment`, `sentry_level`, `sentry_culprit`,
-`sentry_request_id`, and `sentry_issue_url`. Exception summaries are bounded
-and sanitized before storage.
+`sentry_project_slug`, `sentry_project_name`, `sentry_environment`,
+`sentry_level`, `sentry_culprit`, `sentry_request_id`, and `sentry_issue_url`.
+Exception summaries are bounded and sanitized before storage. The Client
+Secret, API token, and complete webhook body are never logged.
 
 ## Optional Sentry API enrichment
 
@@ -186,3 +237,5 @@ See `backend/app/storage/migrations.py` and
 - No LLM or graph execution during webhook delivery.
 - Enrichment is best-effort and may be unavailable if the Sentry API token or
   organization slug is not configured.
+- The receiver binds to a single Sentry installation and tenant; multi-org
+  Sentry installations require one OpsPilot integration per installation.
