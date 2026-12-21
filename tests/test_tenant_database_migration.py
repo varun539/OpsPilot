@@ -159,13 +159,17 @@ def test_fresh_empty_database_gets_schema_without_tenant(tmp_path):
         recorded = connection.execute(
             "SELECT version, checksum FROM schema_migrations ORDER BY version"
         ).fetchall()
-        assert len(recorded) == 2  # v1 and v2
+        assert len(recorded) == 3  # v1, v2 and v3
         assert recorded[0]["version"] == 1
         assert recorded[0]["checksum"] == migrations.MIGRATIONS[1].checksum
         assert recorded[1]["version"] == 2
         assert recorded[1]["checksum"] == migrations.MIGRATIONS[2].checksum
+        assert recorded[2]["version"] == 3
+        assert recorded[2]["checksum"] == migrations.MIGRATIONS[3].checksum
         # Verify v2 table exists
         assert _table_exists(path, "tenant_retrieval_settings")
+        # Verify v3 table exists and touches no existing customer table.
+        assert _table_exists(path, "sentry_webhook_receipts")
     finally:
         connection.close()
 
@@ -343,15 +347,15 @@ def test_fault_injection_rolls_back_ddl_and_dml(tmp_path, monkeypatch):
         assert connection.execute("SELECT COUNT(*) FROM incidents").fetchone()[0] == 2
     finally:
         connection.close()
-    backups = list(tmp_path.glob("*.pre-migration-v2-*"))
+    backups = list(tmp_path.glob("*.pre-migration-v3-*"))
     assert len(backups) == 1
     assert integrity_check(backups[0]) == "ok"
 
-    # Also verify v2 backup exists (or at least the migration was attempted)
-    # The fault is injected in v1 backfill, so v2 shouldn't run
-    # But if v1 already applied, v2 backup would be separate
-    list(tmp_path.glob("*.pre-migration-v2-*"))
-    # v2 backup may or may not exist depending on when fault occurs
+    # Also verify v3 backup exists (or at least the migration was attempted)
+    # The fault is injected in v1 backfill, so v2/v3 shouldn't run
+    # But if v1 already applied, v2/v3 backups would be separate
+    list(tmp_path.glob("*.pre-migration-v3-*"))
+    # v2/v3 backup may or may not exist depending on when fault occurs
 
 
 def test_checksum_mismatch_and_unknown_future_version_fail(tmp_path, monkeypatch):
@@ -578,15 +582,15 @@ def test_multiprocessing_migration_serializes(tmp_path, monkeypatch):
     outcomes = [queue_one.get(timeout=5), queue_two.get(timeout=5)]
     assert all(item[0] == "ok" for item in outcomes), outcomes
     assert sorted(item[1] for item in outcomes) == [False, True]
-    assert len(list(tmp_path.glob("*.pre-migration-v2-*"))) == 1
+    assert len(list(tmp_path.glob("*.pre-migration-v3-*"))) == 1
 
-    # v2 backup may also exist
-    # assert len(list(tmp_path.glob("*.pre-migration-v2-*"))) >= 0
+    # v3 backup may also exist
+    # assert len(list(tmp_path.glob("*.pre-migration-v3-*"))) >= 0
 
-    # No partial schema and exactly two recorded migrations (v1 and v2).
+    # No partial schema and exactly three recorded migrations (v1, v2 and v3).
     connection = _connect(path)
     try:
-        assert connection.execute("SELECT COUNT(*) FROM schema_migrations").fetchone()[0] == 2
+        assert connection.execute("SELECT COUNT(*) FROM schema_migrations").fetchone()[0] == 3
         assert connection.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
         assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
         assert connection.execute("SELECT COUNT(*) FROM tenants").fetchone()[0] == 1
@@ -597,7 +601,7 @@ def test_multiprocessing_migration_serializes(tmp_path, monkeypatch):
 def test_simultaneous_backups_never_overwrite_existing_artifacts(tmp_path, monkeypatch):
     """O_CREAT | O_EXCL must serialize destination-name reservation."""
     path = _db(tmp_path)
-    artifact = tmp_path / "app.sqlite.pre-migration-v2-ARTIFACT"
+    artifact = tmp_path / "app.sqlite.pre-migration-v3-ARTIFACT"
     artifact.write_bytes(b"do-not-touch")
 
     counter = itertools.count()

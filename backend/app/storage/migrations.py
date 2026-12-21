@@ -140,6 +140,8 @@ from backend.app.storage.migration_constants import (  # noqa: E402
     CONFLICT_UNIQUE_MESSAGE,
     MIGRATION_NAME,
     MIGRATION_VERSION,
+    SENTRY_WEBHOOK_RECEIPTS_MIGRATION_NAME,
+    SENTRY_WEBHOOK_RECEIPTS_MIGRATION_VERSION,
 )
 from backend.app.storage.settings import StorageSettings, get_storage_settings  # noqa: E402
 
@@ -1419,6 +1421,22 @@ def _run_single_migration(
         # Pre-commit verification for v2.
         _verify_post_migration_v2(conn)
 
+    elif version == 3:
+        # v3 DDL: sentry_webhook_receipts table for durable idempotent ingestion.
+        conn.executescript(SENTRY_WEBHOOK_RECEIPTS_TABLE_SQL)
+
+        # Record migration.
+        conn.execute(
+            "INSERT INTO schema_migrations (version, name, checksum, applied_at) "
+            "VALUES (?, ?, ?, ?)",
+            (version, MIGRATIONS[version].name, MIGRATIONS[version].checksum, _utc_now()),
+        )
+
+        # Pre-commit verification. The receipts table is additive and touches no
+        # existing customer record, so the v1 post-migration guarantees still
+        # apply unchanged.
+        _verify_post_migration(conn, before_counts)
+
     else:
         raise MigrationError(f"unsupported migration version: {version}")
 
@@ -1692,6 +1710,23 @@ def run_migration(
                 # Pre-commit verification for v2.
                 _verify_post_migration_v2(conn)
 
+            elif version == 3:
+                # v3 DDL: sentry_webhook_receipts table for durable idempotent
+                # ingestion. Additive: no existing customer record is touched.
+                conn.executescript(SENTRY_WEBHOOK_RECEIPTS_TABLE_SQL)
+
+                # Record migration.
+                conn.execute(
+                    "INSERT INTO schema_migrations (version, name, checksum, applied_at) "
+                    "VALUES (?, ?, ?, ?)",
+                    (version, MIGRATIONS[version].name, MIGRATIONS[version].checksum, _utc_now()),
+                )
+
+                # Pre-commit verification. The receipts table is additive and
+                # touches no existing customer record, so the v1 post-migration
+                # guarantees still apply unchanged.
+                _verify_post_migration(conn, v1_before_counts)
+
             else:
                 raise MigrationError(f"unsupported migration version: {version}")
 
@@ -1897,6 +1932,65 @@ MIGRATIONS[2] = Migration(
     version=2,
     name=MIGRATION_V2_NAME,
     checksum=MIGRATION_V2_CHECKSUM,
+)
+
+
+# =============================================================================
+# Migration v3: Sentry webhook receipts
+# =============================================================================
+# Additive migration that creates the sentry_webhook_receipts table used for
+# durable, idempotent Sentry webhook ingestion. It does not modify or delete any
+# existing table, column, trigger, checksum, or customer record.
+# =============================================================================
+
+SENTRY_WEBHOOK_RECEIPTS_TABLE_SQL = """
+CREATE TABLE IF NOT EXISTS sentry_webhook_receipts (
+    id TEXT PRIMARY KEY,
+    request_id TEXT NOT NULL UNIQUE,
+    sentry_installation_id TEXT NOT NULL,
+    sentry_issue_id TEXT NOT NULL,
+    sentry_event_id TEXT NOT NULL,
+    sentry_action TEXT,
+    sentry_resource TEXT,
+    incident_id TEXT,
+    tenant_id TEXT NOT NULL
+        REFERENCES tenants(id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    received_at TEXT NOT NULL,
+    status TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sentry_webhook_receipts_request_id
+    ON sentry_webhook_receipts(request_id);
+CREATE INDEX IF NOT EXISTS idx_sentry_webhook_receipts_issue
+    ON sentry_webhook_receipts(sentry_installation_id, sentry_issue_id, sentry_event_id);
+CREATE INDEX IF NOT EXISTS idx_sentry_webhook_receipts_tenant
+    ON sentry_webhook_receipts(tenant_id);
+CREATE INDEX IF NOT EXISTS idx_sentry_webhook_receipts_incident
+    ON sentry_webhook_receipts(incident_id);
+"""
+
+
+def _build_sentry_webhook_receipts_migration_definition() -> str:
+    """Return the canonical, deterministic v3 migration definition."""
+    parts = [
+        "opspilot-sentry-webhook-receipts-migration",
+        f"version={SENTRY_WEBHOOK_RECEIPTS_MIGRATION_VERSION}",
+        f"name={SENTRY_WEBHOOK_RECEIPTS_MIGRATION_NAME}",
+        "section=table",
+        SENTRY_WEBHOOK_RECEIPTS_TABLE_SQL.strip(),
+    ]
+    return "\n".join(parts)
+
+
+SENTRY_WEBHOOK_RECEIPTS_MIGRATION_DEFINITION = (
+    _build_sentry_webhook_receipts_migration_definition()
+)
+SENTRY_WEBHOOK_RECEIPTS_MIGRATION_CHECKSUM = _sha256_text(
+    SENTRY_WEBHOOK_RECEIPTS_MIGRATION_DEFINITION
+)
+MIGRATIONS[3] = Migration(
+    version=3,
+    name=SENTRY_WEBHOOK_RECEIPTS_MIGRATION_NAME,
+    checksum=SENTRY_WEBHOOK_RECEIPTS_MIGRATION_CHECKSUM,
 )
 
 

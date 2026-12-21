@@ -12,6 +12,8 @@ CONFLICT_PRIMARY_KEY_MESSAGE = "conflict: primary key already exists"
 CONFLICT_UNIQUE_MESSAGE = "conflict: unique value already exists"
 
 # Migration metadata
-MIGRATION_VERSION = 2
+MIGRATION_VERSION = 3
 MIGRATION_NAME = "tenant_ownership_v1"
+SENTRY_WEBHOOK_RECEIPTS_MIGRATION_NAME = "sentry_webhook_receipts_v3"
+SENTRY_WEBHOOK_RECEIPTS_MIGRATION_VERSION = 3
 SCHEMA_MIGRATIONS_TABLE = "schema_migrations"
