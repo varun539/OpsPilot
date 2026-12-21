@@ -99,6 +99,8 @@ class SentryIssueAlert(BaseModel):
 
     id: str | None = Field(default=None, max_length=100)
     name: str | None = Field(default=None, max_length=200)
+    title: str | None = Field(default=None, max_length=1000)
+    settings: dict[str, Any] | None = None
 
 
 class SentryIssue(BaseModel):
@@ -113,12 +115,17 @@ class SentryIssue(BaseModel):
 
 
 class SentryData(BaseModel):
-    """The ``data`` envelope of a Sentry webhook delivery."""
+    """The ``data`` envelope of a Sentry webhook delivery.
+
+    ``triggered_rule`` follows the official Sentry contract: it is a string
+    (the rule name). The previous object form is still accepted for
+    backward compatibility with payloads that sent ``{id, name}``.
+    """
 
     model_config = ConfigDict(extra="ignore")
 
     event: SentryDataEvent | None = None
-    triggered_rule: SentryTriggeredRule | None = None
+    triggered_rule: str | SentryTriggeredRule | None = None
     issue_alert: SentryIssueAlert | None = None
     issue: SentryIssue | None = None
     project: SentryProject | None = None

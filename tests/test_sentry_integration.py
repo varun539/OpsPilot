@@ -661,11 +661,18 @@ class TestReceiverUnit:
         assert incident_id is not None
 
     def test_alert_with_triggered_rule_and_issue_alert_fields(self, tmp_path):
-        """The documented data.triggered_rule and data.issue_alert fields are accepted."""
+        """The documented data.triggered_rule and data.issue_alert fields are accepted.
+
+        ``data.triggered_rule`` is a string per the official Sentry contract;
+        the previous object form remains accepted for backward compatibility.
+        """
         db_path = _provision_db(tmp_path)
         payload = _alert_payload()
-        payload["data"]["triggered_rule"] = {"id": "rule-1", "name": "High error rate"}
-        payload["data"]["issue_alert"] = {"id": "alert-1", "name": "My alert"}
+        payload["data"]["triggered_rule"] = "High error rate"
+        payload["data"]["issue_alert"] = {
+            "title": "My alert",
+            "settings": {"email": True},
+        }
         body = _make_body(payload)
         status, result = _receiver(db_path).receive(
             body=body,
@@ -679,6 +686,103 @@ class TestReceiverUnit:
         assert result["status"] == "accepted"
         incident_id = result["incident_id"]
         assert incident_id is not None
+
+    def test_alert_with_legacy_triggered_rule_object(self, tmp_path):
+        """Backward compatibility: the legacy object form of
+        ``data.triggered_rule`` ({id, name}) is still accepted.
+        """
+        db_path = _provision_db(tmp_path)
+        payload = _alert_payload()
+        payload["data"]["triggered_rule"] = {"id": "rule-1", "name": "High error rate"}
+        body = _make_body(payload)
+        status, result = _receiver(db_path).receive(
+            body=body,
+            headers=_headers(
+                signature=_signature(WEBHOOK_SECRET, body),
+                resource="event_alert",
+            ),
+            request_id="req-legacy-rule",
+        )
+        assert status == 202
+        assert result["status"] == "accepted"
+        incident_id = result["incident_id"]
+        assert incident_id is not None
+
+    def test_realistic_issue_alert_creates_incident_and_receipt(self, tmp_path):
+        """A realistic Sentry Issue Alert delivery is accepted and persisted.
+
+        Covers the documented payload shape: ``action: triggered``,
+        ``installation.uuid``, ``actor``, ``data.event`` fields, and
+        ``data.triggered_rule`` as a string plus ``data.issue_alert.title``
+        and ``settings``.
+        """
+        db_path = _provision_db(tmp_path)
+        payload = {
+            "installation": {"uuid": INSTALLATION_ID},
+            "action": "triggered",
+            "actor": {"id": "actor-1", "name": "Sentry", "identifier": "sentry"},
+            "data": {
+                "event": {
+                    "event_id": "evt-alert-1",
+                    "issue_id": "issue-alert-42",
+                    "message": "Alert: high error rate",
+                    "level": "error",
+                    "environment": "production",
+                    "title": "High error rate",
+                    "culprit": "app.db.connect",
+                    "issue_url": "https://sentry.io/organizations/test-org/issues/issue-alert-42/",
+                    "web_url": "https://sentry.io/organizations/test-org/issues/issue-alert-42/events/evt-alert-1/",
+                },
+                "triggered_rule": "High error rate",
+                "issue_alert": {
+                    "title": "My alert",
+                    "settings": {"email": True, "threshold": 5},
+                },
+            },
+        }
+        body = _make_body(payload)
+        status, result = _receiver(db_path).receive(
+            body=body,
+            headers=_headers(
+                signature=_signature(WEBHOOK_SECRET, body),
+                resource="event_alert",
+            ),
+            request_id="req-realistic-alert",
+        )
+        assert status == 202
+        assert result["status"] == "accepted"
+        assert result["deduplicated"] is False
+        incident_id = result["incident_id"]
+        assert incident_id is not None
+
+        incident = _service(db_path).get_incident(incident_id, tenant=_tenant_context())
+        assert incident.title == "Alert: high error rate"
+        assert incident.source == "sentry"
+        assert incident.severity == "high"
+        assert incident.environment == "production"
+        assert incident.service_name == "app.db.connect"
+
+        receipt = _service(db_path).repository.get_sentry_receipt_by_request_id(
+            "req-realistic-alert"
+        )
+        assert receipt is not None
+        assert receipt["sentry_issue_id"] == "issue-alert-42"
+        assert receipt["sentry_event_id"] == "evt-alert-1"
+        assert receipt["sentry_resource"] == "event_alert"
+        assert receipt["sentry_action"] == "triggered"
+
+        # Duplicate delivery with the same request id returns the original incident.
+        status, result = _receiver(db_path).receive(
+            body=body,
+            headers=_headers(
+                signature=_signature(WEBHOOK_SECRET, body),
+                resource="event_alert",
+            ),
+            request_id="req-realistic-alert",
+        )
+        assert status == 202
+        assert result["deduplicated"] is True
+        assert result["incident_id"] == incident_id
 
     def test_missing_resource_header(self, tmp_path):
         db_path = _provision_db(tmp_path)

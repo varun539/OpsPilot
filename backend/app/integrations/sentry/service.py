@@ -18,6 +18,8 @@ import logging
 import time
 from typing import Any
 
+from pydantic import ValidationError
+
 from backend.app.api.middleware import sanitize_request_id
 from backend.app.auth.models import TenantContext
 from backend.app.incidents import IncidentService
@@ -167,6 +169,14 @@ class SentryReceiver:
             return 422, {"status": "rejected", "reason": "malformed payload"}
         try:
             payload = SentryWebhookPayload.model_validate(data)
+        except ValidationError as exc:
+            # Log validation locations and error types only. Never log secrets,
+            # signatures, or the full payload.
+            errors = [
+                {"loc": list(err.get("loc", [])), "type": err.get("type")} for err in exc.errors()
+            ]
+            logger.warning("sentry webhook payload validation failed: %s", errors)
+            return 422, {"status": "rejected", "reason": "malformed payload"}
         except Exception:
             return 422, {"status": "rejected", "reason": "malformed payload"}
 
