@@ -104,14 +104,20 @@ The body is parsed as JSON and validated against Pydantic models
 (`backend/app/integrations/sentry/schemas.py`). The top-level envelope uses
 `extra="forbid"`, so unknown top-level keys are rejected. Nested Sentry event
 and data models use `extra="ignore"`, so valid Sentry fields that OpsPilot does
-not consume (for example `data.triggered_rule` and `data.issue_alert`) do not
-cause rejection, while every field OpsPilot consumes stays typed and
-validated.
+not consume do not cause rejection, while every field OpsPilot consumes stays
+typed and validated.
+
+Per the official Sentry Issue Alert contract, `data.triggered_rule` is a string
+(the rule name). OpsPilot also accepts the previous object form
+(`{id, name}`) for backward compatibility. `data.issue_alert` is an object that
+may carry `id`, `name`, `title`, and `settings`.
 
 `resource` is optional in the body because Sentry delivers it authoritatively
 through the `Sentry-Hook-Resource` header. `installation` is required.
 
-Malformed or non-object payloads return `422`.
+Malformed or non-object payloads return `422`. Validation failures are logged
+by location and error type only; secrets, signatures, and the full payload are
+never logged.
 
 ## Resource and action gating
 
