@@ -1433,6 +1433,27 @@
         }
       }
     },
+    "/api/v1/integrations/sentry/webhook": {
+      "post": {
+        "tags": [
+          "sentry"
+        ],
+        "summary": "Receive a Sentry webhook delivery",
+        "operationId": "sentry_webhook_api_v1_integrations_sentry_webhook_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "title": "Response Sentry Webhook Api V1 Integrations Sentry Webhook Post"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/tenant/retrieval-settings": {
       "get": {
         "tags": [

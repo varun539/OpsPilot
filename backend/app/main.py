@@ -31,6 +31,9 @@ from backend.app.api.router import api_router, root_router
 from backend.app.auth.config import AuthSettings, validate_runtime_configuration
 from backend.app.auth.dependencies import get_current_principal  # noqa: F401
 from backend.app.incidents import IncidentService
+from backend.app.integrations.sentry.client import SentryApiClient
+from backend.app.integrations.sentry.config import SentryIntegrationConfig
+from backend.app.integrations.sentry.service import SentryEnrichmentService
 from backend.app.orchestration.service import InvestigationOrchestrationService
 
 
@@ -54,6 +57,7 @@ def _build_orchestration(
     retrieval_engine: Any = None,
     rag_service: Any = None,
     ai_runtime: Any = None,
+    sentry_enrichment: Any = None,
 ) -> InvestigationOrchestrationService:
     orchestration = InvestigationOrchestrationService(
         incident_service=app.state.incident_service,
@@ -65,6 +69,7 @@ def _build_orchestration(
         retrieval_engine=retrieval_engine,
         rag_service=rag_service,
         ai_runtime=ai_runtime,
+        sentry_enrichment=sentry_enrichment,
     )
     # Explicit lifecycle ownership: the graph manager is owned by the
     # application and closed on shutdown.
@@ -275,6 +280,30 @@ def create_app(
         orchestration_service is not _SERVICE_NOT_REQUESTED
         and orchestration_service is not None
     )
+
+    # Optional server-side Sentry diagnostic enrichment. It is only wired when
+    # an API token and organization slug are explicitly configured; otherwise
+    # investigations run without Sentry enrichment and behave exactly as
+    # before. The token is read from backend-only configuration and is never
+    # returned to the frontend.
+    sentry_config = SentryIntegrationConfig.from_env()
+    sentry_enrichment: Any = None
+    if sentry_config.api_token and sentry_config.organization_slug:
+        _sentry_client = SentryApiClient(
+            api_token=sentry_config.api_token,
+            organization_slug=sentry_config.organization_slug,
+            api_base=sentry_config.api_base,
+        )
+        sentry_repo = app.state.incident_service.repository
+        sentry_enrichment = SentryEnrichmentService(
+            client=_sentry_client,
+            get_receipt_for_incident=(
+                lambda incident_id, tenant_id: sentry_repo.get_sentry_receipt_for_incident(
+                    incident_id=incident_id, tenant_id=tenant_id
+                )
+            ),
+        )
+
     if ai_runtime is not None:
         llm_provider = llm_provider or getattr(ai_runtime, "provider", None)
         retrieval_engine = retrieval_engine or getattr(ai_runtime, "retrieval_engine", None)
@@ -294,6 +323,7 @@ def create_app(
             retrieval_engine=retrieval_engine or search_engine,
             rag_service=rag_service,
             ai_runtime=ai_runtime,
+            sentry_enrichment=sentry_enrichment,
         )
         app.state.graph_manager = getattr(
             app.state.orchestration_service, "graph_manager", None

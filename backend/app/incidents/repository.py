@@ -1066,6 +1066,118 @@ class IncidentRepository:
             ).fetchall()
             return [self._incident_event_from_row(row) for row in rows]
 
+    # Sentry webhook receipts
+
+    def get_sentry_receipt_by_request_id(self, request_id: str) -> dict[str, Any] | None:
+        """Return a webhook receipt by Request-ID, regardless of tenant.
+
+        Request-IDs are globally unique per delivery, so tenant scoping is not
+        required for the lookup.
+        """
+        with self.db.transaction() as conn:
+            row = conn.execute(
+                "SELECT * FROM sentry_webhook_receipts WHERE request_id = ?",
+                (request_id,),
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+    def get_sentry_receipt_by_identity(
+        self,
+        *,
+        installation_id: str,
+        issue_id: str,
+        event_id: str,
+    ) -> dict[str, Any] | None:
+        """Return a webhook receipt by external Sentry issue/event identity."""
+        with self.db.transaction() as conn:
+            row = conn.execute(
+                "SELECT * FROM sentry_webhook_receipts "
+                "WHERE sentry_installation_id = ? AND sentry_issue_id = ? "
+                "AND sentry_event_id = ?",
+                (installation_id, issue_id, event_id),
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+    def get_sentry_receipt_for_incident(
+        self, *, incident_id: str, tenant_id: str
+    ) -> dict[str, Any] | None:
+        """Return the tenant-owned webhook receipt for an incident."""
+        tenant_id = require_tenant_id(tenant_id)
+        with self.db.transaction() as conn:
+            row = conn.execute(
+                "SELECT * FROM sentry_webhook_receipts "
+                "WHERE incident_id = ? AND tenant_id = ? "
+                "ORDER BY received_at DESC LIMIT 1",
+                (incident_id, tenant_id),
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+    def create_sentry_receipt(
+        self,
+        *,
+        tenant_id: str,
+        request_id: str,
+        sentry_installation_id: str,
+        sentry_issue_id: str,
+        sentry_event_id: str | None,
+        sentry_action: str,
+        sentry_resource: str,
+        incident_id: str | None,
+        status: str,
+    ) -> None:
+        """Insert one webhook receipt inside the caller's write transaction."""
+        tenant_id = require_tenant_id(tenant_id)
+        event_id = sentry_event_id if sentry_event_id else ""
+        with write_transaction(self.db, operation="create_sentry_receipt") as conn:
+            conn.execute(
+                """
+                INSERT INTO sentry_webhook_receipts (
+                    id, request_id, sentry_installation_id, sentry_issue_id,
+                    sentry_event_id, sentry_action, sentry_resource,
+                    incident_id, tenant_id, received_at, status
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    _new_id(),
+                    request_id,
+                    sentry_installation_id,
+                    sentry_issue_id,
+                    event_id,
+                    sentry_action,
+                    sentry_resource,
+                    incident_id,
+                    tenant_id,
+                    _now(),
+                    status,
+                ),
+            )
+
+    def update_sentry_receipt(
+        self,
+        *,
+        request_id: str,
+        status: str | None = None,
+        incident_id: str | None = None,
+    ) -> None:
+        """Update a receipt's status and, optionally, its incident reference."""
+        fields: list[str] = []
+        params: list[Any] = []
+        if status is not None:
+            fields.append("status = ?")
+            params.append(status)
+        if incident_id is not None:
+            fields.append("incident_id = ?")
+            params.append(incident_id)
+        if not fields:
+            return
+        params.append(request_id)
+        with write_transaction(self.db, operation="update_sentry_receipt") as conn:
+            conn.execute(
+                f"UPDATE sentry_webhook_receipts SET {', '.join(fields)} "
+                "WHERE request_id = ?",
+                params,
+            )
+
     # Investigation execution events
 
     def create_execution_event(

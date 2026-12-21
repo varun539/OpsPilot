@@ -193,6 +193,7 @@ class InvestigationOrchestrationService:
         rag_service: Any = None,
         search_engine: Any = None,
         ai_runtime: Any = None,
+        sentry_enrichment: Any = None,
         **kwargs: Any,
     ) -> None:
         incident_service = incident_service or service
@@ -290,6 +291,9 @@ class InvestigationOrchestrationService:
         # Explicit runtime marker from the application lifespan. Tests that
         # inject a provider/agent never set this and keep working unchanged.
         self.ai_runtime = ai_runtime
+        # Optional Sentry diagnostic enrichment, wired from server-side
+        # configuration. When None, investigations behave exactly as before.
+        self.sentry_enrichment = sentry_enrichment
 
     def _ensure_ai_available(self) -> None:
         """Refuse new investigations when the configured runtime is not ready."""
@@ -650,6 +654,34 @@ class InvestigationOrchestrationService:
             metadata={"thread_id": thread_id, "attempt_id": attempt_id},
             dedupe_key="investigation_received",
         )
+
+        # Optional Sentry diagnostic enrichment: attaches Sentry event evidence
+        # to the investigation before the graph runs. Enrichment is best effort
+        # and never fails an investigation.
+        if (
+            self.sentry_enrichment is not None
+            and getattr(incident, "source", None) == "sentry"
+        ):
+            try:
+                self.sentry_enrichment.enrich(
+                    investigation_id=investigation.id,
+                    incident=incident,
+                    tenant=tenant,
+                    store_evidence=(
+                        lambda evidence_type, source, content, metadata: (
+                            self.incident_service.store_evidence(
+                                investigation.id,
+                                evidence_type,
+                                tenant=tenant,
+                                source=source,
+                                content=content,
+                                metadata=metadata,
+                            )
+                        )
+                    ),
+                )
+            except Exception as exc:
+                logger.warning("sentry enrichment failed: %s", type(exc).__name__)
 
         graph_started = perf_counter()
         try:
